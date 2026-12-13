@@ -1,19 +1,23 @@
 import {
   COLLECTIVE_MATCHES,
-  computeAllCollectiveStats
+  computeAllCollectiveStats,
+  getFranjaFromMinute
 } from '@/data/rivalStatsData';
 import {
   CollectiveCardEvent,
   CollectiveGoalEvent,
-  Franja15Min,
+  CollectiveSubstitutionEvent,
   RivalMatchCollective,
   RivalTeam,
+  SubstitutionPeriod,
   TeamCollectiveStats
 } from '@/types/rivals';
 import { TeamCompetitionConfig } from '@/types/competitions';
+import { resolveCompetitionMatchDuration } from './matchDuration';
 import {
   extractAndSyncFromCalendarUrl,
-  getTeamCompetitionConfig
+  getTeamCompetitionConfig,
+  isInfantilGrupo50Team
 } from './teamCompetitions';
 import {
   getTeamActasData,
@@ -21,13 +25,23 @@ import {
 } from './actasArbitrales';
 import { TeamActasDatabase } from '@/types/actas';
 
-function mapMinuteToFranja(min: number): Franja15Min {
-  if (min <= 15) return '0-15';
-  if (min <= 30) return '16-30';
-  if (min <= 35) return '31-35';
-  if (min <= 50) return '36-50';
-  if (min <= 65) return '51-65';
-  return '66-70';
+function mapMinuteToFranja(min: number, totalMinutes: number) {
+  return getFranjaFromMinute(min, totalMinutes);
+}
+
+function parseValidActaMinute(rawMin: unknown, totalMinutes: number): number | null {
+  const str = String(rawMin ?? '').trim().replace(/['’ºª\s]/g, '');
+  if (!str) return null;
+  const plusMatch = str.match(/^(\d{1,3})\+(\d{1,2})$/);
+  if (plusMatch) {
+    const base = parseInt(plusMatch[1], 10);
+    if (isNaN(base) || base < 0 || base > totalMinutes + 20) return null;
+    return Math.max(1, Math.min(base, totalMinutes));
+  }
+  if (!/^\d{1,3}$/.test(str)) return null;
+  const num = parseInt(str, 10);
+  if (isNaN(num) || num < 0 || num >= 900 || num > totalMinutes + 20) return null;
+  return Math.max(1, Math.min(num, totalMinutes));
 }
 
 function normalizeName(s: string): string {
@@ -77,30 +91,135 @@ function findRivalSummaryMatch(
   );
 }
 
-/**
- * Computes live TeamCollectiveStats for any team's active RFFM competition config,
- * combining synced calendar matches, official RFFM standings, and detailed actas arbitrales.
- */
-export function computeLiveTeamCollectiveStats(
+export interface TeamActasCoverageStatus {
+  isGrupo50Baseline: boolean;
+  totalPlayedWithCodacta: number;
+  syncedActasCount: number;
+  pendingCount: number;
+  failedCount: number;
+  actasWithSubstitutionsCount: number;
+  status: 'baseline' | 'unconfigured' | 'pending_download' | 'partial' | 'complete';
+}
+
+export function getTeamActasCoverageStatus(
   teamName: string,
-  config: TeamCompetitionConfig
-): TeamCollectiveStats[] {
-  const rivals = config.rivals || [];
+  config?: TeamCompetitionConfig | null
+): TeamActasCoverageStatus {
+  if (!config || !Array.isArray(config.rivals) || config.rivals.length === 0) {
+    return {
+      isGrupo50Baseline: false,
+      totalPlayedWithCodacta: 0,
+      syncedActasCount: 0,
+      pendingCount: 0,
+      failedCount: 0,
+      actasWithSubstitutionsCount: 0,
+      status: 'unconfigured',
+    };
+  }
+
+  const isGrupo50Config =
+    String(config.competicionId || '').trim() === '26738324' &&
+    String(config.grupoId || '').trim() === '27306559';
   const hasSyncedMatches = Array.isArray(config.matches) && config.matches.length > 0;
   const isCustomOrSynced =
     Boolean(config.lastSync) ||
-    (config.competicionId && config.competicionId !== '26738324') ||
+    (Boolean(config.competicionId) && !isGrupo50Config) ||
     hasSyncedMatches;
 
-  // Before any RFFM sync on the default Grupo 50 competition, keep rich baseline matches
-  if (!isCustomOrSynced) {
-    return computeAllCollectiveStats(COLLECTIVE_MATCHES, 'all', undefined, rivals);
+  if (!isCustomOrSynced && isGrupo50Config && isInfantilGrupo50Team(teamName)) {
+    return {
+      isGrupo50Baseline: true,
+      totalPlayedWithCodacta: COLLECTIVE_MATCHES.length,
+      syncedActasCount: COLLECTIVE_MATCHES.length,
+      pendingCount: 0,
+      failedCount: 0,
+      actasWithSubstitutionsCount: COLLECTIVE_MATCHES.filter((m) => (m.substitutionEvents?.length || 0) > 0).length,
+      status: 'baseline',
+    };
   }
 
-  const actasDb = getTeamActasData(teamName);
+  const maxDisputed = (config.jornadasDisputadas || []).reduce((m, j) => Math.max(m, j || 0), 0);
+  const playedCodactas = new Set<string>();
+  for (const m of config.matches || []) {
+    const code = String(m.codacta || '').trim();
+    if (!code) continue;
+    const hasScore =
+      m.golesLocal !== '' && m.golesLocal !== null && m.golesLocal !== undefined &&
+      m.golesVisitante !== '' && m.golesVisitante !== null && m.golesVisitante !== undefined;
+    if (m.disputado || hasScore || (maxDisputed > 0 && m.jornada <= maxDisputed)) {
+      playedCodactas.add(code);
+    }
+  }
+
+  const actasDb = getTeamActasData(teamName, config);
+  const modernActas = (actasDb.actas || []).filter(
+    (a) => a && a.codacta && a.sustituciones !== undefined && a.actaCerrada !== undefined
+  );
+  const syncedSet = new Set(modernActas.map((a) => a.codacta));
+  let pendingCount = 0;
+  playedCodactas.forEach((c) => {
+    if (!syncedSet.has(c)) pendingCount++;
+  });
+
+  const failedCount = (actasDb.failedCodactas || []).length;
+  const actasWithSubstitutionsCount = modernActas.filter(
+    (a) => Array.isArray(a.sustituciones) && a.sustituciones.length > 0
+  ).length;
+  const totalPlayedWithCodacta = Math.max(playedCodactas.size, actasDb.totalPlayedWithCodacta || 0);
+
+  let status: TeamActasCoverageStatus['status'] = 'complete';
+  if (modernActas.length === 0 && totalPlayedWithCodacta > 0) {
+    status = 'pending_download';
+  } else if (pendingCount > 0 || failedCount > 0) {
+    status = 'partial';
+  }
+
+  return {
+    isGrupo50Baseline: false,
+    totalPlayedWithCodacta,
+    syncedActasCount: modernActas.length,
+    pendingCount,
+    failedCount,
+    actasWithSubstitutionsCount,
+    status,
+  };
+}
+
+/**
+ * Builds the RivalMatchCollective list for the active team and competition config.
+ * Uses COLLECTIVE_MATCHES ONLY for un-synced INFANTIL B Grupo 50; every other team uses its own synced matches + actas.
+ */
+export function getLiveCollectiveMatchesForConfig(
+  teamName: string,
+  config?: TeamCompetitionConfig | null
+): RivalMatchCollective[] {
+  if (!config) return [];
+  const rivals = config.rivals || [];
+  const hasSyncedMatches = Array.isArray(config.matches) && config.matches.length > 0;
+  const isGrupo50Config =
+    String(config.competicionId || '').trim() === '26738324' &&
+    String(config.grupoId || '').trim() === '27306559';
+  const isCustomOrSynced =
+    Boolean(config.lastSync) ||
+    (Boolean(config.competicionId) && !isGrupo50Config) ||
+    hasSyncedMatches;
+
+  if (!isCustomOrSynced) {
+    if (isGrupo50Config && (isInfantilGrupo50Team(teamName) || rivals.length > 0)) {
+      return COLLECTIVE_MATCHES;
+    }
+    return [];
+  }
+
+  if (rivals.length === 0) {
+    return [];
+  }
+
+  const duration = resolveCompetitionMatchDuration(config);
+  const actasDb = getTeamActasData(teamName, config);
   const detailedActas = actasDb.actas || [];
 
-  const liveMatches: RivalMatchCollective[] = (config.matches || [])
+  return (config.matches || [])
     .map((m, idx): RivalMatchCollective | null => {
       const localId = findRivalTeamId(m.local, rivals);
       const visitId = findRivalTeamId(m.visitante, rivals);
@@ -117,7 +236,6 @@ export function computeLiveTeamCollectiveStats(
       const gv = hasScore ? Number(gvRaw) : undefined;
       const matchId = m.id || `live-m-${m.jornada}-${idx}`;
 
-      // Match against detailed acta if present for goal minutes & cards
       const matchedActa = detailedActas.find(
         (a) =>
           (m.codacta && a.codacta === m.codacta) ||
@@ -128,18 +246,30 @@ export function computeLiveTeamCollectiveStats(
 
       const goalEvents: CollectiveGoalEvent[] = [];
       const cardEvents: CollectiveCardEvent[] = [];
+      const substitutionEvents: CollectiveSubstitutionEvent[] = [];
 
       if (matchedActa) {
         (matchedActa.goles || []).forEach((g, gIdx) => {
-          const min = parseInt(String(g.minuto || '0'), 10) || 1;
-          const franja = mapMinuteToFranja(min);
-          const scorerTeamId = g.equipo === 'local' ? localId : visitId;
-          const concededTeamId = g.equipo === 'local' ? visitId : localId;
+          const validMin = parseValidActaMinute(g.minuto, duration.totalMinutes);
+          if (validMin === null || g.minutoValido === false) {
+            return;
+          }
+          const franja = mapMinuteToFranja(validMin, duration.totalMinutes);
+          const isOwnGoal = Boolean(g.esPropiaPuerta || String(g.tipo || '').trim() === '102');
+          // Own goals (tipo_gol='102') in RFFM live in the conceding team's array:
+          // flip scorer/conceder so collective GF/GC and timing intervals reflect the real beneficiary.
+          const scorerTeamId = isOwnGoal
+            ? (g.equipo === 'local' ? visitId : localId)
+            : (g.equipo === 'local' ? localId : visitId);
+          const concededTeamId = isOwnGoal
+            ? (g.equipo === 'local' ? localId : visitId)
+            : (g.equipo === 'local' ? visitId : localId);
+
           goalEvents.push({
             id: `${matchId}-gf-${gIdx}`,
             matchId,
             teamId: scorerTeamId,
-            minuto: min,
+            minuto: validMin,
             franja,
             esFavor: true
           });
@@ -147,21 +277,47 @@ export function computeLiveTeamCollectiveStats(
             id: `${matchId}-gc-${gIdx}`,
             matchId,
             teamId: concededTeamId,
-            minuto: min,
+            minuto: validMin,
             franja,
             esFavor: false
           });
         });
 
         (matchedActa.tarjetas || []).forEach((c, cIdx) => {
-          const min = parseInt(String(c.minuto || '0'), 10) || 1;
+          const validMin = parseValidActaMinute(c.minuto, duration.totalMinutes);
           const cardTeamId = c.equipo === 'local' ? localId : visitId;
           cardEvents.push({
             id: `${matchId}-c-${cIdx}`,
             matchId,
             teamId: cardTeamId,
-            minuto: min,
-            tipo: c.tipo === 'roja' ? 'Roja_Directa' : 'Amarilla'
+            minuto: validMin ?? 0,
+            tipo: c.tipo === 'roja' ? 'Roja_Directa' : c.tipo === 'doble_amarilla' ? 'Doble_Amarilla' : 'Amarilla'
+          });
+        });
+
+        (matchedActa.sustituciones || []).forEach((s, sIdx) => {
+          if (s.minutoValido === false) return;
+          const validMin =
+            typeof s.minutoNum === 'number' && s.minutoNum >= 0 && s.minutoNum < 900
+              ? Math.max(1, Math.min(s.minutoNum, duration.totalMinutes))
+              : parseValidActaMinute(s.minuto, duration.totalMinutes);
+          if (validMin === null) return;
+
+          const periodo: SubstitutionPeriod =
+            s.periodo ||
+            (validMin === duration.halfMinutes
+              ? 'Descanso'
+              : validMin < duration.halfMinutes
+                ? '1ª Parte'
+                : '2ª Parte');
+
+          substitutionEvents.push({
+            id: `${matchId}-sub-${sIdx}`,
+            matchId,
+            teamId: s.equipo === 'local' ? localId : visitId,
+            minuto: validMin,
+            periodo,
+            jornada: m.jornada
           });
         });
       }
@@ -177,22 +333,56 @@ export function computeLiveTeamCollectiveStats(
         golesLocal: gl,
         golesVisitante: gv,
         jugado: Boolean(hasScore),
-        actaCerrada: Boolean(hasScore),
+        actaCerrada: Boolean(matchedActa),
         goalEvents,
-        cardEvents
+        cardEvents,
+        substitutionEvents
       };
     })
     .filter((m): m is RivalMatchCollective => m !== null);
+}
 
-  // Use base collective engine with explicit maxJornada so all synced jornadas (6, 7, etc.) are included
+/**
+ * Computes live TeamCollectiveStats for any team's active RFFM competition config,
+ * combining synced calendar matches, official RFFM standings, and detailed actas arbitrales.
+ */
+export function computeLiveTeamCollectiveStats(
+  teamName: string,
+  config: TeamCompetitionConfig
+): TeamCollectiveStats[] {
+  const rivals = config.rivals || [];
+  const hasSyncedMatches = Array.isArray(config.matches) && config.matches.length > 0;
+  const isGrupo50Config =
+    String(config.competicionId || '').trim() === '26738324' &&
+    String(config.grupoId || '').trim() === '27306559';
+  const isCustomOrSynced =
+    Boolean(config.lastSync) ||
+    (Boolean(config.competicionId) && !isGrupo50Config) ||
+    hasSyncedMatches;
+
+  const duration = resolveCompetitionMatchDuration(config);
+
+  if (!isCustomOrSynced) {
+    if (isGrupo50Config && (isInfantilGrupo50Team(teamName) || rivals.length > 0)) {
+      return computeAllCollectiveStats(COLLECTIVE_MATCHES, 'all', undefined, rivals, duration.totalMinutes);
+    }
+    return [];
+  }
+
+  if (rivals.length === 0) {
+    return [];
+  }
+
+  const actasDb = getTeamActasData(teamName, config);
+  const liveMatches = getLiveCollectiveMatchesForConfig(teamName, config);
+
   const maxJornada = Math.max(
     1,
     ...(config.jornadasDisputadas || []),
     ...liveMatches.map((m) => m.jornada || 0)
   );
-  const computed = computeAllCollectiveStats(liveMatches, 'all', maxJornada, rivals);
+  const computed = computeAllCollectiveStats(liveMatches, 'all', maxJornada, rivals, duration.totalMinutes);
 
-  // Overlay official RFFM clasificacion totals & actas discipline counts so table always matches RFFM 100%
   const merged = computed.map((item) => {
     const r = item.team;
     const hasOfficialStandings =
@@ -211,24 +401,29 @@ export function computeLiveTeamCollectiveStats(
     const promedioGf = pj > 0 ? parseFloat((gf / pj).toFixed(2)) : 0;
     const promedioGc = pj > 0 ? parseFloat((gc / pj).toFixed(2)) : 0;
 
-    // Merge discipline from actas rivalsSummary if available
+    // Only overlay rivalsSummary when cardEvents from liveMatches yielded fewer cards (e.g. legacy summary)
     const rActa = findRivalSummaryMatch(r, actasDb.rivalsSummary);
     let discipline = item.discipline;
-    if (rActa && (rActa.amarillas > discipline.amarillas || rActa.rojas > discipline.rojasDirectas)) {
-      const amarillas = Math.max(discipline.amarillas, rActa.amarillas);
-      const rojasDirectas = Math.max(discipline.rojasDirectas, rActa.rojas);
-      const doblesAmarillas = discipline.doblesAmarillas;
-      const totalTarjetas = amarillas + rojasDirectas + doblesAmarillas;
-      const promedioPorPartido = pj > 0 ? parseFloat((totalTarjetas / pj).toFixed(2)) : 0;
-      const puntosFairPlay = amarillas * 1 + doblesAmarillas * 3 + rojasDirectas * 5;
-      discipline = {
-        amarillas,
-        rojasDirectas,
-        doblesAmarillas,
-        totalTarjetas,
-        promedioPorPartido,
-        puntosFairPlay
-      };
+    if (rActa) {
+      const rActaDobles = rActa.doblesAmarillas || 0;
+      const rActaDirectReds = Math.max(0, rActa.rojas - rActaDobles);
+      const rActaTotal = rActa.amarillas + rActaDirectReds + rActaDobles;
+      if (rActaTotal > discipline.totalTarjetas) {
+        const amarillas = Math.max(discipline.amarillas, rActa.amarillas);
+        const doblesAmarillas = Math.max(discipline.doblesAmarillas, rActaDobles);
+        const rojasDirectas = Math.max(discipline.rojasDirectas, rActaDirectReds);
+        const totalTarjetas = amarillas + rojasDirectas + doblesAmarillas;
+        const promedioPorPartido = pj > 0 ? parseFloat((totalTarjetas / pj).toFixed(2)) : 0;
+        const puntosFairPlay = amarillas * 1 + doblesAmarillas * 3 + rojasDirectas * 5;
+        discipline = {
+          amarillas,
+          rojasDirectas,
+          doblesAmarillas,
+          totalTarjetas,
+          promedioPorPartido,
+          puntosFairPlay
+        };
+      }
     }
 
     return {
@@ -248,7 +443,6 @@ export function computeLiveTeamCollectiveStats(
     };
   });
 
-  // Sort by official RFFM position if present, else by points/dg/gf
   merged.sort((a, b) => {
     if (a.team.position && b.team.position && a.team.position !== b.team.position) {
       return a.team.position - b.team.position;
@@ -268,23 +462,37 @@ export function computeLiveTeamCollectiveStats(
 /**
  * Full 2-step live RFFM sync for any club team:
  * 1) Extracts standings, rivals, calendar matches, and disputed jornadas
- * 2) Syncs detailed referee match reports (goals, cards, minutes, sanctions)
+ * 2) Syncs all group official actas arbitrales incrementally in Vercel-safe chunks
  */
-export async function syncTeamWithFederationFull(teamName: string): Promise<{
+export async function syncTeamWithFederationFull(
+  teamName: string,
+  options?: { onProgress?: (synced: number, total: number) => void }
+): Promise<{
   config: TeamCompetitionConfig;
   actas: TeamActasDatabase | null;
   latestJornada: number;
 }> {
   const current = getTeamCompetitionConfig(teamName);
   const calendarUrl =
-    current.urlCalendario ||
-    'https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559';
+    current.urlCalendario?.trim() ||
+    (isInfantilGrupo50Team(teamName)
+      ? 'https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559'
+      : '');
+
+  if (!calendarUrl) {
+    throw new Error(
+      `El equipo ${teamName} no tiene una URL de calendario RFFM configurada. Añádela primero en "Calendario & Rivales RFFM".`
+    );
+  }
 
   const updatedConfig = await extractAndSyncFromCalendarUrl(teamName, calendarUrl);
 
   let updatedActas: TeamActasDatabase | null = null;
   try {
-    updatedActas = await syncTeamActasFromFederation(teamName, calendarUrl);
+    updatedActas = await syncTeamActasFromFederation(teamName, calendarUrl, {
+      competitionConfig: updatedConfig,
+      onProgress: options?.onProgress,
+    });
   } catch (err) {
     console.warn('Actas detailed sync partial/skipped:', err);
   }

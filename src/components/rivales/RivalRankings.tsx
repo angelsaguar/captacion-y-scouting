@@ -12,12 +12,28 @@ import {
 } from 'lucide-react';
 import { RivalGoalTimingChart } from './RivalGoalTimingChart';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
+
 interface RivalRankingsProps {
   stats: TeamCollectiveStats[];
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
   onSelectTeam: (teamId: string) => void;
 }
 
-export const RivalRankings: React.FC<RivalRankingsProps> = ({ stats, onSelectTeam }) => {
+export const RivalRankings: React.FC<RivalRankingsProps> = ({
+  stats,
+  selectedClubTeam,
+  competitionConfig,
+  onSelectTeam
+}) => {
+  const duration = resolveCompetitionMatchDuration({
+    ...competitionConfig,
+    teamName: selectedClubTeam
+  });
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+
   // 1. Top Ataque (Most GF, then best average)
   const topAtaque = [...stats].sort((a, b) => b.gf - a.gf || b.promedioGf - a.promedioGf).slice(0, 5);
 
@@ -31,6 +47,8 @@ export const RivalRankings: React.FC<RivalRankingsProps> = ({ stats, onSelectTea
     return { ...s, eficacia };
   }).sort((a, b) => b.eficacia - a.eficacia || b.dg - a.dg).slice(0, 5);
 
+  const fullEffectivenessCount = stats.filter(s => s.pj > 0 && s.puntos === s.pj * 3).length;
+
   // 4. Fair Play Colectivo (Lowest card penalty points)
   const topFairPlay = [...stats].sort((a, b) => a.discipline.puntosFairPlay - b.discipline.puntosFairPlay).slice(0, 5);
 
@@ -40,7 +58,7 @@ export const RivalRankings: React.FC<RivalRankingsProps> = ({ stats, onSelectTea
         <div>
           <h3 className="text-lg font-black text-white uppercase tracking-tight flex items-center gap-2">
             <Award className="w-5 h-5 text-emerald-400" />
-            Rankings Colectivos Destacados • Grupo 50
+            Rankings Colectivos Destacados • {categoryLabel}
           </h3>
           <p className="text-xs text-slate-400">
             Comparativa de los mejores registros en ataque, solidez defensiva, efectividad y deportividad.
@@ -207,7 +225,7 @@ export const RivalRankings: React.FC<RivalRankingsProps> = ({ stats, onSelectTea
           </div>
 
           <div className="mt-4 pt-3 border-t border-slate-800/80 text-[10px] text-slate-500 flex justify-between items-center">
-            <span>2 equipos con 100% efectividad</span>
+            <span>{fullEffectivenessCount} {fullEffectivenessCount === 1 ? 'equipo' : 'equipos'} con 100% efectividad</span>
             <ChevronRight className="w-3.5 h-3.5 text-slate-600" />
           </div>
         </div>
@@ -270,7 +288,9 @@ export const RivalRankings: React.FC<RivalRankingsProps> = ({ stats, onSelectTea
 
       {/* Cronometría Arbitral • Récords de Minuto de Gol (Rápido/Tardío Marcado y Encajado) */}
       <RivalGoalTimingChart 
-        stats={stats} 
+        stats={stats}
+        selectedClubTeam={selectedClubTeam}
+        competitionConfig={competitionConfig}
         onSelectTeam={onSelectTeam} 
       />
     </div>

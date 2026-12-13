@@ -1,21 +1,17 @@
-import React, { useState, useMemo } from 'react';
-import { 
-  TeamCollectiveStats, 
-  CollectiveSubstitutionEvent,
-  SubstitutionPeriod
-} from '@/types/rivals';
+import React, { useState, useMemo, useEffect } from 'react';
+import { TeamCollectiveStats } from '@/types/rivals';
+import { getSubstitutionFranjasForDuration } from '@/data/rivalStatsData';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
+import { getTeamActasCoverageStatus } from '@/lib/liveRivalStats';
 import { 
   ArrowLeftRight, 
   Clock, 
   TrendingUp, 
-  ShieldCheck, 
-  AlertCircle, 
-  Info, 
-  Calendar, 
   BarChart3, 
   SlidersHorizontal,
   Hourglass,
-  Layers
+  Layers,
+  Calendar
 } from 'lucide-react';
 import { 
   BarChart, 
@@ -32,21 +28,51 @@ import {
   Cell
 } from 'recharts';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+
 interface RivalSubstitutionsChartProps {
   stats: TeamCollectiveStats[];
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
   onSelectTeam?: (teamId: string) => void;
 }
 
 type GraphMode = 'periodos' | 'densidad' | 'primer_cambio' | 'franjas';
-type PeriodFilter = 'all' | '1T' | 'descanso' | '2T';
 
 export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = ({ 
   stats,
+  selectedClubTeam,
+  competitionConfig,
   onSelectTeam
 }) => {
   const [graphMode, setGraphMode] = useState<GraphMode>('periodos');
   const [selectedTeamFilter, setSelectedTeamFilter] = useState<string>('all');
-  const [periodFilter, setPeriodFilter] = useState<PeriodFilter>('all');
+
+  useEffect(() => {
+    setSelectedTeamFilter((prev) => {
+      if (prev === 'all') return 'all';
+      return stats.some(s => s.team.id === prev) ? prev : 'all';
+    });
+  }, [stats, selectedClubTeam]);
+
+  const duration = resolveCompetitionMatchDuration(
+    competitionConfig || (selectedClubTeam ? { teamName: selectedClubTeam } : undefined)
+  );
+  const totalMinutes = duration.totalMinutes;
+  const halfMinutes = duration.halfMinutes;
+  const firstHalfEnd = Math.max(1, halfMinutes - 1);
+  const secondHalfStart = halfMinutes + 1;
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+  const franjasDefs = useMemo(() => getSubstitutionFranjasForDuration(totalMinutes), [totalMinutes]);
+  const coverage = useMemo(
+    () => getTeamActasCoverageStatus(selectedClubTeam || competitionConfig?.teamName || '', competitionConfig),
+    [selectedClubTeam, competitionConfig]
+  );
+
+  const myTeamBadge = useMemo(() => {
+    const myTeam = stats.find(s => s.team.isMyTeam);
+    return myTeam?.team.shortName || selectedClubTeam || 'Nuestro Equipo';
+  }, [stats, selectedClubTeam]);
 
   // Group-wide substitution calculations
   const globalSummary = useMemo(() => {
@@ -58,14 +84,15 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
     let earliestSubTeam = '';
     let earliestSubJornada = 1;
     let sumMinutes = 0;
+    let totalTeamMatches = 0;
     const minuteCounts: Record<number, number> = {};
 
-    // Initialize 1..70 minutes
-    for (let m = 1; m <= 70; m++) {
+    for (let m = 1; m <= totalMinutes; m++) {
       minuteCounts[m] = 0;
     }
 
     stats.forEach(teamStats => {
+      totalTeamMatches += teamStats.pj;
       const sub = teamStats.substitutions;
       totalSubs += sub.totalCambios;
       total1T += sub.cambiosPrimeraParte;
@@ -80,7 +107,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
 
       sub.eventos.forEach(ev => {
         sumMinutes += ev.minuto;
-        const validMin = Math.max(1, Math.min(70, ev.minuto));
+        const validMin = Math.max(1, Math.min(totalMinutes, ev.minuto));
         minuteCounts[validMin] = (minuteCounts[validMin] || 0) + 1;
       });
     });
@@ -89,8 +116,8 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
     const pct1T = totalSubs > 0 ? Math.round((total1T / totalSubs) * 100) : 0;
     const pctDescanso = totalSubs > 0 ? Math.round((totalDescanso / totalSubs) * 100) : 0;
     const pct2T = totalSubs > 0 ? Math.round((total2T / totalSubs) * 100) : 0;
-    const avgPerTeamMatch = stats.length > 0 && stats[0].pj > 0 
-      ? (totalSubs / (stats.length * stats[0].pj)).toFixed(1) 
+    const avgPerTeamMatch = totalTeamMatches > 0
+      ? (totalSubs / totalTeamMatches).toFixed(1)
       : '0';
 
     return {
@@ -108,7 +135,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
       avgPerTeamMatch,
       minuteCounts
     };
-  }, [stats]);
+  }, [stats, totalMinutes]);
 
   // Data for Chart 1: Reparto de Períodos por Equipo
   const periodData = useMemo(() => {
@@ -121,14 +148,14 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
       segundaParte: s.substitutions.cambiosSegundaParte,
       total: s.substitutions.totalCambios,
       minutoMedio: s.substitutions.minutoMedioCambios,
-      primerCambio: s.substitutions.minutoPrimerCambio ?? 70,
+      primerCambio: s.substitutions.minutoPrimerCambio ?? totalMinutes,
       pct1T: s.substitutions.porcentajePrimeraParte,
       pctDescanso: s.substitutions.porcentajeDescanso,
       pct2T: s.substitutions.porcentajeSegundaParte,
     }));
-  }, [stats]);
+  }, [stats, totalMinutes]);
 
-  // Data for Chart 2: Timeline Curve (Minuto a Minuto 1' a 70')
+  // Data for Chart 2: Timeline Curve (Minuto a Minuto 1' a totalMinutes')
   const timelineData = useMemo(() => {
     const activeTeamStats = selectedTeamFilter !== 'all' 
       ? stats.find(s => s.team.id === selectedTeamFilter)
@@ -136,7 +163,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
 
     const data: { minuto: number; cambios: number; periodo: string; label: string }[] = [];
 
-    for (let m = 1; m <= 70; m++) {
+    for (let m = 1; m <= totalMinutes; m++) {
       let count = 0;
       if (activeTeamStats) {
         count = activeTeamStats.substitutions.eventos.filter(e => e.minuto === m).length;
@@ -145,8 +172,8 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
       }
 
       let periodo = '1ª Parte';
-      if (m === 35) periodo = 'Descanso';
-      else if (m > 35) periodo = '2ª Parte';
+      if (m === halfMinutes) periodo = 'Descanso';
+      else if (m > halfMinutes) periodo = '2ª Parte';
 
       data.push({
         minuto: m,
@@ -157,7 +184,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
     }
 
     return data;
-  }, [stats, selectedTeamFilter, globalSummary]);
+  }, [stats, selectedTeamFilter, globalSummary, totalMinutes, halfMinutes]);
 
   // Data for Chart 3: Minuto Primer Cambio (Anticipación)
   const primerCambioData = useMemo(() => {
@@ -174,22 +201,13 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
       .sort((a, b) => a.minutoPrimerCambio - b.minutoPrimerCambio);
   }, [stats]);
 
-  // Data for Chart 4: Franjas agrupadas
+  // Data for Chart 4: Franjas agrupadas dinámicas
   const franjasData = useMemo(() => {
-    const franjasKeys = [
-      { key: '1-15', label: "1' a 15' (1T)", periodo: '1ª Parte' },
-      { key: '16-34', label: "16' a 34' (1T)", periodo: '1ª Parte' },
-      { key: '35 (Descanso)', label: "35' (Descanso)", periodo: 'Descanso' },
-      { key: '36-50', label: "36' a 50' (2T)", periodo: '2ª Parte' },
-      { key: '51-65', label: "51' a 65' (2T)", periodo: '2ª Parte' },
-      { key: '66-70', label: "66' a 70' (2T)", periodo: '2ª Parte' }
-    ] as const;
-
     const activeTeamStats = selectedTeamFilter !== 'all'
       ? stats.find(s => s.team.id === selectedTeamFilter)
       : null;
 
-    return franjasKeys.map(f => {
+    return franjasDefs.map(f => {
       let count = 0;
       if (activeTeamStats) {
         count = activeTeamStats.substitutions.distribucionFranjas[f.key] || 0;
@@ -202,7 +220,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
         cambios: count
       };
     });
-  }, [stats, selectedTeamFilter]);
+  }, [stats, selectedTeamFilter, franjasDefs]);
 
   // Selected Team Details
   const focusedTeam = useMemo(() => {
@@ -230,8 +248,8 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
               Estadística Arbitral de Cambios y Sustituciones
             </h3>
             <p className="text-xs text-slate-400 leading-relaxed max-w-3xl">
-              Análisis cuantitativo de los cambios efectuados por todos los equipos del Grupo 50 (Segunda Infantil, partidos de 70 minutos). 
-              Distribución temporal: <strong>1ª Parte (1'–34')</strong>, <strong>Descanso (minuto 35')</strong> y <strong>2ª Parte (36'–70')</strong>.
+              Análisis cuantitativo de los cambios efectuados en {categoryLabel} (partidos de {totalMinutes} minutos). 
+              Distribución temporal: <strong>1ª Parte (1'–{firstHalfEnd}')</strong>, <strong>Descanso (minuto {halfMinutes}')</strong> y <strong>2ª Parte ({secondHalfStart}'–{totalMinutes}')</strong>.
             </p>
           </div>
 
@@ -239,7 +257,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             <Clock className="w-4 h-4 text-indigo-400" />
             <div className="text-right">
               <span className="text-[10px] uppercase font-bold text-slate-500 block">Duración Reglamentaria</span>
-              <span className="text-xs font-black text-white">2 tiempos × 35 min (70')</span>
+              <span className="text-xs font-black text-white">2 tiempos × {halfMinutes} min ({totalMinutes}')</span>
             </div>
           </div>
         </div>
@@ -279,7 +297,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             <span className="text-xl font-black text-purple-400">{globalSummary.pct2T}% 2T</span>
           </div>
           <div className="mt-2 text-[11px] text-slate-400 font-medium">
-            <span className="text-teal-400 font-bold">{globalSummary.totalDescanso} cambios</span> ({globalSummary.pctDescanso}%) en el <strong className="text-teal-300">Descanso (35')</strong>
+            <span className="text-teal-400 font-bold">{globalSummary.totalDescanso} cambios</span> ({globalSummary.pctDescanso}%) en el <strong className="text-teal-300">Descanso ({halfMinutes}')</strong>
           </div>
         </div>
 
@@ -292,10 +310,20 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             </div>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-black text-amber-400">Minuto {globalSummary.earliestSubMin}'</span>
+            <span className="text-2xl font-black text-amber-400">
+              {globalSummary.earliestSubMin !== null
+                ? `Minuto ${globalSummary.earliestSubMin}'`
+                : coverage.status === 'pending_download'
+                ? 'Pendiente actas'
+                : 'Sin cambios'}
+            </span>
           </div>
           <div className="mt-2 text-[11px] text-slate-400 font-medium truncate">
-            {globalSummary.earliestSubTeam} • Jornada {globalSummary.earliestSubJornada}
+            {globalSummary.earliestSubMin !== null
+              ? `${globalSummary.earliestSubTeam} • Jornada ${globalSummary.earliestSubJornada}`
+              : coverage.status === 'pending_download'
+              ? `${coverage.totalPlayedWithCodacta} actas pendientes de descarga`
+              : 'Cero confirmado en actas sincronizadas'}
           </div>
         </div>
 
@@ -308,11 +336,17 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             </div>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-black text-emerald-400">{globalSummary.avgMinute}'</span>
+            <span className="text-2xl font-black text-emerald-400">
+              {globalSummary.totalSubs > 0 ? `${globalSummary.avgMinute}'` : '-'}
+            </span>
             <span className="text-xs text-slate-400 font-semibold">minuto de partido</span>
           </div>
           <div className="mt-2 text-[11px] text-slate-400 font-medium">
-            Concentración máxima entre el <strong className="text-white">35' y 55'</strong>
+            {globalSummary.totalSubs > 0
+              ? <>Referencia descanso en el <strong className="text-white">{halfMinutes}'</strong> ({totalMinutes}' total)</>
+              : coverage.status === 'pending_download'
+              ? 'Descarga las actas RFFM arriba'
+              : 'Sin sustituciones registradas en acta'}
           </div>
         </div>
 
@@ -344,7 +378,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
               }`}
             >
               <TrendingUp className="w-3.5 h-3.5" />
-              <span>Curva Minuto a Minuto (1' a 70')</span>
+              <span>Curva Minuto a Minuto (1' a {totalMinutes}')</span>
             </button>
             <button
               onClick={() => setGraphMode('primer_cambio')}
@@ -381,7 +415,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
               onChange={(e) => setSelectedTeamFilter(e.target.value)}
               className="bg-slate-950 border border-slate-800 text-xs text-white rounded-xl px-3 py-2 font-medium focus:outline-none focus:border-indigo-500 w-full sm:w-auto"
             >
-              <option value="all">Todo el Grupo 50 (Todos los equipos)</option>
+              <option value="all">Toda la Competición (Todos los equipos)</option>
               {stats.map(s => (
                 <option key={s.team.id} value={s.team.id}>
                   {s.team.shortName} {s.team.isMyTeam ? '(Nuestro Equipo)' : ''}
@@ -404,13 +438,13 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                 </span>
                 <div className="flex items-center gap-4 text-[11px] font-semibold">
                   <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded bg-blue-500 inline-block" /> 1ª Parte (1'–34')
+                    <span className="w-3 h-3 rounded bg-blue-500 inline-block" /> 1ª Parte (1'–{firstHalfEnd}')
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded bg-teal-400 inline-block" /> Descanso (35')
+                    <span className="w-3 h-3 rounded bg-teal-400 inline-block" /> Descanso ({halfMinutes}')
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="w-3 h-3 rounded bg-indigo-500 inline-block" /> 2ª Parte (36'–70')
+                    <span className="w-3 h-3 rounded bg-indigo-500 inline-block" /> 2ª Parte ({secondHalfStart}'–{totalMinutes}')
                   </span>
                 </div>
               </div>
@@ -440,20 +474,20 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                               <span>{data.name}</span>
                               {data.isMyTeam && (
                                 <span className="text-[10px] bg-emerald-500/20 text-emerald-400 px-1.5 py-0.5 rounded font-bold">
-                                  AFE
+                                  Nuestro
                                 </span>
                               )}
                             </div>
                             <div className="flex justify-between text-blue-400">
-                              <span>1ª Parte (1'–34'):</span>
+                              <span>1ª Parte (1'–{firstHalfEnd}'):</span>
                               <span className="font-bold">{data.primeraParte} ({data.pct1T}%)</span>
                             </div>
                             <div className="flex justify-between text-teal-400">
-                              <span>Descanso (35'):</span>
+                              <span>Descanso ({halfMinutes}'):</span>
                               <span className="font-bold">{data.descanso} ({data.pctDescanso}%)</span>
                             </div>
                             <div className="flex justify-between text-indigo-400">
-                              <span>2ª Parte (36'–70'):</span>
+                              <span>2ª Parte ({secondHalfStart}'–{totalMinutes}'):</span>
                               <span className="font-bold">{data.segundaParte} ({data.pct2T}%)</span>
                             </div>
                             <div className="border-t border-slate-800 pt-1 flex justify-between font-bold text-white">
@@ -471,9 +505,9 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                     <Legend 
                       wrapperStyle={{ paddingTop: 10, fontSize: 12 }}
                       formatter={(val) => {
-                        if (val === 'primeraParte') return '1ª Parte (1-34 min)';
-                        if (val === 'descanso') return 'Descanso (35 min)';
-                        if (val === 'segundaParte') return '2ª Parte (36-70 min)';
+                        if (val === 'primeraParte') return `1ª Parte (1-${firstHalfEnd} min)`;
+                        if (val === 'descanso') return `Descanso (${halfMinutes} min)`;
+                        if (val === 'segundaParte') return `2ª Parte (${secondHalfStart}-${totalMinutes} min)`;
                         return val;
                       }}
                     />
@@ -491,7 +525,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             <div className="space-y-3">
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 text-xs text-slate-400 border-b border-slate-800 pb-2">
                 <span>
-                  Frecuencia de sustituciones registradas en acta arbitral minuto a minuto (1' a 70'):
+                  Frecuencia de sustituciones registradas en acta arbitral minuto a minuto (1' a {totalMinutes}'):
                   {selectedTeamFilter !== 'all' && (
                     <strong className="text-indigo-400 ml-1">
                       Filtrado para {stats.find(s => s.team.id === selectedTeamFilter)?.team.shortName}
@@ -500,7 +534,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                 </span>
                 <span className="text-[11px] text-amber-400 font-semibold flex items-center gap-1">
                   <Clock className="w-3.5 h-3.5" />
-                  Pico en Min 35' (Descanso) y Min 45'–55' (2ª Parte)
+                  Descanso en Min {halfMinutes}' • Tramo final {secondHalfStart}'–{totalMinutes}'
                 </span>
               </div>
 
@@ -550,10 +584,10 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                       }}
                     />
                     <ReferenceLine 
-                      x={35} 
+                      x={halfMinutes} 
                       stroke="#14b8a6" 
                       strokeDasharray="4 4" 
-                      label={{ value: 'Descanso (35\')', fill: '#14b8a6', fontSize: 11, position: 'top' }} 
+                      label={{ value: `Descanso (${halfMinutes}')`, fill: '#14b8a6', fontSize: 11, position: 'top' }} 
                     />
                     <Area 
                       type="monotone" 
@@ -568,9 +602,9 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
               </div>
 
               <div className="flex items-center justify-between text-[11px] text-slate-500 px-2">
-                <span>← 1ª Parte (1'–34')</span>
-                <span className="font-bold text-teal-400">DESCANSO (35')</span>
-                <span>2ª Parte (36'–70') →</span>
+                <span>← 1ª Parte (1'–{firstHalfEnd}')</span>
+                <span className="font-bold text-teal-400">DESCANSO ({halfMinutes}')</span>
+                <span>2ª Parte ({secondHalfStart}'–{totalMinutes}') →</span>
               </div>
             </div>
           )}
@@ -597,7 +631,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                     <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                     <XAxis 
                       type="number" 
-                      domain={[0, 45]} 
+                      domain={[0, Math.max(45, halfMinutes + 15)]} 
                       tick={{ fill: '#94a3b8', fontSize: 11 }}
                       tickFormatter={(v) => `${v}'`}
                     />
@@ -634,10 +668,10 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                       }}
                     />
                     <ReferenceLine 
-                      x={35} 
+                      x={halfMinutes} 
                       stroke="#14b8a6" 
                       strokeDasharray="3 3" 
-                      label={{ value: 'Descanso 35\'', fill: '#14b8a6', fontSize: 10, position: 'right' }} 
+                      label={{ value: `Descanso ${halfMinutes}'`, fill: '#14b8a6', fontSize: 10, position: 'right' }} 
                     />
                     <Bar 
                       dataKey="minutoPrimerCambio" 
@@ -650,7 +684,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                           fill={
                             entry.isMyTeam 
                               ? '#10b981' 
-                              : entry.minutoPrimerCambio < 35 
+                              : entry.minutoPrimerCambio < halfMinutes 
                               ? '#f59e0b' 
                               : '#3b82f6'
                           } 
@@ -661,15 +695,15 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                 </ResponsiveContainer>
               </div>
 
-              <div className="flex items-center gap-4 text-[11px] text-slate-400 justify-end pt-1">
+              <div className="flex items-center gap-4 text-[11px] text-slate-400 justify-end pt-1 flex-wrap">
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded bg-amber-500" /> Cambio antes del descanso (&lt;35')
+                  <span className="w-2.5 h-2.5 rounded bg-amber-500" /> Cambio antes del descanso (&lt;{halfMinutes}')
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded bg-blue-500" /> Primer cambio en el descanso (35')
+                  <span className="w-2.5 h-2.5 rounded bg-blue-500" /> Primer cambio desde el descanso ({halfMinutes}'+)
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded bg-emerald-500" /> Fundación AFE 'B'
+                  <span className="w-2.5 h-2.5 rounded bg-emerald-500" /> {myTeamBadge}
                 </span>
               </div>
             </div>
@@ -735,7 +769,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                   <span className="w-2.5 h-2.5 rounded bg-blue-500" /> 1ª Parte
                 </span>
                 <span className="flex items-center gap-1.5">
-                  <span className="w-2.5 h-2.5 rounded bg-teal-400" /> Descanso (35')
+                  <span className="w-2.5 h-2.5 rounded bg-teal-400" /> Descanso ({halfMinutes}')
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded bg-indigo-500" /> 2ª Parte
@@ -789,7 +823,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             </div>
 
             <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
-              <span className="text-[10px] text-blue-400 uppercase font-bold block">1ª Parte (1'-34')</span>
+              <span className="text-[10px] text-blue-400 uppercase font-bold block">1ª Parte (1'-{firstHalfEnd}')</span>
               <span className="text-lg font-black text-blue-300">
                 {focusedTeam.substitutions.cambiosPrimeraParte} cambios
               </span>
@@ -799,7 +833,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             </div>
 
             <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
-              <span className="text-[10px] text-teal-400 uppercase font-bold block">Descanso (35')</span>
+              <span className="text-[10px] text-teal-400 uppercase font-bold block">Descanso ({halfMinutes}')</span>
               <span className="text-lg font-black text-teal-300">
                 {focusedTeam.substitutions.cambiosDescanso} cambios
               </span>
@@ -809,7 +843,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
             </div>
 
             <div className="bg-slate-950 p-3 rounded-xl border border-slate-800">
-              <span className="text-[10px] text-indigo-400 uppercase font-bold block">2ª Parte (36'-70')</span>
+              <span className="text-[10px] text-indigo-400 uppercase font-bold block">2ª Parte ({secondHalfStart}'-{totalMinutes}')</span>
               <span className="text-lg font-black text-indigo-300">
                 {focusedTeam.substitutions.cambiosSegundaParte} cambios
               </span>
@@ -823,44 +857,52 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
           <div className="space-y-2">
             <span className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
               <Calendar className="w-3.5 h-3.5 text-indigo-400" />
-              Minutos de cada sustitución registrada en actas arbitrales (Jornadas 1 a 4):
+              Minutos de cada sustitución registrada en actas arbitrales:
             </span>
             <div className="flex flex-wrap gap-2">
-              {focusedTeam.substitutions.eventos.map((ev, i) => (
-                <div 
-                  key={ev.id || i}
-                  className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono flex items-center gap-1.5 ${
-                    ev.periodo === 'Descanso'
-                      ? 'bg-teal-500/10 border-teal-500/30 text-teal-300'
-                      : ev.periodo === '1ª Parte'
-                      ? 'bg-blue-500/10 border-blue-500/30 text-blue-300'
-                      : 'bg-indigo-500/10 border-indigo-500/30 text-indigo-300'
-                  }`}
-                >
-                  <span className="font-bold">Min {ev.minuto}'</span>
-                  <span className="text-[10px] text-slate-400 font-sans">({ev.periodo} • J{ev.jornada || '?'})</span>
-                </div>
-              ))}
+              {focusedTeam.substitutions.eventos.length === 0 ? (
+                <span className="text-xs text-slate-500">
+                  {coverage.status === 'pending_download'
+                    ? 'Actas pendientes de descarga: descarga las actas RFFM para mostrar los minutos de cambio.'
+                    : 'Cero confirmado: sin sustituciones minutadas en las actas sincronizadas.'}
+                </span>
+              ) : (
+                focusedTeam.substitutions.eventos.map((ev, i) => (
+                  <div 
+                    key={ev.id || i}
+                    className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono flex items-center gap-1.5 ${
+                      ev.periodo === 'Descanso'
+                        ? 'bg-teal-500/10 border-teal-500/30 text-teal-300'
+                        : ev.periodo === '1ª Parte'
+                        ? 'bg-blue-500/10 border-blue-500/30 text-blue-300'
+                        : 'bg-indigo-500/10 border-indigo-500/30 text-indigo-300'
+                    }`}
+                  >
+                    <span className="font-bold">Min {ev.minuto}'</span>
+                    <span className="text-[10px] text-slate-400 font-sans">({ev.periodo} • J{ev.jornada || '?'})</span>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>
       )}
 
-      {/* 6. Complete Table of Substitution Records (All 14 Teams) */}
+      {/* 6. Complete Table of Substitution Records */}
       <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden shadow-xl">
         <div className="p-4 border-b border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h4 className="text-sm font-black text-white flex items-center gap-2">
               <ArrowLeftRight className="w-4 h-4 text-indigo-400" />
-              Registro Arbitral de Cambios por Equipo (Grupo 50)
+              Registro Arbitral de Cambios por Equipo • {categoryLabel}
             </h4>
             <p className="text-[11px] text-slate-400">
-              Datos extraídos de las actas arbitrales cerradas de las jornadas 1 a 4 (70 min reglamentarios)
+              Datos extraídos de las actas arbitrales disponibles ({totalMinutes} min reglamentarios)
             </p>
           </div>
 
           <div className="text-[11px] text-slate-500">
-            Total: 14 equipos federados
+            Total: {stats.length} equipos federados
           </div>
         </div>
 
@@ -872,9 +914,9 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                 <th className="py-3 px-2 text-center">PJ</th>
                 <th className="py-3 px-2 text-center">Total Cambios</th>
                 <th className="py-3 px-2 text-center">Media / Part.</th>
-                <th className="py-3 px-2 text-center text-blue-400">1ª Parte (1-34')</th>
-                <th className="py-3 px-2 text-center text-teal-400">Descanso (35')</th>
-                <th className="py-3 px-2 text-center text-indigo-400">2ª Parte (36-70')</th>
+                <th className="py-3 px-2 text-center text-blue-400">1ª Parte (1-{firstHalfEnd}')</th>
+                <th className="py-3 px-2 text-center text-teal-400">Descanso ({halfMinutes}')</th>
+                <th className="py-3 px-2 text-center text-indigo-400">2ª Parte ({secondHalfStart}-{totalMinutes}')</th>
                 <th className="py-3 px-2 text-center text-amber-400">1er Cambio</th>
                 <th className="py-3 px-2 text-center text-emerald-400">Min. Medio</th>
                 <th className="py-3 px-3 text-right">Acción</th>
@@ -947,7 +989,7 @@ export const RivalSubstitutionsChart: React.FC<RivalSubstitutionsChartProps> = (
                     </td>
 
                     <td className="py-2.5 px-2 text-center font-bold text-emerald-400">
-                      {sub.minutoMedioCambios}'
+                      {sub.totalCambios > 0 ? `${sub.minutoMedioCambios}'` : '-'}
                     </td>
 
                     <td className="py-2.5 px-3 text-right">

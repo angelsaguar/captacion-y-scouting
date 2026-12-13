@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { TeamCollectiveStats, RivalMatchCollective } from '@/types/rivals';
-import { RIVAL_MATCHES_COLLECTIVE } from '@/data/rivalStatsData';
+import React, { useState, useEffect } from 'react';
+import { TeamCollectiveStats } from '@/types/rivals';
+import { getLiveCollectiveMatchesForConfig } from '@/lib/liveRivalStats';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import { 
   Shield, 
   Flame, 
@@ -21,37 +22,73 @@ import {
   Hourglass,
   ArrowLeftRight,
   FileText,
-  BrainCircuit
+  BrainCircuit,
+  UserCheck
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+
+import { TeamCompetitionConfig } from '@/types/competitions';
 
 interface RivalTeamDossierProps {
   stats: TeamCollectiveStats[];
   initialTeamId?: string | null;
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
+  onSelectTeamId?: (teamId: string) => void;
   onBack?: () => void;
   onSelectCompare?: (teamAId: string, teamBId: string) => void;
   onPrepareReport?: (teamId: string) => void;
   onOpenSimulator?: (teamId: string) => void;
+  onOpenPlayers?: (teamId: string) => void;
 }
 
 export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
   stats,
   initialTeamId,
+  selectedClubTeam,
+  competitionConfig,
+  onSelectTeamId,
   onBack,
   onSelectCompare,
   onPrepareReport,
-  onOpenSimulator
+  onOpenSimulator,
+  onOpenPlayers
 }) => {
   const [selectedTeamId, setSelectedTeamId] = useState<string>(
-    initialTeamId || stats.find(s => s.team.isMyTeam)?.team.id || stats[0]?.team.id
+    initialTeamId || stats.find(s => s.team.isMyTeam)?.team.id || stats[0]?.team.id || ''
   );
 
+  useEffect(() => {
+    if (initialTeamId && stats.some(s => s.team.id === initialTeamId)) {
+      setSelectedTeamId(initialTeamId);
+    } else if (!stats.some(s => s.team.id === selectedTeamId)) {
+      setSelectedTeamId(stats.find(s => s.team.isMyTeam)?.team.id || stats[0]?.team.id || '');
+    }
+  }, [initialTeamId, stats, selectedClubTeam]);
+
   const teamStats = stats.find(s => s.team.id === selectedTeamId) || stats[0];
+  const myTeamStats = stats.find(s => s.team.isMyTeam) || stats[0];
+  const duration = resolveCompetitionMatchDuration({
+    ...competitionConfig,
+    teamName: selectedClubTeam
+  });
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+
+  if (!teamStats) {
+    return (
+      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 text-slate-300 text-sm">
+        No hay equipos disponibles en la competición seleccionada.
+      </div>
+    );
+  }
 
   // Matches for this team
-  const teamMatches = RIVAL_MATCHES_COLLECTIVE.filter(
-    m => m.localTeamId === teamStats.team.id || m.visitanteTeamId === teamStats.team.id
-  ).sort((a, b) => a.jornada - b.jornada);
+  const liveMatches = getLiveCollectiveMatchesForConfig(selectedClubTeam || '', competitionConfig);
+  const teamMatches = liveMatches
+    .filter(m => m.jugado && (m.localTeamId === teamStats.team.id || m.visitanteTeamId === teamStats.team.id))
+    .sort((a, b) => a.jornada - b.jornada);
+  const maxJornadaPlayed = teamMatches.reduce((max, m) => Math.max(max, m.jornada), 0) ||
+    (competitionConfig?.jornadasDisputadas?.length ? Math.max(...competitionConfig.jornadasDisputadas) : teamStats.pj);
 
   // Collective Strengths and Weaknesses derived automatically
   const collectiveInsights: { type: 'strength' | 'weakness' | 'neutral'; text: string }[] = [];
@@ -140,7 +177,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
               FICHA ESTADÍSTICA COLECTIVA 360°
             </span>
             <h3 className="text-xl font-black text-white uppercase tracking-tight">
-              Informe Técnico del Rival • Grupo 50
+              Informe Técnico del Rival • {categoryLabel}
             </h3>
           </div>
         </div>
@@ -149,7 +186,11 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
           {/* Team Switcher dropdown */}
           <select
             value={selectedTeamId}
-            onChange={(e) => setSelectedTeamId(e.target.value)}
+            onChange={(e) => {
+              const nextId = e.target.value;
+              setSelectedTeamId(nextId);
+              onSelectTeamId?.(nextId);
+            }}
             className="h-10 text-xs font-bold bg-slate-950 border border-slate-800 text-white rounded-xl px-3 focus:outline-none focus:border-blue-500 cursor-pointer"
           >
             {stats.map(s => (
@@ -159,14 +200,14 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
             ))}
           </select>
 
-          {onSelectCompare && (
+          {onSelectCompare && myTeamStats && (
             <Button
-              onClick={() => onSelectCompare('team-afe-b', selectedTeamId)}
+              onClick={() => onSelectCompare(myTeamStats.team.id, selectedTeamId)}
               variant="outline"
               size="sm"
               className="border-slate-800 hover:bg-slate-800 text-xs font-bold text-blue-400 rounded-xl h-10"
             >
-              Comparar con AFE 'B'
+              Comparar con {myTeamStats.team.shortName}
             </Button>
           )}
 
@@ -178,6 +219,18 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
             >
               <FileText className="w-3.5 h-3.5" />
               <span>Preparar Informe Técnico</span>
+            </Button>
+          )}
+
+          {onOpenPlayers && (
+            <Button
+              type="button"
+              onClick={() => onOpenPlayers(selectedTeamId)}
+              size="sm"
+              className="bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-300 border border-cyan-500/30 text-xs font-black rounded-xl h-10 flex items-center gap-1.5 cursor-pointer"
+            >
+              <UserCheck className="w-3.5 h-3.5 text-cyan-400" />
+              <span>Jugadoras del Equipo</span>
             </Button>
           )}
 
@@ -232,7 +285,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
               {teamStats.team.name}
             </h2>
             <p className="text-xs text-slate-400">
-              RFFM Segunda Infantil Masculina • Grupo 50 • Partidos de 70 minutos oficiales
+              {competitionConfig?.federationName || 'RFFM'} • {categoryLabel} • Partidos de {duration.totalMinutes} minutos oficiales
             </p>
           </div>
         </div>
@@ -355,7 +408,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
           <div className="flex items-center gap-2 pb-2 border-b border-slate-800">
             <Clock className="w-4 h-4 text-emerald-400" />
             <h4 className="text-xs font-black text-white uppercase tracking-wider">
-              Franjas de Goles (70 min)
+              Franjas de Goles ({duration.totalMinutes} min)
             </h4>
           </div>
 
@@ -452,7 +505,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
             Cronometría Arbitral • Récords de Minuto de Gol (Actas Oficiales RFFM)
           </h4>
           <span className="text-[10px] text-slate-500 font-bold uppercase">
-            Duración 70 minutos
+            Duración {duration.totalMinutes} minutos
           </span>
         </div>
 
@@ -521,7 +574,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
 
         <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3">
-            <span className="text-[9px] uppercase font-bold text-blue-400 block">1ª Parte (1'-34')</span>
+            <span className="text-[9px] uppercase font-bold text-blue-400 block">1ª Parte (1'-{duration.halfMinutes - 1}')</span>
             <div className="text-lg font-black text-blue-300 mt-1">
               {teamStats.substitutions.cambiosPrimeraParte} cambios
             </div>
@@ -531,7 +584,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
           </div>
 
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3">
-            <span className="text-[9px] uppercase font-bold text-teal-400 block">Descanso (35')</span>
+            <span className="text-[9px] uppercase font-bold text-teal-400 block">Descanso ({duration.halfMinutes}')</span>
             <div className="text-lg font-black text-teal-300 mt-1">
               {teamStats.substitutions.cambiosDescanso} cambios
             </div>
@@ -541,7 +594,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
           </div>
 
           <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3">
-            <span className="text-[9px] uppercase font-bold text-indigo-400 block">2ª Parte (36'-70')</span>
+            <span className="text-[9px] uppercase font-bold text-indigo-400 block">2ª Parte ({duration.halfMinutes + 1}'-{duration.totalMinutes}')</span>
             <div className="text-lg font-black text-indigo-300 mt-1">
               {teamStats.substitutions.cambiosSegundaParte} cambios
             </div>
@@ -563,7 +616,7 @@ export const RivalTeamDossier: React.FC<RivalTeamDossierProps> = ({
 
         <div className="pt-1">
           <span className="text-[11px] text-slate-400 block mb-1.5 font-medium">
-            Minutos de cambios registrados en acta (Jornadas 1 a 4):
+            Minutos de cambios registrados en acta{maxJornadaPlayed > 0 ? ` (Jornadas 1 a ${maxJornadaPlayed})` : ''}:
           </span>
           <div className="flex flex-wrap gap-1.5">
             {teamStats.substitutions.eventos.map((ev, i) => (

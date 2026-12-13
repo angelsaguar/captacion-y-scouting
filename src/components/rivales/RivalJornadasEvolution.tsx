@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { TeamCollectiveStats } from '@/types/rivals';
 import { 
   TrendingUp, 
@@ -19,8 +19,12 @@ import {
   ResponsiveContainer 
 } from 'recharts';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+
 interface RivalJornadasEvolutionProps {
   stats: TeamCollectiveStats[];
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
   onSelectTeam: (teamId: string) => void;
 }
 
@@ -35,19 +39,29 @@ const LINE_COLORS = [
 
 export const RivalJornadasEvolution: React.FC<RivalJornadasEvolutionProps> = ({
   stats,
+  selectedClubTeam,
+  competitionConfig,
   onSelectTeam
 }) => {
   // Select up to 4-5 teams to plot simultaneously
   const myTeam = stats.find(s => s.team.isMyTeam);
-  const defaultSelected = [
-    myTeam?.team.id || stats[0]?.team.id,
-    stats[0]?.team.id !== myTeam?.team.id ? stats[0]?.team.id : stats[1]?.team.id,
-    stats[1]?.team.id !== myTeam?.team.id ? stats[1]?.team.id : stats[2]?.team.id,
-    stats[2]?.team.id !== myTeam?.team.id ? stats[2]?.team.id : stats[3]?.team.id,
-  ].filter(Boolean) as string[];
+  const buildDefaultSelected = () =>
+    [
+      myTeam?.team.id || stats[0]?.team.id,
+      stats[0]?.team.id !== myTeam?.team.id ? stats[0]?.team.id : stats[1]?.team.id,
+      stats[1]?.team.id !== myTeam?.team.id ? stats[1]?.team.id : stats[2]?.team.id,
+      stats[2]?.team.id !== myTeam?.team.id ? stats[2]?.team.id : stats[3]?.team.id,
+    ].filter((id, idx, arr): id is string => Boolean(id) && arr.indexOf(id) === idx);
 
-  const [selectedTeams, setSelectedTeams] = useState<string[]>(defaultSelected);
+  const [selectedTeams, setSelectedTeams] = useState<string[]>(buildDefaultSelected);
   const [metric, setMetric] = useState<'puntos' | 'posicion'>('puntos');
+
+  useEffect(() => {
+    setSelectedTeams((prev) => {
+      const validPrev = prev.filter(id => stats.some(s => s.team.id === id));
+      return validPrev.length > 0 ? validPrev : buildDefaultSelected();
+    });
+  }, [stats, selectedClubTeam]);
 
   const toggleTeam = (teamId: string) => {
     if (selectedTeams.includes(teamId)) {
@@ -61,8 +75,29 @@ export const RivalJornadasEvolution: React.FC<RivalJornadasEvolutionProps> = ({
     }
   };
 
-  // Build chart data across jornadas 1 to 5
-  const jornadasList = [1, 2, 3, 4, 5];
+  // Build chart data across dynamic jornadas in the active competition
+  const jornadasList = useMemo(() => {
+    const fromEvolutions = Array.from(
+      new Set<number>(
+        stats.flatMap(s => (s.evolucionPuntos || []).map(e => Number(e.jornada)).filter(Number.isFinite))
+      )
+    ).sort((a, b) => a - b);
+    if (fromEvolutions.length > 0) return fromEvolutions;
+
+    const fromConfig = Array.from(
+      new Set<number>((competitionConfig?.jornadasDisputadas || []).map(Number).filter(Number.isFinite))
+    ).sort((a, b) => a - b);
+    if (fromConfig.length > 0) return fromConfig;
+
+    const maxPj = Math.max(...stats.map(s => s.pj), 0);
+    return maxPj > 0 ? Array.from({ length: maxPj }, (_, i) => i + 1) : [1];
+  }, [stats, competitionConfig]);
+
+  const jornadasRangeLabel =
+    jornadasList.length > 1
+      ? `J${jornadasList[0]} a J${jornadasList[jornadasList.length - 1]}`
+      : `J${jornadasList[0] || 1}`;
+
   const chartData = jornadasList.map(jornada => {
     const row: any = { name: `Jornada ${jornada}`, jornada };
     selectedTeams.forEach(teamId => {
@@ -87,11 +122,11 @@ export const RivalJornadasEvolution: React.FC<RivalJornadasEvolutionProps> = ({
           <div className="flex items-center gap-2">
             <TrendingUp className="w-5 h-5 text-blue-400" />
             <h3 className="text-lg font-black text-white uppercase tracking-tight">
-              Evolución Colectiva por Jornadas (J1 a J5)
+              Evolución Colectiva por Jornadas ({jornadasRangeLabel})
             </h3>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Trayectoria y progresión de puntos acumulados en el Grupo 50. Selecciona equipos para comparar curvas.
+            Trayectoria y progresión de puntos acumulados en {competitionConfig?.categoryName || selectedClubTeam || 'la competición'}. Selecciona equipos para comparar curvas.
           </p>
         </div>
 
@@ -151,7 +186,7 @@ export const RivalJornadasEvolution: React.FC<RivalJornadasEvolutionProps> = ({
               <span>{s.team.shortName}</span>
               {s.team.isMyTeam && (
                 <span className="text-[9px] bg-emerald-500/20 text-emerald-300 px-1 py-0.2 rounded font-black">
-                  AFE 'B'
+                  {selectedClubTeam || 'MI EQUIPO'}
                 </span>
               )}
             </button>
@@ -179,7 +214,7 @@ export const RivalJornadasEvolution: React.FC<RivalJornadasEvolutionProps> = ({
                 fontSize={11} 
                 allowDecimals={false}
                 reversed={metric === 'posicion'} // 1st is on top
-                domain={metric === 'posicion' ? [1, 14] : ['auto', 'auto']}
+                domain={metric === 'posicion' ? [1, Math.max(stats.length, 2)] : ['auto', 'auto']}
                 tickLine={false}
               />
               <Tooltip

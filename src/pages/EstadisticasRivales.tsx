@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   Trophy, 
   BarChart3, 
@@ -19,12 +19,13 @@ import {
   FileText,
   BrainCircuit,
   LayoutDashboard,
-  Globe
+  Globe,
+  UserCheck
 } from 'lucide-react';
 import { CLUB_TEAMS } from '@/types';
-import { getTeamCompetitionConfig, getTeamRivals, COMPETITION_UPDATED_EVENT } from '@/lib/teamCompetitions';
+import { getTeamCompetitionConfig, getTeamRivals, hasConfiguredCompetition, COMPETITION_UPDATED_EVENT } from '@/lib/teamCompetitions';
 import { ACTAS_DATA_UPDATED } from '@/lib/actasArbitrales';
-import { computeLiveTeamCollectiveStats } from '@/lib/liveRivalStats';
+import { computeLiveTeamCollectiveStats, syncTeamWithFederationFull } from '@/lib/liveRivalStats';
 import TeamCompetitionManagerModal from '@/components/competitions/TeamCompetitionManagerModal';
 import { Button } from '@/components/ui/button';
 import { RivalAttributionBanner } from '@/components/rivales/RivalAttributionBanner';
@@ -40,7 +41,9 @@ import { RivalHeadToHead } from '@/components/rivales/RivalHeadToHead';
 import { RivalTechnicalReport } from '@/components/rivales/RivalTechnicalReport';
 import { RivalTacticalSimulator } from '@/components/rivales/RivalTacticalSimulator';
 import { RivalComprehensiveDashboard } from '@/components/rivales/RivalComprehensiveDashboard';
+import { RivalTeamPlayersView } from '@/components/rivales/RivalTeamPlayersView';
 import { RivalSyncModal } from '@/components/rivales/RivalSyncModal';
+import { ActasCoverageAlert } from '@/components/rivales/ActasCoverageAlert';
 import { toast } from 'sonner';
 
 type ActiveTab = 
@@ -54,7 +57,8 @@ type ActiveTab =
   | 'franjas' 
   | 'disciplina' 
   | 'evolucion' 
-  | 'dossier' 
+  | 'dossier'
+  | 'jugadoras'
   | 'comparador';
 
 export default function EstadisticasRivales() {
@@ -79,26 +83,76 @@ export default function EstadisticasRivales() {
   const currentConfig = useMemo(() => getTeamCompetitionConfig(selectedClubTeam), [selectedClubTeam, compVersion]);
   const currentRivals = useMemo(() => getTeamRivals(selectedClubTeam), [selectedClubTeam, compVersion]);
 
-  const [selectedTeamId, setSelectedTeamId] = useState<string>('team-afe-b');
-  const [compareTeamA, setCompareTeamA] = useState<string>('team-afe-b');
-  const [compareTeamB, setCompareTeamB] = useState<string>('team-retiro-sur');
+  const [selectedTeamId, setSelectedTeamId] = useState<string>(() => {
+    const initialRivals = getTeamRivals(CLUB_TEAMS[0]);
+    try {
+      const stored = sessionStorage.getItem(`rivales_selected_team_${CLUB_TEAMS[0]}`);
+      if (stored && initialRivals.some((r) => r.id === stored)) return stored;
+    } catch {
+      // Ignore storage errors
+    }
+    return initialRivals.find((r) => r.isMyTeam)?.id || initialRivals[0]?.id || '';
+  });
+  const [compareTeamA, setCompareTeamA] = useState<string>(() => {
+    const initialRivals = getTeamRivals(CLUB_TEAMS[0]);
+    return initialRivals.find((r) => r.isMyTeam)?.id || initialRivals[0]?.id || '';
+  });
+  const [compareTeamB, setCompareTeamB] = useState<string>(() => {
+    const initialRivals = getTeamRivals(CLUB_TEAMS[0]);
+    return initialRivals.find((r) => !r.isMyTeam)?.id || initialRivals[1]?.id || initialRivals[0]?.id || '';
+  });
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [isQuickSyncing, setIsQuickSyncing] = useState(false);
   const [dataVersion, setDataVersion] = useState(0);
+  const prevClubTeamRef = useRef<string | null>(null);
 
-  // Sync selectedTeamId with active club team
+  // Persist selectedTeamId per club team so reloads and syncs preserve the active rival team without cross-team leaks
   useEffect(() => {
+    if (!selectedTeamId || !currentRivals.some((r) => r.id === selectedTeamId)) return;
+    try {
+      sessionStorage.setItem(`rivales_selected_team_${selectedClubTeam}`, selectedTeamId);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [selectedClubTeam, selectedTeamId, currentRivals]);
+
+  // Preserve selected rival team across syncs/updates/reloads; only fall back when club team changes or team disappears
+  useEffect(() => {
+    const clubChanged = prevClubTeamRef.current !== null && prevClubTeamRef.current !== selectedClubTeam;
+    prevClubTeamRef.current = selectedClubTeam;
+
     const myTeam = currentRivals.find(r => r.isMyTeam);
     const firstRival = currentRivals.find(r => !r.isMyTeam);
-    if (myTeam) {
-      setSelectedTeamId(myTeam.id);
-      setCompareTeamA(myTeam.id);
-    } else if (currentRivals[0]) {
-      setSelectedTeamId(currentRivals[0].id);
-      setCompareTeamA(currentRivals[0].id);
+    let storedForClub = '';
+    try {
+      storedForClub = sessionStorage.getItem(`rivales_selected_team_${selectedClubTeam}`) || '';
+    } catch {
+      storedForClub = '';
     }
-    if (firstRival) {
-      setCompareTeamB(firstRival.id);
-    }
+
+    setSelectedTeamId((prev) => {
+      if (!clubChanged && prev && currentRivals.some((r) => r.id === prev)) {
+        return prev;
+      }
+      if (storedForClub && currentRivals.some((r) => r.id === storedForClub)) {
+        return storedForClub;
+      }
+      return myTeam?.id || currentRivals[0]?.id || '';
+    });
+
+    setCompareTeamA((prev) => {
+      if (!clubChanged && prev && currentRivals.some((r) => r.id === prev)) {
+        return prev;
+      }
+      return myTeam?.id || currentRivals[0]?.id || '';
+    });
+
+    setCompareTeamB((prev) => {
+      if (!clubChanged && prev && currentRivals.some((r) => r.id === prev)) {
+        return prev;
+      }
+      return firstRival?.id || currentRivals[1]?.id || currentRivals[0]?.id || '';
+    });
   }, [selectedClubTeam, currentRivals]);
 
   // Re-compute all stats whenever dataVersion, currentConfig or selectedClubTeam updates
@@ -150,6 +204,7 @@ export default function EstadisticasRivales() {
     { id: 'disciplina', label: 'Disciplina', icon: ShieldAlert },
     { id: 'evolucion', label: 'Evolución', icon: TrendingUp },
     { id: 'dossier', label: 'Ficha 360°', icon: Users },
+    { id: 'jugadoras', label: 'Jugadoras', icon: UserCheck },
     { id: 'comparador', label: 'Comparador', icon: Swords },
   ];
 
@@ -212,6 +267,7 @@ export default function EstadisticasRivales() {
       <RivalAttributionBanner 
         onOpenSyncModal={() => setIsSyncModalOpen(true)}
         dataVersion={dataVersion}
+        selectedClubTeam={selectedClubTeam}
         competitionConfig={currentConfig}
       />
 
@@ -224,8 +280,10 @@ export default function EstadisticasRivales() {
           </div>
           <div className="min-w-0">
             <span className="text-[10px] uppercase font-bold text-slate-500 block">Líder del Grupo</span>
-            <h4 className="text-sm font-black text-white truncate">{lider?.team.shortName}</h4>
-            <p className="text-[11px] text-amber-400 font-semibold">{lider?.puntos} pts • {lider?.gf} GF</p>
+            <h4 className="text-sm font-black text-white truncate">{lider?.team.shortName || 'Sin datos'}</h4>
+            <p className="text-[11px] text-amber-400 font-semibold">
+              {lider ? `${lider.puntos} pts • ${lider.gf} GF` : 'Pendiente de sincronizar'}
+            </p>
           </div>
         </div>
 
@@ -236,8 +294,14 @@ export default function EstadisticasRivales() {
           </div>
           <div className="min-w-0">
             <span className="text-[10px] uppercase font-bold text-emerald-400 block">Nuestro Equipo</span>
-            <h4 className="text-sm font-black text-white truncate">{ourTeam?.team.shortName}</h4>
-            <p className="text-[11px] text-emerald-400 font-semibold">{ourTeam?.pos}º Puesto • {ourTeam?.puntos} pts</p>
+            <h4 className="text-sm font-black text-white truncate">{ourTeam?.team.shortName || selectedClubTeam}</h4>
+            <p className="text-[11px] text-emerald-400 font-semibold truncate">
+              {ourTeam
+                ? `${ourTeam.pos}º Puesto • ${ourTeam.puntos} pts`
+                : hasConfiguredCompetition(currentConfig)
+                  ? `${currentConfig.categoryName}${currentRivals.length > 0 ? ` (${currentRivals.length} equipos)` : ''}`
+                  : 'Sin competición vinculada'}
+            </p>
           </div>
         </div>
 
@@ -268,7 +332,7 @@ export default function EstadisticasRivales() {
 
       {/* 3. Navigation Sub-Tabs: 100% visible on screen without scroll */}
       <div className="bg-slate-900/90 border border-slate-800 p-1.5 rounded-2xl shadow-xl">
-        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-12 gap-1.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 gap-1.5">
           {tabsConfig.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -293,110 +357,247 @@ export default function EstadisticasRivales() {
 
       {/* 4. Active Tab Content */}
       <div className="space-y-6">
-        {activeTab === 'general' && (
-          <RivalGeneralTable
-            stats={stats}
-            onSelectTeam={handleSelectTeamFromTable}
-            selectedTeamId={selectedTeamId}
-            selectedClubTeam={selectedClubTeam}
-            competitionConfig={currentConfig}
-            onDataUpdated={() => setDataVersion(v => v + 1)}
-          />
-        )}
+        {stats.length === 0 && activeTab !== 'jugadoras' ? (
+          <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-8 text-center space-y-4 shadow-xl">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
+              <Globe className="w-7 h-7" />
+            </div>
+            {hasConfiguredCompetition(currentConfig) ? (
+              <>
+                <div className="space-y-1.5 max-w-xl mx-auto">
+                  <h3 className="text-lg font-black text-white uppercase tracking-tight">
+                    {selectedClubTeam} • {currentConfig.categoryName}
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Competición vinculada (Competición {currentConfig.competicionId} / Grupo {currentConfig.grupoId} • {currentConfig.matchDurationMinutes || 90} min). Pulsa sincronizar para descargar los equipos, clasificación y actas oficiales de la RFFM.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                  <Button
+                    type="button"
+                    disabled={isQuickSyncing}
+                    onClick={async () => {
+                      setIsQuickSyncing(true);
+                      const toastId = toast.loading(`Sincronizando ${selectedClubTeam} con RFFM...`);
+                      try {
+                        const res = await syncTeamWithFederationFull(selectedClubTeam);
+                        setCompVersion((v) => v + 1);
+                        setDataVersion((v) => v + 1);
+                        toast.success(
+                          `Sincronizado: ${res.config.categoryName} (${res.config.rivals.length} equipos).`,
+                          { id: toastId }
+                        );
+                      } catch (err: any) {
+                        toast.error(err?.message || 'Error al sincronizar con RFFM.', { id: toastId });
+                      } finally {
+                        setIsQuickSyncing(false);
+                      }
+                    }}
+                    className="text-xs font-black uppercase tracking-wider bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 rounded-xl cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-4 h-4 mr-1.5 ${isQuickSyncing ? 'animate-spin' : ''}`} />
+                    <span>{isQuickSyncing ? 'Sincronizando RFFM...' : `Sincronizar Equipos de ${selectedClubTeam}`}</span>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setShowCompModal(true)}
+                    className="text-xs font-bold border-slate-700 text-slate-300 hover:text-white px-4 py-2.5 rounded-xl cursor-pointer"
+                  >
+                    <Globe className="w-4 h-4 mr-1.5" />
+                    <span>Gestionar URL RFFM</span>
+                  </Button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="space-y-1.5 max-w-xl mx-auto">
+                  <h3 className="text-lg font-black text-white uppercase tracking-tight">
+                    {selectedClubTeam} sin competición RFFM vinculada
+                  </h3>
+                  <p className="text-xs text-slate-400 leading-relaxed">
+                    Cada equipo del club mantiene su propia competición independiente. Vincula la URL oficial del calendario RFFM de <strong>{selectedClubTeam}</strong> para cargar su clasificación, rivales, jornadas, actas y duración reglamentaria ({currentConfig.matchDurationMinutes || 90} min).
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                  <Button
+                    type="button"
+                    onClick={() => setShowCompModal(true)}
+                    className="text-xs font-black uppercase tracking-wider bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 rounded-xl cursor-pointer"
+                  >
+                    <Globe className="w-4 h-4 mr-1.5" />
+                    <span>Vincular Calendario RFFM de {selectedClubTeam}</span>
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <>
+            {activeTab !== 'jugadoras' && (
+              <ActasCoverageAlert
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onDataUpdated={() => setDataVersion(v => v + 1)}
+                contextHint={
+                  activeTab === 'cambios'
+                    ? 'substitutions'
+                    : activeTab === 'franjas' || activeTab === 'cronometria'
+                    ? 'goals'
+                    : activeTab === 'disciplina'
+                    ? 'discipline'
+                    : 'general'
+                }
+              />
+            )}
 
-        {activeTab === 'dashboard' && (
-          <RivalComprehensiveDashboard
-            stats={stats}
-            initialTeamId={selectedTeamId}
-            onOpenSimulator={handleOpenSimulator}
-            onOpenReport={handlePrepareReport}
-            onOpenDossier={handleSelectTeamFromTable}
-          />
-        )}
+            {activeTab === 'general' && (
+              <RivalGeneralTable
+                stats={stats}
+                onSelectTeam={handleSelectTeamFromTable}
+                selectedTeamId={selectedTeamId}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onDataUpdated={() => setDataVersion(v => v + 1)}
+              />
+            )}
 
-        {activeTab === 'simulador' && (
-          <RivalTacticalSimulator
-            stats={stats}
-            initialTeamId={selectedTeamId}
-            onOpenReport={handlePrepareReport}
-            onOpenDashboard={handleOpenDashboard}
-          />
-        )}
+            {activeTab === 'dashboard' && (
+              <RivalComprehensiveDashboard
+                stats={stats}
+                initialTeamId={selectedTeamId}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeamId={(id) => setSelectedTeamId(id)}
+                onOpenSimulator={handleOpenSimulator}
+                onOpenReport={handlePrepareReport}
+                onOpenDossier={handleSelectTeamFromTable}
+              />
+            )}
 
-        {activeTab === 'rankings' && (
-          <RivalRankings
-            stats={stats}
-            onSelectTeam={handleSelectTeamFromTable}
-          />
-        )}
+            {activeTab === 'simulador' && (
+              <RivalTacticalSimulator
+                stats={stats}
+                initialTeamId={selectedTeamId}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeamId={(id) => setSelectedTeamId(id)}
+                onOpenReport={handlePrepareReport}
+                onOpenDashboard={handleOpenDashboard}
+              />
+            )}
 
-        {activeTab === 'informe' && (
-          <RivalTechnicalReport
-            stats={stats}
-            initialTeamId={selectedTeamId}
-            onSelectTeamDossier={handleSelectTeamFromTable}
-            onOpenSimulator={handleOpenSimulator}
-          />
-        )}
+            {activeTab === 'rankings' && (
+              <RivalRankings
+                stats={stats}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeam={handleSelectTeamFromTable}
+              />
+            )}
 
-        {activeTab === 'cambios' && (
-          <RivalSubstitutionsChart
-            stats={stats}
-            onSelectTeam={handleSelectTeamFromTable}
-          />
-        )}
+            {activeTab === 'informe' && (
+              <RivalTechnicalReport
+                stats={stats}
+                initialTeamId={selectedTeamId}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeamId={(id) => setSelectedTeamId(id)}
+                onSelectTeamDossier={handleSelectTeamFromTable}
+                onOpenSimulator={handleOpenSimulator}
+              />
+            )}
 
-        {activeTab === 'cronometria' && (
-          <RivalGoalTimingChart
-            stats={stats}
-            onSelectTeam={handleSelectTeamFromTable}
-          />
-        )}
+            {activeTab === 'cambios' && (
+              <RivalSubstitutionsChart
+                stats={stats}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeam={handleSelectTeamFromTable}
+              />
+            )}
 
-        {activeTab === 'franjas' && (
-          <RivalIntervalsChart
-            stats={stats}
-            selectedTeamId={selectedTeamId}
-            onSelectTeam={(id) => setSelectedTeamId(id)}
-          />
-        )}
+            {activeTab === 'cronometria' && (
+              <RivalGoalTimingChart
+                stats={stats}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeam={handleSelectTeamFromTable}
+              />
+            )}
 
-        {activeTab === 'disciplina' && (
-          <RivalDisciplineChart
-            stats={stats}
-            selectedClubTeam={selectedClubTeam}
-            onSelectTeam={handleSelectTeamFromTable}
-          />
-        )}
+            {activeTab === 'franjas' && (
+              <RivalIntervalsChart
+                stats={stats}
+                selectedTeamId={selectedTeamId}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeam={(id) => setSelectedTeamId(id)}
+              />
+            )}
 
-        {activeTab === 'evolucion' && (
-          <RivalJornadasEvolution
-            stats={stats}
-            onSelectTeam={handleSelectTeamFromTable}
-          />
-        )}
+            {activeTab === 'disciplina' && (
+              <RivalDisciplineChart
+                stats={stats}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeam={handleSelectTeamFromTable}
+              />
+            )}
 
-        {activeTab === 'dossier' && (
-          <RivalTeamDossier
-            stats={stats}
-            initialTeamId={selectedTeamId}
-            onBack={() => setActiveTab('general')}
-            onSelectCompare={(tA, tB) => handleStartComparison(tA, tB)}
-            onPrepareReport={handlePrepareReport}
-            onOpenSimulator={handleOpenSimulator}
-          />
-        )}
+            {activeTab === 'evolucion' && (
+              <RivalJornadasEvolution
+                stats={stats}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeam={handleSelectTeamFromTable}
+              />
+            )}
 
-        {activeTab === 'comparador' && (
-          <RivalHeadToHead
-            stats={stats}
-            initialTeamAId={compareTeamA}
-            initialTeamBId={compareTeamB}
-            onSelectTeamDossier={(id) => {
-              setSelectedTeamId(id);
-              setActiveTab('dossier');
-            }}
-          />
+            {activeTab === 'dossier' && (
+              <RivalTeamDossier
+                stats={stats}
+                initialTeamId={selectedTeamId}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeamId={(id) => setSelectedTeamId(id)}
+                onBack={() => setActiveTab('general')}
+                onSelectCompare={(tA, tB) => handleStartComparison(tA, tB)}
+                onPrepareReport={handlePrepareReport}
+                onOpenSimulator={handleOpenSimulator}
+                onOpenPlayers={(id) => {
+                  setSelectedTeamId(id);
+                  setActiveTab('jugadoras');
+                }}
+              />
+            )}
+
+            {activeTab === 'jugadoras' && (
+              <RivalTeamPlayersView
+                stats={stats}
+                competitionConfig={currentConfig}
+                selectedClubTeam={selectedClubTeam}
+                selectedTeamId={selectedTeamId}
+                onSelectTeamId={(id) => setSelectedTeamId(id)}
+                onOpenSyncModal={() => setIsSyncModalOpen(true)}
+                onOpenCompetitionManager={() => setShowCompModal(true)}
+              />
+            )}
+
+            {activeTab === 'comparador' && (
+              <RivalHeadToHead
+                stats={stats}
+                initialTeamAId={compareTeamA}
+                initialTeamBId={compareTeamB}
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onSelectTeamDossier={(id) => {
+                  setSelectedTeamId(id);
+                  setActiveTab('dossier');
+                }}
+              />
+            )}
+          </>
         )}
       </div>
 

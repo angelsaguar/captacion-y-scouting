@@ -1,14 +1,15 @@
 import React, { useState, useMemo } from 'react';
 import { TeamCollectiveStats, GoalTimingRecord } from '@/types/rivals';
+import { getFranjasForDuration } from '@/data/rivalStatsData';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
+import { getTeamActasCoverageStatus } from '@/lib/liveRivalStats';
 import { 
   Zap, 
   Clock, 
   Hourglass, 
   ShieldAlert, 
-  ShieldCheck, 
   FileText, 
   BarChart3, 
-  Flame, 
   ChevronRight, 
   SlidersHorizontal,
   Info
@@ -20,12 +21,15 @@ import {
   YAxis, 
   CartesianGrid, 
   Tooltip, 
-  Legend, 
   ResponsiveContainer 
 } from 'recharts';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+
 interface RivalGoalTimingChartProps {
   stats: TeamCollectiveStats[];
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
   onSelectTeam?: (teamId: string) => void;
 }
 
@@ -34,17 +38,37 @@ type TimingMetric = 'rapido_marcado' | 'tardio_marcado' | 'rapido_encajado' | 't
 
 export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
   stats,
+  selectedClubTeam,
+  competitionConfig,
   onSelectTeam
 }) => {
   const [viewMode, setViewMode] = useState<ViewMode>('chart');
   const [activeMetricRanking, setActiveMetricRanking] = useState<TimingMetric>('rapido_marcado');
 
-  // Calculate absolute extremes across the whole group
+  const duration = resolveCompetitionMatchDuration(
+    competitionConfig || (selectedClubTeam ? { teamName: selectedClubTeam } : undefined)
+  );
+  const totalMinutes = duration.totalMinutes;
+  const halfMinutes = duration.halfMinutes;
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+  const franjas = useMemo(() => getFranjasForDuration(totalMinutes), [totalMinutes]);
+  const coverage = useMemo(
+    () => getTeamActasCoverageStatus(selectedClubTeam || competitionConfig?.teamName || '', competitionConfig),
+    [selectedClubTeam, competitionConfig]
+  );
+
+  const myTeamShortBadge = useMemo(() => {
+    const myTeam = stats.find(s => s.team.isMyTeam);
+    return selectedClubTeam || myTeam?.team.shortName || 'NUESTRO';
+  }, [stats, selectedClubTeam]);
+
+  // Calculate absolute extremes across the active competition
   const records = useMemo(() => {
     let bestRapidoMarcado: { team: TeamCollectiveStats; record: GoalTimingRecord } | null = null;
     let bestTardioMarcado: { team: TeamCollectiveStats; record: GoalTimingRecord } | null = null;
     let bestRapidoEncajado: { team: TeamCollectiveStats; record: GoalTimingRecord } | null = null;
     let bestTardioEncajado: { team: TeamCollectiveStats; record: GoalTimingRecord } | null = null;
+    let maxObservedMinute = totalMinutes;
 
     stats.forEach(s => {
       // 1. Gol más rápido metido (mínimo minuto)
@@ -55,6 +79,9 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
       }
       // 2. Gol más tardío metido (máximo minuto)
       if (s.goalTiming.masTardioMarcado) {
+        if (s.goalTiming.masTardioMarcado.minuto > maxObservedMinute) {
+          maxObservedMinute = s.goalTiming.masTardioMarcado.minuto;
+        }
         if (!bestTardioMarcado || s.goalTiming.masTardioMarcado.minuto > bestTardioMarcado.record.minuto) {
           bestTardioMarcado = { team: s, record: s.goalTiming.masTardioMarcado };
         }
@@ -67,6 +94,9 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
       }
       // 4. Gol más tardío encajado (máximo minuto)
       if (s.goalTiming.masTardioEncajado) {
+        if (s.goalTiming.masTardioEncajado.minuto > maxObservedMinute) {
+          maxObservedMinute = s.goalTiming.masTardioEncajado.minuto;
+        }
         if (!bestTardioEncajado || s.goalTiming.masTardioEncajado.minuto > bestTardioEncajado.record.minuto) {
           bestTardioEncajado = { team: s, record: s.goalTiming.masTardioEncajado };
         }
@@ -77,11 +107,21 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
       rapidoMarcado: bestRapidoMarcado,
       tardioMarcado: bestTardioMarcado,
       rapidoEncajado: bestRapidoEncajado,
-      tardioEncajado: bestTardioEncajado
+      tardioEncajado: bestTardioEncajado,
+      maxObservedMinute
     };
-  }, [stats]);
+  }, [stats, totalMinutes]);
 
-  // Data for the Recharts BarChart (0 to 70 minutes scale)
+  const chartScaleMax = Math.max(totalMinutes, records.maxObservedMinute);
+  const chartTicks = useMemo(() => {
+    const base = [0, ...franjas.map(f => f.minEnd)];
+    if (chartScaleMax > totalMinutes && !base.includes(chartScaleMax)) {
+      base.push(chartScaleMax);
+    }
+    return Array.from(new Set(base)).sort((a, b) => a - b);
+  }, [franjas, chartScaleMax, totalMinutes]);
+
+  // Data for the Recharts BarChart (0 to regulation minutes scale)
   const chartData = useMemo(() => {
     return stats.map(s => {
       return {
@@ -92,7 +132,6 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
         'Gol +Tardío Metido': s.goalTiming.masTardioMarcado ? s.goalTiming.masTardioMarcado.minuto : null,
         'Gol +Rápido Encajado': s.goalTiming.masRapidoEncajado ? s.goalTiming.masRapidoEncajado.minuto : null,
         'Gol +Tardío Encajado': s.goalTiming.masTardioEncajado ? s.goalTiming.masTardioEncajado.minuto : null,
-        // Raw records for tooltips
         raw: s.goalTiming
       };
     });
@@ -121,6 +160,8 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
     }
   }, [stats, activeMetricRanking]);
 
+  const toTrackPct = (min: number) => Math.min(100, Math.max(0, (min / totalMinutes) * 100));
+
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 shadow-xl space-y-6">
       
@@ -134,7 +175,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
             </h3>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Análisis de los minutos oficiales en acta: gol más rápido y más tardío marcado, y gol más rápido y más tardío encajado (duración 70').
+            Análisis de los minutos oficiales en acta: gol más rápido y más tardío marcado, y gol más rápido y más tardío encajado (duración {totalMinutes}').
           </p>
         </div>
 
@@ -160,7 +201,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
             }`}
           >
             <Hourglass className="w-3.5 h-3.5" />
-            <span>Líneas de Tiempo (0'-70')</span>
+            <span>Líneas de Tiempo (0'-{totalMinutes}')</span>
           </button>
           <button
             onClick={() => setViewMode('ranking')}
@@ -176,7 +217,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
         </div>
       </div>
 
-      {/* 4 Absolute Records Cards of Grupo 50 */}
+      {/* 4 Absolute Records Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         
         {/* Record 1: Gol más rápido metido */}
@@ -193,25 +234,35 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
 
           <div className="flex items-baseline gap-2">
             <span className="text-3xl font-black text-white">
-              Minuto {records.rapidoMarcado?.record.minuto}'
+              {records.rapidoMarcado
+                ? `Minuto ${records.rapidoMarcado.record.minuto}'`
+                : coverage.status === 'pending_download'
+                ? 'Pend. actas'
+                : 'Sin registro'}
             </span>
-            <span className="text-xs font-bold text-emerald-400 uppercase">
-              1T (Arranque)
-            </span>
+            {records.rapidoMarcado && (
+              <span className="text-xs font-bold text-emerald-400 uppercase">
+                {records.rapidoMarcado.record.minuto <= halfMinutes ? '1T (Arranque)' : '2T'}
+              </span>
+            )}
           </div>
 
           <div className="pt-1 border-t border-slate-800/80 flex items-center justify-between text-xs">
             <div className="min-w-0">
               <span className="font-bold text-slate-200 block truncate">
-                {records.rapidoMarcado?.team.team.shortName}
+                {records.rapidoMarcado?.team.team.shortName || (coverage.status === 'pending_download' ? 'Descarga pendiente' : 'Sin goles')}
               </span>
               <span className="text-[10px] text-slate-500 block truncate">
-                Jornada {records.rapidoMarcado?.record.jornada} vs {records.rapidoMarcado?.record.rivalShortName}
+                {records.rapidoMarcado
+                  ? `Jornada ${records.rapidoMarcado.record.jornada} vs ${records.rapidoMarcado.record.rivalShortName}`
+                  : coverage.status === 'pending_download'
+                  ? `${coverage.totalPlayedWithCodacta} actas por descargar`
+                  : 'Cero goles con minuto en acta'}
               </span>
             </div>
             {records.rapidoMarcado?.team.team.isMyTeam && (
               <span className="text-[9px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded font-black">
-                AFE 'B'
+                {myTeamShortBadge}
               </span>
             )}
           </div>
@@ -231,25 +282,29 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
 
           <div className="flex items-baseline gap-2">
             <span className="text-3xl font-black text-white">
-              Minuto {records.tardioMarcado?.record.minuto}'
+              {records.tardioMarcado ? `Minuto ${records.tardioMarcado.record.minuto}'` : 'Sin registro'}
             </span>
-            <span className="text-xs font-bold text-cyan-400 uppercase">
-              2T (Final)
-            </span>
+            {records.tardioMarcado && (
+              <span className="text-xs font-bold text-cyan-400 uppercase">
+                {records.tardioMarcado.record.minuto <= halfMinutes ? '1T' : '2T (Final)'}
+              </span>
+            )}
           </div>
 
           <div className="pt-1 border-t border-slate-800/80 flex items-center justify-between text-xs">
             <div className="min-w-0">
               <span className="font-bold text-slate-200 block truncate">
-                {records.tardioMarcado?.team.team.shortName}
+                {records.tardioMarcado?.team.team.shortName || 'Pendiente de actas'}
               </span>
               <span className="text-[10px] text-slate-500 block truncate">
-                Jornada {records.tardioMarcado?.record.jornada} vs {records.tardioMarcado?.record.rivalShortName}
+                {records.tardioMarcado
+                  ? `Jornada ${records.tardioMarcado.record.jornada} vs ${records.tardioMarcado.record.rivalShortName}`
+                  : 'Sin goles registrados'}
               </span>
             </div>
             {records.tardioMarcado?.team.team.isMyTeam && (
               <span className="text-[9px] bg-cyan-500/20 text-cyan-300 px-1.5 py-0.5 rounded font-black">
-                AFE 'B'
+                {myTeamShortBadge}
               </span>
             )}
           </div>
@@ -269,25 +324,29 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
 
           <div className="flex items-baseline gap-2">
             <span className="text-3xl font-black text-white">
-              Minuto {records.rapidoEncajado?.record.minuto}'
+              {records.rapidoEncajado ? `Minuto ${records.rapidoEncajado.record.minuto}'` : 'Sin registro'}
             </span>
-            <span className="text-xs font-bold text-amber-400 uppercase">
-              Gol Tempranero
-            </span>
+            {records.rapidoEncajado && (
+              <span className="text-xs font-bold text-amber-400 uppercase">
+                Gol Tempranero
+              </span>
+            )}
           </div>
 
           <div className="pt-1 border-t border-slate-800/80 flex items-center justify-between text-xs">
             <div className="min-w-0">
               <span className="font-bold text-slate-200 block truncate">
-                {records.rapidoEncajado?.team.team.shortName}
+                {records.rapidoEncajado?.team.team.shortName || 'Pendiente de actas'}
               </span>
               <span className="text-[10px] text-slate-500 block truncate">
-                Jornada {records.rapidoEncajado?.record.jornada} vs {records.rapidoEncajado?.record.rivalShortName}
+                {records.rapidoEncajado
+                  ? `Jornada ${records.rapidoEncajado.record.jornada} vs ${records.rapidoEncajado.record.rivalShortName}`
+                  : 'Sin goles encajados'}
               </span>
             </div>
             {records.rapidoEncajado?.team.team.isMyTeam && (
               <span className="text-[9px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded font-black">
-                AFE 'B'
+                {myTeamShortBadge}
               </span>
             )}
           </div>
@@ -307,25 +366,29 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
 
           <div className="flex items-baseline gap-2">
             <span className="text-3xl font-black text-white">
-              Minuto {records.tardioEncajado?.record.minuto}'
+              {records.tardioEncajado ? `Minuto ${records.tardioEncajado.record.minuto}'` : 'Sin registro'}
             </span>
-            <span className="text-xs font-bold text-rose-400 uppercase">
-              Descuento / 2T
-            </span>
+            {records.tardioEncajado && (
+              <span className="text-xs font-bold text-rose-400 uppercase">
+                Descuento / 2T
+              </span>
+            )}
           </div>
 
           <div className="pt-1 border-t border-slate-800/80 flex items-center justify-between text-xs">
             <div className="min-w-0">
               <span className="font-bold text-slate-200 block truncate">
-                {records.tardioEncajado?.team.team.shortName}
+                {records.tardioEncajado?.team.team.shortName || 'Pendiente de actas'}
               </span>
               <span className="text-[10px] text-slate-500 block truncate">
-                Jornada {records.tardioEncajado?.record.jornada} vs {records.tardioEncajado?.record.rivalShortName}
+                {records.tardioEncajado
+                  ? `Jornada ${records.tardioEncajado.record.jornada} vs ${records.tardioEncajado.record.rivalShortName}`
+                  : 'Sin goles encajados'}
               </span>
             </div>
             {records.tardioEncajado?.team.team.isMyTeam && (
               <span className="text-[9px] bg-rose-500/20 text-rose-300 px-1.5 py-0.5 rounded font-black">
-                AFE 'B'
+                {myTeamShortBadge}
               </span>
             )}
           </div>
@@ -340,7 +403,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
             <div>
               <h4 className="text-xs font-black text-white uppercase tracking-wider flex items-center gap-2">
                 <BarChart3 className="w-4 h-4 text-emerald-400" />
-                Minuto Exacto del Gol en Acta Arbitral (Escala Oficial 1' a 70')
+                Minuto Exacto del Gol en Acta Arbitral (Escala Oficial 1' a {totalMinutes}')
               </h4>
               <p className="text-[11px] text-slate-400">
                 Comparación por equipo: cuánto tarda en abrir y cerrar el marcador a favor y en contra.
@@ -385,8 +448,8 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                 <YAxis 
                   stroke="#64748b" 
                   fontSize={11} 
-                  domain={[0, 70]}
-                  ticks={[0, 15, 30, 35, 50, 65, 70]}
+                  domain={[0, chartScaleMax]}
+                  ticks={chartTicks}
                   unit="'"
                 />
                 <Tooltip
@@ -425,21 +488,21 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
           <div className="flex items-center gap-2 text-[11px] text-slate-500 pt-1">
             <Info className="w-3.5 h-3.5 text-blue-400" />
             <span>
-              Línea vertical divisoria: <strong>35'</strong> marca el descanso reglamentario de la categoría Infantil.
+              Línea vertical divisoria: <strong>{halfMinutes}'</strong> marca el descanso reglamentario de {categoryLabel}.
             </span>
           </div>
         </div>
       )}
 
-      {/* VIEW 2: HORIZONTAL TIMELINE BARS (0' to 70') */}
+      {/* VIEW 2: HORIZONTAL TIMELINE BARS (0' to totalMinutes') */}
       {viewMode === 'timeline' && (
         <div className="bg-slate-950/70 border border-slate-850 rounded-2xl p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between flex-wrap gap-2">
             <h4 className="text-xs font-black text-white uppercase tracking-wider flex items-center gap-2">
               <Hourglass className="w-4 h-4 text-cyan-400" />
-              Línea de Tiempo del Partido (0' a 70') por Equipo
+              Línea de Tiempo del Partido (0' a {totalMinutes}') por Equipo
             </h4>
-            <div className="flex items-center gap-3 text-[11px]">
+            <div className="flex items-center gap-3 text-[11px] flex-wrap">
               <span className="text-emerald-400 font-bold flex items-center gap-1">
                 ● Rápido Marcado
               </span>
@@ -461,11 +524,14 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
               <div className="w-44 shrink-0 font-sans font-bold">Equipo</div>
               <div className="flex-1 flex justify-between relative">
                 <span>0'</span>
-                <span>15'</span>
-                <span className="text-slate-400 font-bold">35' (Descanso)</span>
-                <span>50'</span>
-                <span>65'</span>
-                <span>70'</span>
+                {franjas.map(f => (
+                  <span
+                    key={f.franja}
+                    className={f.minEnd === halfMinutes ? 'text-slate-400 font-bold' : undefined}
+                  >
+                    {f.minEnd === halfMinutes ? `${halfMinutes}' (Descanso)` : `${f.minEnd}'`}
+                  </span>
+                ))}
               </div>
             </div>
 
@@ -474,6 +540,9 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
               const tardioMarcado = s.goalTiming.masTardioMarcado?.minuto ?? null;
               const rapidoEncajado = s.goalTiming.masRapidoEncajado?.minuto ?? null;
               const tardioEncajado = s.goalTiming.masTardioEncajado?.minuto ?? null;
+
+              const leftScored = rapidoMarcado !== null ? toTrackPct(rapidoMarcado) : 0;
+              const rightScored = tardioMarcado !== null ? toTrackPct(tardioMarcado) : 0;
 
               return (
                 <div 
@@ -498,9 +567,9 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                       </span>
                     </div>
 
-                    {/* Timeline Field Track (70 min) */}
+                    {/* Timeline Field Track */}
                     <div className="flex-1 relative h-6 bg-slate-950 rounded-lg border border-slate-800 overflow-hidden flex items-center">
-                      {/* Half-time line (at 50% = 35 min) */}
+                      {/* Half-time line (at 50%) */}
                       <div className="absolute left-1/2 top-0 bottom-0 w-px bg-slate-700 z-0"></div>
 
                       {/* Scored Range Bar (between fastest and latest scored) */}
@@ -508,8 +577,8 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                         <div 
                           className="absolute h-2 bg-emerald-500/25 rounded-full z-1"
                           style={{
-                            left: `${(rapidoMarcado / 70) * 100}%`,
-                            width: `${Math.max(2, ((tardioMarcado - rapidoMarcado) / 70) * 100)}%`
+                            left: `${leftScored}%`,
+                            width: `${Math.max(2, rightScored - leftScored)}%`
                           }}
                         />
                       )}
@@ -518,7 +587,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                       {rapidoMarcado !== null && (
                         <div 
                           className="absolute w-3.5 h-3.5 -ml-1.5 rounded-full bg-emerald-500 border border-white shadow-sm flex items-center justify-center text-[8px] font-black text-slate-950 z-10"
-                          style={{ left: `${(rapidoMarcado / 70) * 100}%` }}
+                          style={{ left: `${toTrackPct(rapidoMarcado)}%` }}
                           title={`Gol más rápido marcado: min ${rapidoMarcado}' (J.${s.goalTiming.masRapidoMarcado?.jornada} vs ${s.goalTiming.masRapidoMarcado?.rivalShortName})`}
                         >
                           {rapidoMarcado}
@@ -529,7 +598,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                       {tardioMarcado !== null && (
                         <div 
                           className="absolute w-3.5 h-3.5 -ml-1.5 rounded-full bg-cyan-400 border border-white shadow-sm flex items-center justify-center text-[8px] font-black text-slate-950 z-10"
-                          style={{ left: `${(tardioMarcado / 70) * 100}%` }}
+                          style={{ left: `${toTrackPct(tardioMarcado)}%` }}
                           title={`Gol más tardío marcado: min ${tardioMarcado}' (J.${s.goalTiming.masTardioMarcado?.jornada} vs ${s.goalTiming.masTardioMarcado?.rivalShortName})`}
                         >
                           {tardioMarcado}
@@ -540,7 +609,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                       {rapidoEncajado !== null && (
                         <div 
                           className="absolute w-3 h-3 -ml-1.5 rotate-45 bg-amber-400 border border-slate-950 shadow-sm z-5"
-                          style={{ left: `${(rapidoEncajado / 70) * 100}%` }}
+                          style={{ left: `${toTrackPct(rapidoEncajado)}%` }}
                           title={`Gol más rápido encajado: min ${rapidoEncajado}' (J.${s.goalTiming.masRapidoEncajado?.jornada} vs ${s.goalTiming.masRapidoEncajado?.rivalShortName})`}
                         />
                       )}
@@ -549,7 +618,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                       {tardioEncajado !== null && (
                         <div 
                           className="absolute w-3 h-3 -ml-1.5 rotate-45 bg-rose-500 border border-slate-950 shadow-sm z-5"
-                          style={{ left: `${(tardioEncajado / 70) * 100}%` }}
+                          style={{ left: `${toTrackPct(tardioEncajado)}%` }}
                           title={`Gol más tardío encajado: min ${tardioEncajado}' (J.${s.goalTiming.masTardioEncajado?.jornada} vs ${s.goalTiming.masTardioEncajado?.rivalShortName})`}
                         />
                       )}
@@ -557,9 +626,9 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
 
                     {/* Numeric Summary Pill */}
                     <div className="w-28 shrink-0 text-right text-[11px] font-mono">
-                      <span className="text-emerald-400 font-bold">{rapidoMarcado ? `${rapidoMarcado}'` : '-'}</span>
+                      <span className="text-emerald-400 font-bold">{rapidoMarcado !== null ? `${rapidoMarcado}'` : '-'}</span>
                       <span className="text-slate-600 mx-1">/</span>
-                      <span className="text-cyan-400 font-bold">{tardioMarcado ? `${tardioMarcado}'` : '-'}</span>
+                      <span className="text-cyan-400 font-bold">{tardioMarcado !== null ? `${tardioMarcado}'` : '-'}</span>
                     </div>
                   </div>
                 </div>
@@ -593,7 +662,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
               }`}
             >
               <Hourglass className="w-3.5 h-3.5" />
-              <span>Más Tardío Marcando (Goles hasta el 70')</span>
+              <span>Más Tardío Marcando (Goles hasta el {totalMinutes}')</span>
             </button>
             <button
               onClick={() => setActiveMetricRanking('rapido_encajado')}
@@ -622,24 +691,19 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
             {rankedByMetric.map((item, idx) => {
               let rec: GoalTimingRecord | null = null;
-              let metricTitle = '';
               let badgeColor = '';
 
               if (activeMetricRanking === 'rapido_marcado') {
                 rec = item.goalTiming.masRapidoMarcado;
-                metricTitle = 'Gol Más Rápido Metido';
                 badgeColor = 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
               } else if (activeMetricRanking === 'tardio_marcado') {
                 rec = item.goalTiming.masTardioMarcado;
-                metricTitle = 'Gol Más Tardío Metido';
                 badgeColor = 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40';
               } else if (activeMetricRanking === 'rapido_encajado') {
                 rec = item.goalTiming.masRapidoEncajado;
-                metricTitle = 'Gol Más Rápido Encajado';
                 badgeColor = 'bg-amber-500/20 text-amber-300 border-amber-500/40';
               } else {
                 rec = item.goalTiming.masTardioEncajado;
-                metricTitle = 'Gol Más Tardío Encajado';
                 badgeColor = 'bg-rose-500/20 text-rose-300 border-rose-500/40';
               }
 
@@ -678,7 +742,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                   <div className="mt-2.5 pt-2 border-t border-slate-850 flex items-center justify-between text-[11px] text-slate-400">
                     <span>Acta: Jornada {rec.jornada} vs {rec.rivalShortName}</span>
                     <span className="font-semibold text-slate-300">
-                      {rec.minuto <= 35 ? '1ª Parte' : '2ª Parte'}
+                      {rec.minuto <= halfMinutes ? '1ª Parte' : '2ª Parte'}
                     </span>
                   </div>
                 </div>
@@ -693,10 +757,10 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
         <div className="flex items-center justify-between">
           <h4 className="text-xs font-black text-white uppercase tracking-wider flex items-center gap-2">
             <FileText className="w-4 h-4 text-blue-400" />
-            Tabla Completa de Cronometría por Actas Arbitrales • 14 Equipos Grupo 50
+            Tabla Completa de Cronometría por Actas Arbitrales • {stats.length} Equipos
           </h4>
           <span className="text-[10px] text-slate-400">
-            Fuente oficial: Actas públicas RFFM
+            Fuente oficial: Actas públicas RFFM ({categoryLabel})
           </span>
         </div>
 
@@ -768,7 +832,7 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                         </span>
                         {s.team.isMyTeam && (
                           <span className="text-[9px] bg-emerald-500/20 text-emerald-300 px-1 py-0.2 rounded font-black">
-                            AFE 'B'
+                            {myTeamShortBadge}
                           </span>
                         )}
                       </div>
@@ -786,7 +850,9 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                           </span>
                         </div>
                       ) : (
-                        <span className="text-slate-600 font-medium">Sin goles</span>
+                        <span className="text-slate-500 font-medium">
+                          {s.gf > 0 && coverage.status !== 'complete' && !coverage.isGrupo50Baseline ? 'Pend. acta' : 'Sin goles'}
+                        </span>
                       )}
                     </td>
 
@@ -802,7 +868,9 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                           </span>
                         </div>
                       ) : (
-                        <span className="text-slate-600 font-medium">Sin goles</span>
+                        <span className="text-slate-500 font-medium">
+                          {s.gf > 0 && coverage.status !== 'complete' && !coverage.isGrupo50Baseline ? 'Pend. acta' : 'Sin goles'}
+                        </span>
                       )}
                     </td>
 
@@ -817,6 +885,8 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                             J.{re.jornada} vs {re.rivalShortName}
                           </span>
                         </div>
+                      ) : s.gc > 0 && coverage.status !== 'complete' && !coverage.isGrupo50Baseline ? (
+                        <span className="text-amber-400/80 font-medium">Pend. acta</span>
                       ) : (
                         <span className="text-emerald-400 font-medium">0 encajados</span>
                       )}
@@ -833,6 +903,8 @@ export const RivalGoalTimingChart: React.FC<RivalGoalTimingChartProps> = ({
                             J.{te.jornada} vs {te.rivalShortName}
                           </span>
                         </div>
+                      ) : s.gc > 0 && coverage.status !== 'complete' && !coverage.isGrupo50Baseline ? (
+                        <span className="text-amber-400/80 font-medium">Pend. acta</span>
                       ) : (
                         <span className="text-emerald-400 font-medium">0 encajados</span>
                       )}

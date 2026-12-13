@@ -3,6 +3,111 @@ export interface MatchDurationConfig {
   halfMinutes: number;
   categoryName: string;
   partsLabel: string;
+  source?: 'competition_config' | 'season_catalog' | 'category_default';
+}
+
+export const OFFICIAL_MATCH_DURATION_OPTIONS = [
+  { totalMinutes: 50, halfMinutes: 25, label: '50 min (2 × 25 min) · Benjamín / Fútbol 7' },
+  { totalMinutes: 60, halfMinutes: 30, label: '60 min (2 × 30 min) · Alevín / Fútbol 7-8' },
+  { totalMinutes: 70, halfMinutes: 35, label: '70 min (2 × 35 min) · Infantil' },
+  { totalMinutes: 80, halfMinutes: 40, label: '80 min (2 × 40 min) · Cadete' },
+  { totalMinutes: 90, halfMinutes: 45, label: '90 min (2 × 45 min) · Juvenil / Senior' },
+] as const;
+
+export interface CompetitionDurationRule {
+  temporadaId?: string;
+  competicionId: string;
+  totalMinutes: number;
+  label: string;
+}
+
+/**
+ * Catálogo explícito de reglas reglamentarias por competición y temporada (RFFM)
+ * antes de recurrir a heurísticas sobre el nombre de categoría.
+ */
+export const COMPETITION_SEASON_DURATION_CATALOG: CompetitionDurationRule[] = [
+  {
+    temporadaId: '22',
+    competicionId: '26738324',
+    totalMinutes: 70,
+    label: 'Segunda Infantil (Temp. 2026-2027)'
+  },
+  {
+    temporadaId: '22',
+    competicionId: '27786100',
+    totalMinutes: 90,
+    label: 'Tercera Federación Femenina - Grupo 7 (Temp. 2026-2027)'
+  },
+  {
+    temporadaId: '22',
+    competicionId: '26738262',
+    totalMinutes: 90,
+    label: 'Preferente Fútbol Femenino - Grupo 2 (Temp. 2026-2027)'
+  }
+];
+
+export function isValidRegulationMatchDuration(minutes: unknown): minutes is number {
+  return typeof minutes === 'number' && Number.isInteger(minutes) && minutes >= 30 && minutes <= 120;
+}
+
+export function buildMatchDurationConfig(
+  totalMinutes: number,
+  categoryLabel = 'Competición',
+  source: MatchDurationConfig['source'] = 'competition_config'
+): MatchDurationConfig {
+  const safeTotal = isValidRegulationMatchDuration(totalMinutes) ? totalMinutes : 90;
+  const halfMinutes = Math.round(safeTotal / 2);
+  return {
+    totalMinutes: safeTotal,
+    halfMinutes,
+    categoryName: categoryLabel,
+    partsLabel: `2 partes de ${halfMinutes} min (${safeTotal} min)`,
+    source
+  };
+}
+
+/**
+ * Resolves the official regulation match duration prioritizing:
+ * 1) Explicit `matchDurationMinutes` stored on the competition+season config
+ * 2) Known competition+season catalog entry `(competicionId, temporadaId)`
+ * 3) Category/team name heuristic fallback
+ */
+export function resolveCompetitionMatchDuration(config?: {
+  matchDurationMinutes?: number;
+  categoryName?: string;
+  teamName?: string;
+  competicionId?: string;
+  temporadaId?: string;
+  temporada?: string;
+} | null): MatchDurationConfig {
+  if (config && isValidRegulationMatchDuration(config.matchDurationMinutes)) {
+    return buildMatchDurationConfig(
+      config.matchDurationMinutes,
+      config.categoryName || config.teamName || 'Competición configurada',
+      'competition_config'
+    );
+  }
+
+  const compId = String(config?.competicionId || '').trim();
+  const tempId = String(config?.temporadaId || '').trim();
+  if (compId) {
+    const exactMatch = COMPETITION_SEASON_DURATION_CATALOG.find(
+      (rule) => rule.competicionId === compId && (!rule.temporadaId || !tempId || rule.temporadaId === tempId)
+    );
+    if (exactMatch) {
+      return buildMatchDurationConfig(
+        exactMatch.totalMinutes,
+        config?.categoryName || exactMatch.label,
+        'season_catalog'
+      );
+    }
+  }
+
+  const fallback = getCategoryMatchDuration(config?.categoryName || config?.teamName);
+  return {
+    ...fallback,
+    source: 'category_default'
+  };
 }
 
 /**
@@ -21,7 +126,8 @@ export function getCategoryMatchDuration(teamOrCategory?: string): MatchDuration
       totalMinutes: 70,
       halfMinutes: 35,
       categoryName: 'Infantil',
-      partsLabel: '2 partes de 35 min (70 min)'
+      partsLabel: '2 partes de 35 min (70 min)',
+      source: 'category_default'
     };
   }
 
@@ -31,7 +137,8 @@ export function getCategoryMatchDuration(teamOrCategory?: string): MatchDuration
       totalMinutes: 80,
       halfMinutes: 40,
       categoryName: 'Cadete',
-      partsLabel: '2 partes de 40 min (80 min)'
+      partsLabel: '2 partes de 40 min (80 min)',
+      source: 'category_default'
     };
   }
 
@@ -41,7 +148,8 @@ export function getCategoryMatchDuration(teamOrCategory?: string): MatchDuration
       totalMinutes: 60,
       halfMinutes: 30,
       categoryName: 'Alevín',
-      partsLabel: '2 partes de 30 min (60 min)'
+      partsLabel: '2 partes de 30 min (60 min)',
+      source: 'category_default'
     };
   }
 
@@ -57,7 +165,8 @@ export function getCategoryMatchDuration(teamOrCategory?: string): MatchDuration
       totalMinutes: 50,
       halfMinutes: 25,
       categoryName: 'Benjamín',
-      partsLabel: '2 partes de 25 min (50 min)'
+      partsLabel: '2 partes de 25 min (50 min)',
+      source: 'category_default'
     };
   }
 
@@ -70,7 +179,8 @@ export function getCategoryMatchDuration(teamOrCategory?: string): MatchDuration
     totalMinutes: 90,
     halfMinutes: 45,
     categoryName: catName,
-    partsLabel: '2 partes de 45 min (90 min)'
+    partsLabel: '2 partes de 45 min (90 min)',
+    source: 'category_default'
   };
 }
 

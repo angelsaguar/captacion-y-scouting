@@ -3,11 +3,15 @@ import { ShieldCheck, ExternalLink, RefreshCw, AlertCircle, Calendar, Lock } fro
 import { Button } from '@/components/ui/button';
 
 import { TeamCompetitionConfig } from '@/types/competitions';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
+import { isInfantilGrupo50Team } from '@/lib/teamCompetitions';
+import { isSeniorCompetitionCategory } from '@/lib/rffmPlayerStatsStore';
 
 interface RivalAttributionBannerProps {
   onRefresh?: () => void;
   onOpenSyncModal?: () => void;
   dataVersion?: number;
+  selectedClubTeam?: string;
   competitionConfig?: TeamCompetitionConfig;
 }
 
@@ -15,25 +19,41 @@ export const RivalAttributionBanner: React.FC<RivalAttributionBannerProps> = ({
   onRefresh,
   onOpenSyncModal,
   dataVersion,
+  selectedClubTeam,
   competitionConfig
 }) => {
+  const effectiveTeamName = selectedClubTeam || competitionConfig?.teamName || '';
+  const isGrupo50 =
+    isInfantilGrupo50Team(effectiveTeamName) &&
+    (!competitionConfig?.competicionId || competitionConfig.competicionId === '26738324');
+
   const jornadas = competitionConfig?.jornadasDisputadas || [];
   const activeJornada =
     jornadas.length > 0
       ? Math.max(...jornadas)
-      : (typeof window !== 'undefined' ? Number(localStorage.getItem('rffm_g50_synced_jornadas')) || 5 : 5);
+      : isGrupo50 && typeof window !== 'undefined'
+      ? Number(localStorage.getItem('rffm_g50_synced_jornadas')) || 5
+      : 0;
   const lastSyncFormatted = competitionConfig?.lastSync
     ? new Date(competitionConfig.lastSync).toLocaleString('es-ES')
-    : (typeof window !== 'undefined' ? (localStorage.getItem('rffm_g50_last_sync_time') || '') : '');
+    : isGrupo50 && typeof window !== 'undefined'
+    ? localStorage.getItem('rffm_g50_last_sync_time') || ''
+    : '';
 
-  const categoryLabel = competitionConfig?.categoryName || '2ª INFANTIL GRUPO 50';
+  const categoryLabel =
+    competitionConfig?.categoryName ||
+    (isGrupo50 ? '2ª INFANTIL GRUPO 50' : effectiveTeamName || 'SIN COMPETICIÓN VINCULADA');
   const seasonLabel = competitionConfig?.temporada || '2026-2027';
-  const compId = competitionConfig?.competicionId || '26738324';
-  const grupoId = competitionConfig?.grupoId || '27306559';
+  const temporadaId = competitionConfig?.temporadaId || '22';
+  const compId = competitionConfig?.competicionId || (isGrupo50 ? '26738324' : '');
+  const grupoId = competitionConfig?.grupoId || (isGrupo50 ? '27306559' : '');
   const webUrl =
     competitionConfig?.urlClasificacion ||
     competitionConfig?.urlCalendario ||
-    `https://www.rffm.es/competicion/resultados-y-jornadas?temporada=22&competicion=${compId}&grupo=${grupoId}&jornada=${activeJornada}&tipojuego=1`;
+    (compId && grupoId
+      ? `https://www.rffm.es/competicion/resultados-y-jornadas?temporada=${temporadaId}&competicion=${compId}&grupo=${grupoId}&jornada=${activeJornada || 1}&tipojuego=1`
+      : 'https://www.rffm.es');
+  const isSeniorCategory = isSeniorCompetitionCategory(effectiveTeamName, categoryLabel);
 
   return (
     <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 sm:p-5 shadow-xl backdrop-blur-sm space-y-3">
@@ -54,7 +74,9 @@ export const RivalAttributionBanner: React.FC<RivalAttributionBannerProps> = ({
               </span>
               <span className="text-[10px] uppercase font-bold tracking-wider text-amber-300 bg-amber-500/10 border border-amber-500/20 px-2 py-0.5 rounded-md flex items-center gap-1">
                 <Lock className="w-3 h-3" />
-                Privacidad: Estadísticas Colectivas 100%
+                {isSeniorCategory
+                  ? 'Categoría Senior: nombres RFFM autorizados'
+                  : 'Protección de menores: Iniciales + Dorsal por defecto'}
               </span>
             </div>
             <h2 className="text-sm sm:text-base font-black text-white uppercase tracking-tight mt-1">
@@ -73,7 +95,9 @@ export const RivalAttributionBanner: React.FC<RivalAttributionBannerProps> = ({
               </a>
               {' '}• Última sincronización federativa:{' '}
               <span className="text-slate-200 font-semibold">
-                {`Jornada ${activeJornada} sincronizada (RFFM al día)${lastSyncFormatted ? ` • ${lastSyncFormatted}` : ''}`}
+                {activeJornada > 0
+                  ? `Jornada ${activeJornada} sincronizada (RFFM al día)${lastSyncFormatted ? ` • ${lastSyncFormatted}` : ''}`
+                  : `Pendiente de sincronizar (${effectiveTeamName || 'equipo actual'})`}
               </span>.
             </p>
           </div>
@@ -109,7 +133,9 @@ export const RivalAttributionBanner: React.FC<RivalAttributionBannerProps> = ({
       <div className="bg-slate-950/60 border border-slate-850 rounded-xl p-2.5 px-3 flex items-center gap-2.5 text-[11px] text-slate-400">
         <AlertCircle className="w-4 h-4 text-emerald-400 flex-shrink-0" />
         <p className="leading-tight">
-          <strong className="text-slate-200 font-semibold">Alcance y Protección de Datos:</strong> Todas las métricas mostradas corresponden exclusivamente al rendimiento grupal de los equipos. No se recogen, almacenan ni publican nombres, dorsales ni eventos individuales de menores. Los tiempos de juego corresponden a partidos oficiales de 70 minutos (2 partes de 35 min).
+          <strong className="text-slate-200 font-semibold">Alcance y Protección de Datos:</strong> Las pestañas colectivas muestran únicamente rendimiento grupal. En la pestaña individual <strong>Jugadoras</strong>, {isSeniorCategory
+            ? 'las categorías Senior muestran nombres y apellidos completos oficiales de las actas RFFM únicamente a usuarios del club autenticados y autorizados (identificación por codjugador, sin réplica en la nube).'
+            : 'las categorías Juvenil e inferiores mantienen iniciales y dorsal por defecto para protección de menores; la revelación nominal está restringida bajo autorización del club y aviso de confidencialidad.'} Duración configurada: {resolveCompetitionMatchDuration({ ...competitionConfig, teamName: effectiveTeamName }).partsLabel}.
         </p>
       </div>
     </div>

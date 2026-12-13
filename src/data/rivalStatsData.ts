@@ -13,22 +13,148 @@ import {
   TeamSubstitutionStats
 } from '@/types/rivals';
 
-export const FRANJAS_15M: { franja: Franja15Min; label: string; periodo: '1ª Parte' | '2ª Parte' }[] = [
-  { franja: '0-15', label: "1' a 15'", periodo: '1ª Parte' },
-  { franja: '16-30', label: "16' a 30'", periodo: '1ª Parte' },
-  { franja: '31-35', label: "31' a 35'+ (Final 1T)", periodo: '1ª Parte' },
-  { franja: '36-50', label: "36' a 50'", periodo: '2ª Parte' },
-  { franja: '51-65', label: "51' a 65'", periodo: '2ª Parte' },
-  { franja: '66-70', label: "66' a 70'+ (Final 2T)", periodo: '2ª Parte' },
+export interface FranjaDefinition {
+  franja: Franja15Min;
+  label: string;
+  periodo: '1ª Parte' | '2ª Parte';
+  minStart: number;
+  minEnd: number;
+}
+
+export const FRANJAS_15M: FranjaDefinition[] = [
+  { franja: '0-15', label: "1' a 15'", periodo: '1ª Parte', minStart: 1, minEnd: 15 },
+  { franja: '16-30', label: "16' a 30'", periodo: '1ª Parte', minStart: 16, minEnd: 30 },
+  { franja: '31-35', label: "31' a 35'+ (Final 1T)", periodo: '1ª Parte', minStart: 31, minEnd: 35 },
+  { franja: '36-50', label: "36' a 50'", periodo: '2ª Parte', minStart: 36, minEnd: 50 },
+  { franja: '51-65', label: "51' a 65'", periodo: '2ª Parte', minStart: 51, minEnd: 65 },
+  { franja: '66-70', label: "66' a 70'+ (Final 2T)", periodo: '2ª Parte', minStart: 66, minEnd: 70 },
 ];
 
-export function getFranjaFromMinute(min: number): Franja15Min {
-  if (min <= 15) return '0-15';
-  if (min <= 30) return '16-30';
-  if (min <= 35) return '31-35';
-  if (min <= 50) return '36-50';
-  if (min <= 65) return '51-65';
-  return '66-70';
+export function getFranjasForDuration(totalMinutes: number = 70): FranjaDefinition[] {
+  const safeTotal = Number.isFinite(totalMinutes) && totalMinutes >= 30 ? Math.round(totalMinutes) : 70;
+  if (safeTotal === 70) {
+    return FRANJAS_15M;
+  }
+
+  const half = Math.round(safeTotal / 2);
+  const result: FranjaDefinition[] = [];
+
+  // 1ª Parte in 15-min blocks
+  let cursor = 1;
+  while (cursor <= half) {
+    const start = cursor;
+    const end = Math.min(half, start === 1 ? 15 : start + 14);
+    const keyStart = start === 1 ? 0 : start;
+    const isEndOfHalf = end >= half;
+    result.push({
+      franja: `${keyStart}-${end}`,
+      label: isEndOfHalf ? `${start}' a ${end}'+ (Final 1T)` : `${start}' a ${end}'`,
+      periodo: '1ª Parte',
+      minStart: start,
+      minEnd: end
+    });
+    cursor = end + 1;
+  }
+
+  // 2ª Parte in 15-min blocks
+  cursor = half + 1;
+  while (cursor <= safeTotal) {
+    const start = cursor;
+    const end = Math.min(safeTotal, start + 14);
+    const isEndOfMatch = end >= safeTotal;
+    result.push({
+      franja: `${start}-${end}`,
+      label: isEndOfMatch ? `${start}' a ${end}'+ (Final 2T)` : `${start}' a ${end}'`,
+      periodo: '2ª Parte',
+      minStart: start,
+      minEnd: end
+    });
+    cursor = end + 1;
+  }
+
+  return result;
+}
+
+export function getFranjaFromMinute(min: number, totalMinutes: number = 70): Franja15Min {
+  const franjas = getFranjasForDuration(totalMinutes);
+  const safeMin = Number.isFinite(min) ? min : 1;
+  for (const f of franjas) {
+    if (safeMin <= f.minEnd) {
+      return f.franja;
+    }
+  }
+  return franjas[franjas.length - 1]?.franja || '66-70';
+}
+
+export interface SubstitutionFranjaDef {
+  key: string;
+  label: string;
+  shortLabel: string;
+  periodo: SubstitutionPeriod;
+  minStart: number;
+  minEnd: number;
+}
+
+export function getSubstitutionFranjasForDuration(totalMinutes: number = 70): SubstitutionFranjaDef[] {
+  const safeTotal = Number.isFinite(totalMinutes) && totalMinutes >= 30 ? Math.round(totalMinutes) : 70;
+  const half = Math.round(safeTotal / 2);
+
+  if (safeTotal === 70) {
+    return [
+      { key: '1-15', label: "1' a 15' (1T)", shortLabel: '1-15', periodo: '1ª Parte', minStart: 1, minEnd: 15 },
+      { key: '16-34', label: "16' a 34' (1T)", shortLabel: '16-34', periodo: '1ª Parte', minStart: 16, minEnd: 34 },
+      { key: '35 (Descanso)', label: "35' (Descanso)", shortLabel: "35' (Descanso)", periodo: 'Descanso', minStart: 35, minEnd: 35 },
+      { key: '36-50', label: "36' a 50' (2T)", shortLabel: '36-50', periodo: '2ª Parte', minStart: 36, minEnd: 50 },
+      { key: '51-65', label: "51' a 65' (2T)", shortLabel: '51-65', periodo: '2ª Parte', minStart: 51, minEnd: 65 },
+      { key: '66-70', label: "66' a 70' (2T)", shortLabel: '66-70', periodo: '2ª Parte', minStart: 66, minEnd: 70 },
+    ];
+  }
+
+  const list: SubstitutionFranjaDef[] = [];
+  let cursor = 1;
+  const firstHalfEnd = Math.max(1, half - 1);
+  while (cursor <= firstHalfEnd) {
+    const start = cursor;
+    const end = Math.min(firstHalfEnd, start === 1 ? 15 : start + 14);
+    const key = `${start}-${end}`;
+    list.push({
+      key,
+      label: `${start}' a ${end}' (1T)`,
+      shortLabel: key,
+      periodo: '1ª Parte',
+      minStart: start,
+      minEnd: end
+    });
+    cursor = end + 1;
+  }
+
+  const descansoKey = `${half} (Descanso)`;
+  list.push({
+    key: descansoKey,
+    label: `${half}' (Descanso)`,
+    shortLabel: `${half}' (Descanso)`,
+    periodo: 'Descanso',
+    minStart: half,
+    minEnd: half
+  });
+
+  cursor = half + 1;
+  while (cursor <= safeTotal) {
+    const start = cursor;
+    const end = Math.min(safeTotal, start + 14);
+    const key = `${start}-${end}`;
+    list.push({
+      key,
+      label: `${start}' a ${end}' (2T)`,
+      shortLabel: key,
+      periodo: '2ª Parte',
+      minStart: start,
+      minEnd: end
+    });
+    cursor = end + 1;
+  }
+
+  return list;
 }
 
 export const RIVAL_TEAMS: RivalTeam[] = [
@@ -160,19 +286,19 @@ function createCollectiveCards(matchId: string, teamId: string, cards: { min: nu
   }));
 }
 
-export function getSubstitutionPeriod(minuto: number): SubstitutionPeriod {
-  if (minuto < 35) return '1ª Parte';
-  if (minuto === 35) return 'Descanso';
+export function getSubstitutionPeriod(minuto: number, halfMinutes: number = 35): SubstitutionPeriod {
+  if (minuto < halfMinutes) return '1ª Parte';
+  if (minuto === halfMinutes) return 'Descanso';
   return '2ª Parte';
 }
 
-export function createCollectiveSubs(matchId: string, teamId: string, minutes: number[], jornada?: number): CollectiveSubstitutionEvent[] {
+export function createCollectiveSubs(matchId: string, teamId: string, minutes: number[], jornada?: number, halfMinutes: number = 35): CollectiveSubstitutionEvent[] {
   return minutes.map((min, idx) => ({
     id: `cs-${matchId}-${teamId}-${min}-${idx}`,
     matchId,
     teamId,
     minuto: min,
-    periodo: getSubstitutionPeriod(min),
+    periodo: getSubstitutionPeriod(min, halfMinutes),
     jornada
   }));
 }
@@ -1118,12 +1244,19 @@ export function computeAllCollectiveStats(
   matches: RivalMatchCollective[] = COLLECTIVE_MATCHES, 
   venueFilter: 'all' | 'home' | 'away' = 'all',
   upToJornada: number = getActiveSyncedJornada(),
-  customTeams?: RivalTeam[]
+  customTeams?: RivalTeam[],
+  totalMinutes: number = 70
 ): TeamCollectiveStats[] {
-  const playedMatches = matches.filter(m => m.jornada <= upToJornada && m.jugado);
-  const targetTeams = customTeams && customTeams.length > 0 ? customTeams : RIVAL_TEAMS;
+  const safeTotalMinutes = Number.isFinite(totalMinutes) && totalMinutes >= 30 ? Math.round(totalMinutes) : 70;
+  const halfMinutes = Math.round(safeTotalMinutes / 2);
+  const durationFranjas = getFranjasForDuration(safeTotalMinutes);
+  const subFranjaDefs = getSubstitutionFranjasForDuration(safeTotalMinutes);
 
-  const results: TeamCollectiveStats[] = targetTeams.map((team, teamIndex) => {
+  const playedMatches = matches.filter(m => m.jornada <= upToJornada && m.jugado);
+  const hasCustomTeams = Array.isArray(customTeams) && customTeams.length > 0;
+  const targetTeams = hasCustomTeams ? customTeams! : (matches === COLLECTIVE_MATCHES ? RIVAL_TEAMS : []);
+
+  const results: TeamCollectiveStats[] = targetTeams.map((team) => {
     // Basic counters
     let pj = 0, pg = 0, pe = 0, pp = 0, gf = 0, gc = 0, puntos = 0;
     
@@ -1134,15 +1267,11 @@ export function computeAllCollectiveStats(
     let porteriasCero = 0;
     let partidosSinMarcar = 0;
 
-    // Interval counters
-    const intervalMap: Record<Franja15Min, { favor: number; contra: number }> = {
-      '0-15': { favor: 0, contra: 0 },
-      '16-30': { favor: 0, contra: 0 },
-      '31-35': { favor: 0, contra: 0 },
-      '36-50': { favor: 0, contra: 0 },
-      '51-65': { favor: 0, contra: 0 },
-      '66-70': { favor: 0, contra: 0 }
-    };
+    // Interval counters (initialized dynamically for active duration)
+    const intervalMap: Record<string, { favor: number; contra: number }> = {};
+    durationFranjas.forEach((f) => {
+      intervalMap[f.franja] = { favor: 0, contra: 0 };
+    });
 
     // Referee match report goal timing records (minuto exacto en acta arbitral)
     let minFavorMinuto = Infinity;
@@ -1167,14 +1296,10 @@ export function computeAllCollectiveStats(
     let minSubJornada: number | undefined = undefined;
     let sumSubMinutes = 0;
     const subEventsTeam: CollectiveSubstitutionEvent[] = [];
-    const subFranjas = {
-      '1-15': 0,
-      '16-34': 0,
-      '35 (Descanso)': 0,
-      '36-50': 0,
-      '51-65': 0,
-      '66-70': 0
-    };
+    const subFranjas: Record<string, number> = {};
+    subFranjaDefs.forEach((sf) => {
+      subFranjas[sf.key] = 0;
+    });
 
     // Evolution by Jornada
     const evolucionPuntos: { jornada: number; puntos: number; posicion: number }[] = [];
@@ -1247,13 +1372,16 @@ export function computeAllCollectiveStats(
       if (myG === 0) partidosSinMarcar++;
 
       const rivalId = isHome ? m.visitanteTeamId : m.localTeamId;
-      const rival = targetTeams.find(t => t.id === rivalId) || RIVAL_TEAMS.find(t => t.id === rivalId);
+      const rival = targetTeams.find(t => t.id === rivalId) || (!hasCustomTeams ? RIVAL_TEAMS.find(t => t.id === rivalId) : undefined);
 
       // Tally goal intervals & timing records according to referee sheets
       m.goalEvents.forEach(ge => {
         if (ge.teamId === team.id) {
+          const franjaKey = intervalMap[ge.franja]
+            ? ge.franja
+            : getFranjaFromMinute(ge.minuto, safeTotalMinutes);
           if (ge.esFavor) {
-            intervalMap[ge.franja].favor++;
+            if (intervalMap[franjaKey]) intervalMap[franjaKey].favor++;
             if (ge.minuto < minFavorMinuto) {
               minFavorMinuto = ge.minuto;
               minFavorRecord = { minuto: ge.minuto, jornada: m.jornada, rivalShortName: rival?.shortName };
@@ -1263,7 +1391,7 @@ export function computeAllCollectiveStats(
               maxFavorRecord = { minuto: ge.minuto, jornada: m.jornada, rivalShortName: rival?.shortName };
             }
           } else {
-            intervalMap[ge.franja].contra++;
+            if (intervalMap[franjaKey]) intervalMap[franjaKey].contra++;
             if (ge.minuto < minContraMinuto) {
               minContraMinuto = ge.minuto;
               minContraRecord = { minuto: ge.minuto, jornada: m.jornada, rivalShortName: rival?.shortName };
@@ -1293,18 +1421,23 @@ export function computeAllCollectiveStats(
             sumSubMinutes += se.minuto;
             subEventsTeam.push({ ...se, jornada: se.jornada || m.jornada });
 
-            if (se.minuto < 35) {
+            if (se.minuto < halfMinutes && se.periodo !== 'Descanso') {
               subs1T++;
-              if (se.minuto <= 15) subFranjas['1-15']++;
-              else subFranjas['16-34']++;
-            } else if (se.minuto === 35 || se.periodo === 'Descanso') {
+              const matchBucket = subFranjaDefs.find(
+                (sf) => sf.periodo === '1ª Parte' && se.minuto >= sf.minStart && se.minuto <= sf.minEnd
+              ) || subFranjaDefs.find((sf) => sf.periodo === '1ª Parte');
+              if (matchBucket) subFranjas[matchBucket.key] = (subFranjas[matchBucket.key] || 0) + 1;
+            } else if (se.minuto === halfMinutes || se.periodo === 'Descanso') {
               subsDescanso++;
-              subFranjas['35 (Descanso)']++;
+              const matchBucket = subFranjaDefs.find((sf) => sf.periodo === 'Descanso');
+              if (matchBucket) subFranjas[matchBucket.key] = (subFranjas[matchBucket.key] || 0) + 1;
             } else {
               subs2T++;
-              if (se.minuto <= 50) subFranjas['36-50']++;
-              else if (se.minuto <= 65) subFranjas['51-65']++;
-              else subFranjas['66-70']++;
+              const secondHalfDefs = subFranjaDefs.filter((sf) => sf.periodo === '2ª Parte');
+              const matchBucket = secondHalfDefs.find(
+                (sf) => se.minuto >= sf.minStart && se.minuto <= sf.minEnd
+              ) || secondHalfDefs[secondHalfDefs.length - 1];
+              if (matchBucket) subFranjas[matchBucket.key] = (subFranjas[matchBucket.key] || 0) + 1;
             }
 
             if (se.minuto < minSubMinuto) {
@@ -1321,8 +1454,8 @@ export function computeAllCollectiveStats(
     const promedioGc = pj > 0 ? parseFloat((gc / pj).toFixed(2)) : 0;
 
     // Convert intervals to list
-    const intervals: IntervalStats[] = FRANJAS_15M.map(f => {
-      const counts = intervalMap[f.franja];
+    const intervals: IntervalStats[] = durationFranjas.map(f => {
+      const counts = intervalMap[f.franja] || { favor: 0, contra: 0 };
       return {
         franja: f.franja,
         label: f.label,
@@ -1336,9 +1469,9 @@ export function computeAllCollectiveStats(
 
     // Detect max production & max vulnerability intervals
     let maxFavorCount = -1;
-    let franjaMayorProduccion: Franja15Min = '0-15';
+    let franjaMayorProduccion: Franja15Min = durationFranjas[0]?.franja || '0-15';
     let maxContraCount = -1;
-    let franjaMayorVulnerabilidad: Franja15Min = '0-15';
+    let franjaMayorVulnerabilidad: Franja15Min = durationFranjas[0]?.franja || '0-15';
 
     intervals.forEach(i => {
       if (i.golesFavor > maxFavorCount) {

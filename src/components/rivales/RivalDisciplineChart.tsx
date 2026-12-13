@@ -23,16 +23,21 @@ import {
   Legend
 } from 'recharts';
 import { getTeamActasData } from '@/lib/actasArbitrales';
+import { getTeamActasCoverageStatus } from '@/lib/liveRivalStats';
+
+import { TeamCompetitionConfig } from '@/types/competitions';
 
 interface RivalDisciplineChartProps {
   stats: TeamCollectiveStats[];
   selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
   onSelectTeam: (teamId: string) => void;
 }
 
 export const RivalDisciplineChart: React.FC<RivalDisciplineChartProps> = ({
   stats,
   selectedClubTeam,
+  competitionConfig,
   onSelectTeam
 }) => {
   const [sortMode, setSortMode] = useState<'fairplay' | 'total' | 'promedio'>('fairplay');
@@ -278,23 +283,35 @@ export const RivalDisciplineChart: React.FC<RivalDisciplineChartProps> = ({
 
       {/* Detail from Official Referee Match Reports (Actas RFFM) */}
       {(() => {
-        const teamActasDb = getTeamActasData(selectedClubTeam || 'INFANTIL B');
-        const rivalsActaList = Object.values(teamActasDb.rivalsSummary || {});
-        const actasList = teamActasDb.actas || [];
+        const effectiveClubTeam = selectedClubTeam || competitionConfig?.teamName || '';
+        const teamActasDb = effectiveClubTeam ? getTeamActasData(effectiveClubTeam, competitionConfig) : null;
+        const coverage = getTeamActasCoverageStatus(effectiveClubTeam, competitionConfig);
+        const rivalsActaList = Object.values(teamActasDb?.rivalsSummary || {});
+        const actasList = teamActasDb?.actas || [];
 
         return (
           <div className="space-y-4 pt-4 border-t border-slate-800">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between flex-wrap gap-2">
               <div>
                 <h4 className="text-xs font-black text-amber-400 uppercase tracking-wider flex items-center gap-2">
                   <FileText className="w-4 h-4 text-amber-400" />
                   <span>Amonestaciones, Sanciones y Goleadores de Rivales Extraídos de Actas Oficiales (RFFM)</span>
                 </h4>
                 <p className="text-[11px] text-slate-400 mt-0.5">
-                  Registro nominativo de jugadores rivales amonestados y goleadores extraído directamente de los informes arbitrales federativos.
+                  {coverage.status === 'pending_download'
+                    ? `Actas pendientes de descarga (${coverage.totalPlayedWithCodacta} partidos). Descárgalas en el aviso superior para ver el desglose arbitral.`
+                    : `Registro extraído directamente de ${actasList.length || coverage.syncedActasCount} actas arbitrales federativas (${competitionConfig?.categoryName || teamActasDb?.categoryName || 'RFFM'}).`}
                 </p>
               </div>
             </div>
+
+            {rivalsActaList.length === 0 && (
+              <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 text-xs text-slate-400">
+                {coverage.status === 'pending_download'
+                  ? `No hay tarjetas detalladas todavía porque faltan por descargar ${coverage.totalPlayedWithCodacta} actas oficiales de RFFM.`
+                  : 'Sin sanciones ni amonestaciones registradas en las actas arbitrales descargadas.'}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
               {rivalsActaList.map((rival) => (
@@ -348,7 +365,7 @@ export const RivalDisciplineChart: React.FC<RivalDisciplineChartProps> = ({
             {actasList.length > 0 && (
               <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-2">
                 <span className="text-[10px] font-black uppercase text-slate-400 block tracking-wider">
-                  Actas Federativas Oficiales de la Categoría ({teamActasDb.categoryName})
+                  Actas Federativas Oficiales de la Categoría ({competitionConfig?.categoryName || teamActasDb?.categoryName || 'RFFM'})
                 </span>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
                   {actasList.map((acta) => (

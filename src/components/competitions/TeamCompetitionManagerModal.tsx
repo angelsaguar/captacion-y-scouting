@@ -30,9 +30,14 @@ import {
   getTeamCompetitionConfig, 
   saveTeamCompetitionConfig, 
   resetTeamCompetitionConfig,
-  extractAndSyncFromCalendarUrl
+  extractAndSyncFromCalendarUrl,
+  COMPETITION_UPDATED_EVENT
 } from '@/lib/teamCompetitions';
 import { syncTeamActasFromFederation } from '@/lib/actasArbitrales';
+import {
+  OFFICIAL_MATCH_DURATION_OPTIONS,
+  resolveCompetitionMatchDuration
+} from '@/lib/matchDuration';
 import RivalBadge from '@/components/partidos/RivalBadge';
 
 interface Props {
@@ -54,9 +59,7 @@ export default function TeamCompetitionManagerModal({
   );
 
   // Single Calendar URL input state
-  const [calendarInput, setCalendarInput] = useState<string>(
-    config.urlCalendario || 'https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559'
-  );
+  const [calendarInput, setCalendarInput] = useState<string>(config.urlCalendario || '');
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'sync' | 'rivales' | 'actas'>('sync');
   const [filterJornada, setFilterJornada] = useState<number | 'all'>('all');
@@ -79,7 +82,6 @@ export default function TeamCompetitionManagerModal({
         list.add(m.jornada);
       }
     });
-    if (list.size === 0) return [1, 2, 3, 4, 5];
     return Array.from(list).sort((a, b) => a - b);
   }, [config.matches, config.jornadasDisputadas]);
 
@@ -94,16 +96,27 @@ export default function TeamCompetitionManagerModal({
       setSelectedTeam(initialTeamName);
       const currentCfg = getTeamCompetitionConfig(initialTeamName);
       setConfig(currentCfg);
-      setCalendarInput(currentCfg.urlCalendario || 'https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559');
+      setCalendarInput(currentCfg.urlCalendario || '');
       setShowAddRival(false);
     }
   }, [isOpen, initialTeamName]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleUpdated = () => {
+      const latest = getTeamCompetitionConfig(selectedTeam);
+      setConfig(latest);
+      setCalendarInput(latest.urlCalendario || '');
+    };
+    window.addEventListener(COMPETITION_UPDATED_EVENT, handleUpdated);
+    return () => window.removeEventListener(COMPETITION_UPDATED_EVENT, handleUpdated);
+  }, [isOpen, selectedTeam]);
 
   const handleSelectTeamChange = (teamName: string) => {
     setSelectedTeam(teamName);
     const currentCfg = getTeamCompetitionConfig(teamName);
     setConfig(currentCfg);
-    setCalendarInput(currentCfg.urlCalendario || 'https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559');
+    setCalendarInput(currentCfg.urlCalendario || '');
     setShowAddRival(false);
   };
 
@@ -122,15 +135,31 @@ export default function TeamCompetitionManagerModal({
       const updated = await extractAndSyncFromCalendarUrl(selectedTeam, url);
       setConfig(updated);
       setFilterJornada('all');
+      let actasCount = 0;
+      let failedCount = 0;
       try {
-        await syncTeamActasFromFederation(selectedTeam, url);
+        const actasDb = await syncTeamActasFromFederation(selectedTeam, url, {
+          competitionConfig: updated,
+          onProgress: (synced, total) => {
+            toast.loading(`Descargando actas oficiales (${synced} de ${total})...`, { id: toastId });
+          },
+        });
+        actasCount = actasDb.actas.length;
+        failedCount = actasDb.failedCodactas?.length || 0;
       } catch (actaErr) {
         console.warn('Partial actas sync inside modal:', actaErr);
       }
-      toast.success(
-        `¡Sincronizado! Se cargaron ${updated.rivals.length} equipos y ${updated.matches?.length || 0} actas arbitrales.`,
-        { id: toastId }
-      );
+      if (failedCount > 0) {
+        toast.warning(
+          `Calendario sincronizado (${updated.rivals.length} equipos). Se procesaron ${actasCount} actas y quedan ${failedCount} pendientes de reintento.`,
+          { id: toastId }
+        );
+      } else {
+        toast.success(
+          `¡Sincronizado! ${updated.rivals.length} equipos, ${updated.matches?.length || 0} partidos y ${actasCount} actas oficiales procesadas.`,
+          { id: toastId }
+        );
+      }
       if (onSaved) onSaved(selectedTeam);
     } catch (err: any) {
       toast.error(err.message || 'Error al extraer la información del calendario.', { id: toastId });
@@ -215,12 +244,21 @@ export default function TeamCompetitionManagerModal({
     saveTeamCompetitionConfig(updated);
   };
 
-  const handleResetToGrupo50 = () => {
-    if (confirm(`¿Restablecer la competición y rivales de ${selectedTeam} a los valores iniciales del Grupo 50 de Segunda Infantil?`)) {
+  const isInfantilBTeam = selectedTeam.trim().toUpperCase() === 'INFANTIL B';
+
+  const handleResetTeamConfig = () => {
+    const promptMsg = isInfantilBTeam
+      ? `¿Restablecer la competición y rivales de ${selectedTeam} a los valores iniciales del Grupo 50 de Segunda Infantil?`
+      : `¿Limpiar la competición RFFM vinculada de ${selectedTeam}? No modificará el resto de equipos.`;
+    if (confirm(promptMsg)) {
       const fresh = resetTeamCompetitionConfig(selectedTeam);
       setConfig(fresh);
-      setCalendarInput(fresh.urlCalendario);
-      toast.success(`Competición de ${selectedTeam} restablecida al Grupo 50.`);
+      setCalendarInput(fresh.urlCalendario || '');
+      toast.success(
+        isInfantilBTeam
+          ? `Competición de ${selectedTeam} restablecida al Grupo 50.`
+          : `Configuración de ${selectedTeam} restablecida.`
+      );
     }
   };
 
@@ -304,7 +342,7 @@ export default function TeamCompetitionManagerModal({
               type="url"
               value={calendarInput}
               onChange={(e) => setCalendarInput(e.target.value)}
-              placeholder="https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559"
+              placeholder="https://www.rffm.es/competicion/calendario?temporada=22&competicion=...&grupo=..."
               className="w-full bg-slate-950 border border-blue-500/40 rounded-xl p-3 text-xs text-blue-200 font-mono focus:outline-none focus:border-blue-400"
             />
 
@@ -332,6 +370,40 @@ export default function TeamCompetitionManagerModal({
                 Categoría activa: <strong className="text-white">{config.categoryName}</strong>
               </span>
             </div>
+          </div>
+
+          {/* 2B. Regulación de duración del partido por competición y temporada */}
+          <div className="bg-slate-950/90 border border-slate-800 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Clock className="w-4 h-4 text-cyan-400 mt-0.5 shrink-0" />
+              <div>
+                <label className="text-[11px] font-bold text-slate-200 uppercase tracking-wider block">
+                  Duración reglamentaria ({config.temporada || 'Temporada activa'})
+                </label>
+                <p className="text-[11px] text-slate-400">
+                  Se aplica al cálculo de minutos de jugadoras de esta competición y temporada ({resolveCompetitionMatchDuration(config).partsLabel}).
+                </p>
+              </div>
+            </div>
+            <select
+              value={resolveCompetitionMatchDuration(config).totalMinutes}
+              onChange={(e) => {
+                const total = parseInt(e.target.value, 10);
+                setConfig((prev) => ({
+                  ...prev,
+                  matchDurationMinutes: total,
+                  halfDurationMinutes: Math.round(total / 2),
+                  durationSource: 'competition_config'
+                }));
+              }}
+              className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-bold text-cyan-300 focus:outline-none focus:border-cyan-400 cursor-pointer min-w-[230px]"
+            >
+              {OFFICIAL_MATCH_DURATION_OPTIONS.map((opt) => (
+                <option key={opt.totalMinutes} value={opt.totalMinutes}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
           </div>
 
           {/* Sub Navigation Tabs */}
@@ -529,11 +601,15 @@ export default function TeamCompetitionManagerModal({
           <Button
             type="button"
             variant="ghost"
-            onClick={handleResetToGrupo50}
+            onClick={handleResetTeamConfig}
             className="text-xs text-slate-400 hover:text-amber-400 flex items-center gap-1.5"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            <span>Restablecer {selectedTeam} a Grupo 50 Inicial</span>
+            <span>
+              {isInfantilBTeam
+                ? `Restablecer ${selectedTeam} a Grupo 50 Inicial`
+                : `Limpiar configuración de ${selectedTeam}`}
+            </span>
           </Button>
 
           <div className="flex items-center gap-2 w-full sm:w-auto">

@@ -507,11 +507,140 @@ const BASELINE_ACTAS: DetailedActa[] = [
   }
 ];
 
+export interface TeamActasScopeHint {
+  competicionId?: string;
+  grupoId?: string;
+  temporadaId?: string;
+  categoryName?: string;
+  temporada?: string;
+  matchDurationMinutes?: number;
+  matches?: Array<{
+    codacta: string;
+    jornada: number;
+    fecha?: string;
+    golesLocal?: string;
+    golesVisitante?: string;
+    disputado?: boolean;
+  }>;
+  jornadasDisputadas?: number[];
+  urlCalendario?: string;
+  lastSync?: string;
+}
+
+function isModernActaShape(acta: DetailedActa | undefined): boolean {
+  return Boolean(acta && acta.codacta && acta.sustituciones !== undefined && acta.actaCerrada !== undefined);
+}
+
+function rebuildRivalsSummaryClient(actas: DetailedActa[]): Record<string, RivalActaSummary> {
+  const summary: Record<string, RivalActaSummary> = {};
+
+  const cleanShort = (rawName: string): string => {
+    let short = (rawName || '')
+      .trim()
+      .toUpperCase()
+      .replace(/^C\.D\.\s*/i, '')
+      .replace(/^S\.A\.D\.\s*/i, '')
+      .replace(/^A\.D\.\s*/i, '')
+      .replace(/^E\.F\.\s*/i, '')
+      .replace(/^CLUB\s*/i, '')
+      .replace(/^ASOCIACION\s*/i, '')
+      .trim();
+    if (short.length > 22) short = short.substring(0, 22).trim();
+    return short || rawName;
+  };
+
+  const ensure = (rawName: string) => {
+    const clean = (rawName || '').trim();
+    if (!clean || clean.toUpperCase().includes('EQUIPO FUERA') || clean.toUpperCase().includes('NO ASIGNADO')) {
+      return null;
+    }
+    if (!summary[clean]) {
+      summary[clean] = {
+        name: clean,
+        shortName: cleanShort(clean),
+        partidosJugados: 0,
+        amarillas: 0,
+        doblesAmarillas: 0,
+        rojas: 0,
+        golesFavor: 0,
+        golesContra: 0,
+        jugadoresAmonestados: [],
+        goleadores: [],
+      };
+    }
+    return summary[clean];
+  };
+
+  for (const acta of actas) {
+    const localSummary = ensure(acta.local);
+    const visitSummary = ensure(acta.visitante);
+    if (localSummary) localSummary.partidosJugados += 1;
+    if (visitSummary) visitSummary.partidosJugados += 1;
+
+    for (const c of acta.tarjetas || []) {
+      const target = c.equipo === 'local' ? localSummary : visitSummary;
+      if (!target) continue;
+      if (c.tipo === 'amarilla') {
+        target.amarillas += 1;
+      } else if (c.tipo === 'doble_amarilla') {
+        target.doblesAmarillas = (target.doblesAmarillas || 0) + 1;
+        target.rojas += 1;
+      } else {
+        target.rojas += 1;
+      }
+      target.jugadoresAmonestados.push({
+        nombre: c.nombreJugador,
+        jornada: acta.jornada,
+        minuto: c.minuto || '',
+        esRoja: c.tipo !== 'amarilla',
+        esDobleAmarilla: c.tipo === 'doble_amarilla',
+      });
+    }
+
+    for (const g of acta.goles || []) {
+      const isOwnGoal = Boolean(g.esPropiaPuerta || String(g.tipo || '').trim() === '102');
+      const gfTarget = isOwnGoal
+        ? g.equipo === 'local'
+          ? visitSummary
+          : localSummary
+        : g.equipo === 'local'
+          ? localSummary
+          : visitSummary;
+      const gcTarget = isOwnGoal
+        ? g.equipo === 'local'
+          ? localSummary
+          : visitSummary
+        : g.equipo === 'local'
+          ? visitSummary
+          : localSummary;
+
+      if (gfTarget) {
+        gfTarget.golesFavor += 1;
+        if (!isOwnGoal && g.nombreJugador) {
+          gfTarget.goleadores.push({
+            nombre: g.nombreJugador,
+            jornada: acta.jornada,
+            minuto: g.minuto || '',
+          });
+        }
+      }
+      if (gcTarget) {
+        gcTarget.golesContra += 1;
+      }
+    }
+  }
+
+  return summary;
+}
+
 export function createDefaultTeamActasDatabase(teamName: string): TeamActasDatabase {
   return {
     teamName,
     categoryName: 'Segunda Infantil - Grupo 50',
     temporada: '2026-2027',
+    temporadaId: '22',
+    competicionId: '26738324',
+    grupoId: '27306559',
     updatedAt: new Date().toISOString(),
     playersSummary: { ...BASELINE_AFE_PLAYERS },
     rivalsSummary: { ...BASELINE_RIVALS },
@@ -519,43 +648,73 @@ export function createDefaultTeamActasDatabase(teamName: string): TeamActasDatab
   };
 }
 
-export function getTeamActasData(teamName: string): TeamActasDatabase {
+export function getTeamActasData(
+  teamName: string,
+  expectedScope?: TeamActasScopeHint | null
+): TeamActasDatabase {
   const key = `${STORAGE_PREFIX}${teamName.toUpperCase()}`;
+
+  let cfg: TeamActasScopeHint | null = expectedScope || null;
+  if (!cfg) {
+    try {
+      const compRaw = localStorage.getItem('club_teams_competition_configs_v2');
+      const compAll = compRaw ? JSON.parse(compRaw) : null;
+      cfg = compAll?.[teamName] || null;
+    } catch {
+      cfg = null;
+    }
+  }
+
+  const expectedComp = String(cfg?.competicionId || '').trim();
+  const expectedGrupo = String(cfg?.grupoId || '').trim();
+
   try {
     const raw = localStorage.getItem(key);
     if (raw) {
-      const parsed = JSON.parse(raw);
+      const parsed = JSON.parse(raw) as TeamActasDatabase;
       if (parsed && typeof parsed.playersSummary === 'object') {
-        return parsed;
+        const storedComp = String(parsed.competicionId || '').trim();
+        const storedGrupo = String(parsed.grupoId || '').trim();
+
+        const compMismatch = Boolean(expectedComp && storedComp && expectedComp !== storedComp);
+        const grupoMismatch = Boolean(expectedGrupo && storedGrupo && expectedGrupo !== storedGrupo);
+
+        const isNonGrupo50Expected =
+          Boolean(expectedComp && expectedComp !== '26738324') ||
+          Boolean(expectedGrupo && expectedGrupo !== '27306559');
+        const looksLikeGrupo50Leak =
+          isNonGrupo50Expected &&
+          !storedComp &&
+          String(parsed.categoryName || '').toUpperCase().includes('GRUPO 50');
+
+        if (!compMismatch && !grupoMismatch && !looksLikeGrupo50Leak) {
+          return parsed;
+        }
       }
     }
   } catch (err) {
     console.warn('Error reading team actas data:', err);
   }
 
-  // Check if team has configured a non-Grupo-50 competition before falling back to Grupo 50 baseline
-  try {
-    const compRaw = localStorage.getItem('club_teams_competition_configs_v2');
-    if (compRaw) {
-      const compAll = JSON.parse(compRaw);
-      const cfg = compAll?.[teamName];
-      if (cfg && cfg.competicionId && cfg.competicionId !== '26738324') {
-        return {
-          teamName,
-          categoryName: cfg.categoryName || 'Competición RFFM',
-          temporada: cfg.temporada || '2026-2027',
-          updatedAt: cfg.lastSync || cfg.updatedAt || new Date().toISOString(),
-          playersSummary: {},
-          rivalsSummary: {},
-          actas: []
-        };
-      }
-    }
-  } catch {
-    // Ignore storage read error
+  const isInfantilB = teamName.trim().toUpperCase() === 'INFANTIL B';
+  const isExplicitGrupo50 = expectedComp === '26738324' && expectedGrupo === '27306559';
+
+  if ((isInfantilB && (!expectedComp || isExplicitGrupo50)) || (isExplicitGrupo50 && !cfg?.lastSync)) {
+    return createDefaultTeamActasDatabase(teamName);
   }
 
-  return createDefaultTeamActasDatabase(teamName);
+  return {
+    teamName,
+    categoryName: cfg?.categoryName || `${teamName} • Sin actas sincronizadas`,
+    temporada: cfg?.temporada || '2026-2027',
+    temporadaId: cfg?.temporadaId || '22',
+    competicionId: expectedComp || undefined,
+    grupoId: expectedGrupo || undefined,
+    updatedAt: cfg?.lastSync || new Date().toISOString(),
+    playersSummary: {},
+    rivalsSummary: {},
+    actas: []
+  };
 }
 
 export function saveTeamActasData(data: TeamActasDatabase): void {
@@ -624,33 +783,219 @@ export function getRivalActaStats(teamName: string, rivalName: string): RivalAct
   return null;
 }
 
+function getEligiblePlayedCodactas(cfg?: TeamActasScopeHint | null): Array<{ codacta: string; jornada: number; fecha?: string }> {
+  if (!cfg || !Array.isArray(cfg.matches) || cfg.matches.length === 0) return [];
+  const maxDisputed = (cfg.jornadasDisputadas || []).reduce((m, j) => Math.max(m, j || 0), 0);
+  const seen = new Set<string>();
+  const out: Array<{ codacta: string; jornada: number; fecha?: string }> = [];
+
+  for (const m of cfg.matches) {
+    const code = String(m.codacta || '').trim();
+    if (!code || seen.has(code)) continue;
+    const hasScore =
+      m.golesLocal !== '' && m.golesLocal !== null && m.golesLocal !== undefined &&
+      m.golesVisitante !== '' && m.golesVisitante !== null && m.golesVisitante !== undefined;
+    const isPlayed = Boolean(m.disputado) || hasScore || (maxDisputed > 0 && m.jornada <= maxDisputed);
+    if (!isPlayed) continue;
+    seen.add(code);
+    out.push({ codacta: code, jornada: m.jornada || 0, fecha: m.fecha || '' });
+  }
+
+  out.sort((a, b) => a.jornada - b.jornada);
+  return out;
+}
+
 /**
- * Fetches and processes all official referee match reports for the category from server
+ * Fetches and processes official referee match reports incrementally in Vercel-safe chunks
+ * for the entire active competition/group without exceeding serverless timeouts.
  */
-export async function syncTeamActasFromFederation(teamName: string, calendarUrl: string): Promise<TeamActasDatabase> {
+export async function syncTeamActasFromFederation(
+  teamName: string,
+  calendarUrl: string,
+  options?: {
+    competitionConfig?: TeamActasScopeHint;
+    forceRefresh?: boolean;
+    onProgress?: (syncedCount: number, totalCount: number) => void;
+  }
+): Promise<TeamActasDatabase> {
   const { getAuthBearerHeaders } = await import('./clubAccessAndSync');
-  const headers = await getAuthBearerHeaders({ 'Content-Type': 'application/json' });
-
-  const resp = await fetch('/api/rffm/sync-actas-detailed', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ teamName, calendarUrl })
-  });
-
-  if (!resp.ok) {
-    const err = await resp.json().catch(() => ({}));
-    throw new Error(err.error || `Error sincronizando actas arbitrales (${resp.status})`);
-  }
-
-  const result = await resp.json();
-  if (result.ok && result.data) {
-    const existing = getTeamActasData(teamName);
-    if (result.data.actas?.length > 0 || !existing.actas || existing.actas.length === 0) {
-      saveTeamActasData(result.data);
-      return result.data;
+  let cfg: TeamActasScopeHint | null = options?.competitionConfig || null;
+  if (!cfg) {
+    try {
+      const compRaw = localStorage.getItem('club_teams_competition_configs_v2');
+      const compAll = compRaw ? JSON.parse(compRaw) : null;
+      cfg = compAll?.[teamName] || null;
+    } catch {
+      cfg = null;
     }
-    return existing;
   }
 
-  throw new Error('Respuesta inválida del servidor federativo');
+  const effectiveUrl = (calendarUrl || cfg?.urlCalendario || '').trim();
+  const existing = getTeamActasData(teamName, cfg);
+  const expectedComp = String(cfg?.competicionId || '').trim();
+  const expectedGrupo = String(cfg?.grupoId || '').trim();
+  const sameScope =
+    (!expectedComp || !existing.competicionId || existing.competicionId === expectedComp) &&
+    (!expectedGrupo || !existing.grupoId || existing.grupoId === expectedGrupo);
+
+  const actasMap = new Map<string, DetailedActa>();
+  const playersSummary: Record<string, PlayerActaSummary> = sameScope
+    ? { ...(existing.playersSummary || {}) }
+    : {};
+
+  if (sameScope && !options?.forceRefresh) {
+    for (const a of existing.actas || []) {
+      if (isModernActaShape(a)) {
+        actasMap.set(a.codacta, a);
+      }
+    }
+  }
+
+  const eligibleMatches = getEligiblePlayedCodactas(cfg);
+  const failedMap = new Map<string, string>();
+  const CHUNK_SIZE = 8;
+
+  const postChunk = async (payload: Record<string, unknown>) => {
+    const headers = await getAuthBearerHeaders({ 'Content-Type': 'application/json' });
+    const resp = await fetch('/api/rffm/sync-actas-detailed', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `Error sincronizando actas arbitrales (${resp.status})`);
+    }
+    const result = await resp.json();
+    if (!result?.ok || !result?.data) {
+      throw new Error('Respuesta inválida del servidor federativo');
+    }
+    return result.data as TeamActasDatabase & {
+      pendingCodactas?: string[];
+      failedCodactas?: Array<{ codacta: string; reason: string }>;
+      totalPlayedWithCodacta?: number;
+    };
+  };
+
+  const mergeServerResponse = (chunkData: TeamActasDatabase) => {
+    for (const a of chunkData.actas || []) {
+      if (a?.codacta) {
+        actasMap.set(a.codacta, a);
+        failedMap.delete(a.codacta);
+      }
+    }
+    for (const [k, v] of Object.entries(chunkData.playersSummary || {})) {
+      if (!playersSummary[k]) {
+        playersSummary[k] = v;
+      } else {
+        const mergedMatches = new Map<string, PlayerActaSummary['partidos'][number]>();
+        for (const p of playersSummary[k].partidos || []) mergedMatches.set(p.codacta, p);
+        for (const p of v.partidos || []) mergedMatches.set(p.codacta, p);
+        const list = Array.from(mergedMatches.values()).sort((a, b) => a.jornada - b.jornada);
+        playersSummary[k] = {
+          ...playersSummary[k],
+          ...v,
+          partidos: list,
+          convocatorias: list.length || v.convocatorias,
+          titularidades: list.filter((x) => x.titular).length,
+          suplencias: list.filter((x) => !x.titular).length,
+          minutos: list.reduce((sum, x) => sum + (x.minutos || 0), 0),
+        };
+      }
+    }
+    for (const f of chunkData.failedCodactas || []) {
+      if (f?.codacta && !actasMap.has(f.codacta)) {
+        failedMap.set(f.codacta, f.reason || 'Acta no disponible en RFFM');
+      }
+    }
+  };
+
+  let totalPlayed = eligibleMatches.length;
+
+  if (eligibleMatches.length > 0) {
+    const missingMatches = eligibleMatches.filter((m) => !actasMap.has(m.codacta));
+    if (missingMatches.length > 0) {
+      for (let i = 0; i < missingMatches.length; i += CHUNK_SIZE) {
+        const chunk = missingMatches.slice(i, i + CHUNK_SIZE);
+        const chunkData = await postChunk({
+          teamName,
+          calendarUrl: effectiveUrl,
+          temporada: cfg?.temporadaId,
+          competicion: cfg?.competicionId,
+          grupo: cfg?.grupoId,
+          categoryName: cfg?.categoryName,
+          matchDurationMinutes: cfg?.matchDurationMinutes,
+          matches: chunk,
+        });
+        mergeServerResponse(chunkData);
+        if (options?.onProgress) {
+          options.onProgress(actasMap.size, eligibleMatches.length);
+        }
+      }
+    }
+  } else {
+    // Fallback discovery mode when caller doesn't have config.matches yet
+    const first = await postChunk({
+      teamName,
+      calendarUrl: effectiveUrl,
+      temporada: cfg?.temporadaId,
+      competicion: cfg?.competicionId,
+      grupo: cfg?.grupoId,
+      categoryName: cfg?.categoryName,
+      matchDurationMinutes: cfg?.matchDurationMinutes,
+      maxActas: 12,
+    });
+    mergeServerResponse(first);
+    totalPlayed = first.totalPlayedWithCodacta || (first.actas?.length || 0) + (first.pendingCodactas?.length || 0);
+    if (options?.onProgress) options.onProgress(actasMap.size, totalPlayed);
+
+    const remaining = (first.pendingCodactas || []).filter((c) => !actasMap.has(c));
+    for (let i = 0; i < remaining.length; i += CHUNK_SIZE) {
+      const chunkCodes = remaining.slice(i, i + CHUNK_SIZE);
+      const chunkData = await postChunk({
+        teamName,
+        calendarUrl: effectiveUrl,
+        temporada: cfg?.temporadaId,
+        competicion: cfg?.competicionId,
+        grupo: cfg?.grupoId,
+        categoryName: cfg?.categoryName,
+        matchDurationMinutes: cfg?.matchDurationMinutes,
+        codactas: chunkCodes,
+      });
+      mergeServerResponse(chunkData);
+      if (options?.onProgress) options.onProgress(actasMap.size, totalPlayed);
+    }
+  }
+
+  const allActas = Array.from(actasMap.values()).sort(
+    (a, b) => a.jornada - b.jornada || a.codacta.localeCompare(b.codacta)
+  );
+  const pendingCodactas = eligibleMatches
+    .map((m) => m.codacta)
+    .filter((c) => !actasMap.has(c) && !failedMap.has(c));
+  const failedCodactas = Array.from(failedMap.entries()).map(([codacta, reason]) => ({
+    codacta,
+    reason,
+  }));
+
+  const finalDb: TeamActasDatabase = {
+    teamName,
+    categoryName: cfg?.categoryName || existing.categoryName || 'Competición RFFM',
+    temporada: cfg?.temporada || existing.temporada || '2026-2027',
+    temporadaId: cfg?.temporadaId || existing.temporadaId || '22',
+    competicionId: expectedComp || existing.competicionId,
+    grupoId: expectedGrupo || existing.grupoId,
+    totalPlayedWithCodacta: totalPlayed || allActas.length,
+    pendingCodactas,
+    failedCodactas,
+    updatedAt: new Date().toISOString(),
+    playersSummary,
+    rivalsSummary: rebuildRivalsSummaryClient(allActas),
+    actas: allActas,
+  };
+
+  if (allActas.length > 0 || !sameScope || !existing.actas || existing.actas.length === 0) {
+    saveTeamActasData(finalDb);
+  }
+  return finalDb;
 }

@@ -23,6 +23,10 @@ import {
   subscribeToAlejandroAccessConfig,
   syncAllClubDataWithFirestore,
 } from '@/lib/clubAccessAndSync';
+import {
+  clearAllRffmPlayerStatsLocalCache,
+  runWeeklyCompetitionSyncIfNeeded,
+} from '@/lib/rffmPlayerStatsStore';
 import Layout from '@/components/layout/Layout';
 import Login from '@/pages/Login';
 import Register from '@/pages/Register';
@@ -153,15 +157,28 @@ export default function App() {
 
   // PII Protection & Cross-Device Sync: Only load player rosters and sync after verified login
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      clearAllRffmPlayerStatsLocalCache();
+      return;
+    }
     if (!isStrictAdminEmail(user.email) && !isStrictAlejandroEmail(user.email)) return;
 
     syncJugadorasToDatabaseAndLocalStorage();
     migrateAllStoredMatches();
-    syncAllClubDataWithFirestore({ direction: 'bidirectional' }).catch((err) => {
-      console.warn('Background Firestore club sync notice:', err);
-    });
-  }, [user?.id, user?.email, (user?.allowedModules || []).join(',')]);
+    syncAllClubDataWithFirestore({ direction: 'bidirectional' })
+      .then(() => {
+        const canAccessRivals =
+          user.role === 'admin' || (user.allowedModules || []).includes('estadisticas-rivales');
+        if (canAccessRivals) {
+          runWeeklyCompetitionSyncIfNeeded().catch((err) => {
+            console.warn('Weekly RFFM competition sync notice:', err);
+          });
+        }
+      })
+      .catch((err) => {
+        console.warn('Background Firestore club sync notice:', err);
+      });
+  }, [user?.id, user?.email, user?.role, (user?.allowedModules || []).join(',')]);
 
   if (loading) {
     return (

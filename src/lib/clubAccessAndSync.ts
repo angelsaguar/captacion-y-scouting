@@ -795,8 +795,15 @@ export async function syncAllClubDataWithFirestore(options?: {
           }
         } else if (data.category === 'competitions_config' && items && typeof items === 'object') {
           const key = 'club_teams_competition_configs_v2';
-          if (!localStorage.getItem(key)) {
-            localStorage.setItem(key, JSON.stringify(items));
+          const localRaw = localStorage.getItem(key);
+          const localMap: Record<string, any> = localRaw ? JSON.parse(localRaw) : {};
+          const { mergedMap, changed } = mergeCompetitionConfigsMap(items as Record<string, any>, localMap, !localRaw);
+
+          if (changed) {
+            localStorage.setItem(key, JSON.stringify(mergedMap));
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('club_competition_config_updated', { detail: { all: true } }));
+            }
             pulled++;
           }
         }
@@ -1161,17 +1168,8 @@ export async function syncAllClubDataWithFirestore(options?: {
       }
 
       if ((direction === 'push' || direction === 'bidirectional') && allowedModules.includes('estadisticas-rivales')) {
-        const compRaw = localStorage.getItem('club_teams_competition_configs_v2');
-        if (compRaw) {
-          await upsertClubSyncDoc({
-            id: 'competitions_config_master',
-            module: 'estadisticas-rivales',
-            category: 'competitions_config',
-            team: 'ALL',
-            items: JSON.parse(compRaw),
-          });
-          pushed++;
-        }
+        const pushedComp = await pushTeamCompetitionsToCloudBestEffort();
+        if (pushedComp) pushed++;
       }
     } catch (err) {
       console.warn('Push/Reconciliation with Firestore skipped or partial:', err);
@@ -1184,5 +1182,188 @@ export async function syncAllClubDataWithFirestore(options?: {
   }
 
   return { pushed, pulled };
+}
+
+function isDummyCompTeamEntry(r: any): boolean {
+  if (!r) return true;
+  if (String(r.codequipo ?? '').trim() === '-1') return true;
+  const up = String(r.name || '').trim().toUpperCase();
+  const upShort = String(r.shortName || '').trim().toUpperCase();
+  return (
+    up.includes('EQUIPO FUERA') ||
+    up.includes('NO ASIGNADO') ||
+    up === 'DESCANSA' ||
+    upShort.includes('EQUIPO FUERA') ||
+    upShort.includes('NO ASIGNADO')
+  );
+}
+
+function isLegacyG50PlaceholderEntry(tKey: string, cfg: any): boolean {
+  if (!cfg || typeof cfg !== 'object' || String(tKey || '').trim().toUpperCase() === 'INFANTIL B') return false;
+  const isG50 = String(cfg.competicionId || '').trim() === '26738324' && String(cfg.grupoId || '').trim() === '27306559';
+  if (!isG50) return false;
+  const notes = String(cfg.notes || '');
+  return !cfg.lastSync && (!notes || notes.startsWith('Configuración inicial cargada con el Grupo 50'));
+}
+
+export function isConfiguredCompConfigEntry(cfg: any): boolean {
+  if (!cfg || typeof cfg !== 'object') return false;
+  const hasComp = Boolean(String(cfg.competicionId || '').trim() && String(cfg.grupoId || '').trim());
+  const hasRivals = Array.isArray(cfg.rivals) && cfg.rivals.some((r: any) => !isDummyCompTeamEntry(r));
+  return hasComp || hasRivals;
+}
+
+function sanitizeCompConfigEntry(cfg: any): any {
+  return {
+    ...cfg,
+    rivals: Array.isArray(cfg.rivals) ? cfg.rivals.filter((r: any) => !isDummyCompTeamEntry(r)) : [],
+  };
+}
+
+export function mergeCompetitionConfigsMap(
+  cloudItems: Record<string, any>,
+  localMap: Record<string, any>,
+  forceChanged = false
+): { mergedMap: Record<string, any>; changed: boolean } {
+  const mergedMap: Record<string, any> = {};
+  let changed = forceChanged;
+
+  for (const [k, v] of Object.entries(localMap || {})) {
+    if (v && !isLegacyG50PlaceholderEntry(k, v)) {
+      mergedMap[k] = sanitizeCompConfigEntry(v);
+    } else if (v) {
+      changed = true;
+    }
+  }
+
+  for (const [teamKey, rawCloudCfg] of Object.entries(cloudItems || {})) {
+    if (!rawCloudCfg || typeof rawCloudCfg !== 'object') continue;
+    if (isLegacyG50PlaceholderEntry(teamKey, rawCloudCfg)) continue;
+    const cloudCfg = sanitizeCompConfigEntry(rawCloudCfg);
+    const localCfg = mergedMap[teamKey];
+    if (!localCfg) {
+      mergedMap[teamKey] = cloudCfg;
+      changed = true;
+      continue;
+    }
+
+    const cloudConfigured = isConfiguredCompConfigEntry(cloudCfg);
+    const localConfigured = isConfiguredCompConfigEntry(localCfg);
+
+    if (cloudConfigured && !localConfigured) {
+      mergedMap[teamKey] = cloudCfg;
+      changed = true;
+      continue;
+    }
+    if (!cloudConfigured && localConfigured) {
+      continue;
+    }
+
+    const cloudTs = Math.max(
+      cloudCfg.updatedAt ? Date.parse(cloudCfg.updatedAt) || 0 : 0,
+      cloudCfg.lastSync ? Date.parse(cloudCfg.lastSync) || 0 : 0
+    );
+    const localTs = Math.max(
+      localCfg.updatedAt ? Date.parse(localCfg.updatedAt) || 0 : 0,
+      localCfg.lastSync ? Date.parse(localCfg.lastSync) || 0 : 0
+    );
+
+    if (cloudTs > localTs) {
+      mergedMap[teamKey] = cloudCfg;
+      changed = true;
+    } else if (cloudTs === localTs) {
+      const cloudRivalsLen = Array.isArray(cloudCfg.rivals) ? cloudCfg.rivals.length : 0;
+      const localRivalsLen = Array.isArray(localCfg.rivals) ? localCfg.rivals.length : 0;
+      if (cloudRivalsLen > localRivalsLen) {
+        mergedMap[teamKey] = cloudCfg;
+        changed = true;
+      }
+    }
+  }
+
+  return { mergedMap, changed };
+}
+
+export function prepareCompetitionConfigsCloudPayload(
+  rawMap: Record<string, any>
+): Record<string, any> {
+  const cleanMap: Record<string, any> = {};
+  for (const [teamKey, cfg] of Object.entries(rawMap || {})) {
+    if (!cfg || typeof cfg !== 'object') continue;
+    if (isLegacyG50PlaceholderEntry(teamKey, cfg)) continue;
+    const sanitized = sanitizeCompConfigEntry(cfg);
+    if (!isConfiguredCompConfigEntry(sanitized) && !sanitized.lastSync) continue;
+    cleanMap[teamKey] = sanitized;
+  }
+
+  const approxSize = JSON.stringify({ items: cleanMap, syncedAtMs: Date.now() }).length;
+  if (approxSize <= 850_000) {
+    return cleanMap;
+  }
+
+  // Strip non-essential display URLs/referee fields from match lists if total payload approaches Firestore's 1MB limit
+  const compactMap: Record<string, any> = {};
+  for (const [teamKey, cfg] of Object.entries(cleanMap)) {
+    compactMap[teamKey] = {
+      ...cfg,
+      matches: Array.isArray(cfg.matches)
+        ? cfg.matches.map((m: any) => ({
+            id: m.id,
+            jornada: m.jornada,
+            fecha: m.fecha,
+            hora: m.hora,
+            campo: m.campo,
+            local: m.local,
+            visitante: m.visitante,
+            golesLocal: m.golesLocal,
+            golesVisitante: m.golesVisitante,
+            codacta: m.codacta,
+            actaUrl: m.actaUrl,
+            disputado: m.disputado,
+          }))
+        : [],
+    };
+  }
+  return compactMap;
+}
+
+export async function pushTeamCompetitionsToCloudBestEffort(
+  configsMap?: Record<string, any>
+): Promise<boolean> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
+  const currentUser = auth.currentUser;
+  if (!currentUser || !currentUser.emailVerified) return false;
+
+  try {
+    let hasAccess = isStrictAdminEmail(currentUser.email);
+    if (!hasAccess && isStrictAlejandroEmail(currentUser.email)) {
+      const cfg = await getAlejandroAccessConfig();
+      hasAccess = Boolean(cfg.active && cfg.uid === currentUser.uid && cfg.allowedModules.includes('estadisticas-rivales'));
+    }
+    if (!hasAccess) return false;
+
+    let rawMap: Record<string, any> | null = configsMap || null;
+    if (!rawMap) {
+      const compRaw = localStorage.getItem('club_teams_competition_configs_v2');
+      if (!compRaw) return false;
+      rawMap = JSON.parse(compRaw);
+    }
+    if (!rawMap || typeof rawMap !== 'object') return false;
+
+    const cleanMap = prepareCompetitionConfigsCloudPayload(rawMap);
+    if (Object.keys(cleanMap).length === 0) return false;
+
+    await upsertClubSyncDoc({
+      id: 'competitions_config_master',
+      module: 'estadisticas-rivales',
+      category: 'competitions_config',
+      team: 'ALL',
+      items: cleanMap,
+    });
+    return true;
+  } catch (err) {
+    console.warn('pushTeamCompetitionsToCloudBestEffort skipped:', err);
+    return false;
+  }
 }
 

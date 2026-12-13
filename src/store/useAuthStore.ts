@@ -11,6 +11,7 @@ import {
   isStrictAdminEmail,
   isStrictAlejandroEmail,
 } from '../lib/clubAccessAndSync';
+import { clearAllRffmPlayerStatsLocalCache } from '../lib/rffmPlayerStatsStore';
 
 interface AuthState {
   user: User | null;
@@ -50,6 +51,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ user, loading: false });
   },
   signOut: async () => {
+    clearAllRffmPlayerStatsLocalCache();
     try {
       await supabase.auth.signOut();
     } catch {

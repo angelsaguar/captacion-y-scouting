@@ -13,7 +13,6 @@ import {
   Users, 
   Calendar, 
   Sparkles, 
-  Layers, 
   ClipboardPaste, 
   HelpCircle, 
   Trophy, 
@@ -39,6 +38,10 @@ import {
   COMPETITION_UPDATED_EVENT
 } from '@/lib/teamCompetitions';
 import { syncTeamActasFromFederation } from '@/lib/actasArbitrales';
+import {
+  OFFICIAL_MATCH_DURATION_OPTIONS,
+  resolveCompetitionMatchDuration
+} from '@/lib/matchDuration';
 import RivalBadge from '@/components/partidos/RivalBadge';
 
 export default function CompeticionesRivales() {
@@ -48,9 +51,7 @@ export default function CompeticionesRivales() {
   );
 
   // Single Calendar URL input state
-  const [calendarInput, setCalendarInput] = useState<string>(
-    config.urlCalendario || 'https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559'
-  );
+  const [calendarInput, setCalendarInput] = useState<string>(config.urlCalendario || '');
   const [isExtracting, setIsExtracting] = useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<'equipos' | 'actas' | 'manual'>('equipos');
 
@@ -75,7 +76,7 @@ export default function CompeticionesRivales() {
   useEffect(() => {
     const currentCfg = getTeamCompetitionConfig(selectedTeam);
     setConfig(currentCfg);
-    setCalendarInput(currentCfg.urlCalendario || 'https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559');
+    setCalendarInput(currentCfg.urlCalendario || '');
     setShowAddRival(false);
     setShowBulkPaste(false);
   }, [selectedTeam]);
@@ -85,6 +86,7 @@ export default function CompeticionesRivales() {
       setAllConfigs(getAllTeamCompetitionConfigs());
       const updated = getTeamCompetitionConfig(selectedTeam);
       setConfig(updated);
+      setCalendarInput(updated.urlCalendario || '');
     };
     window.addEventListener(COMPETITION_UPDATED_EVENT, handleUpdate);
     return () => window.removeEventListener(COMPETITION_UPDATED_EVENT, handleUpdate);
@@ -94,54 +96,29 @@ export default function CompeticionesRivales() {
     setSelectedTeam(teamName);
   };
 
-  // 1-Click extraction from Calendar URL
-  const handleExtractFromCalendar = async (applyToAll: boolean = false) => {
+  // 1-Click extraction from Calendar URL (strictly isolated to the selected team)
+  const handleExtractFromCalendar = async () => {
     if (!calendarInput.trim()) {
       toast.error('Por favor, introduce la URL del calendario oficial de la federación.');
       return;
     }
 
     setIsExtracting(true);
-    const toastId = toast.loading(
-      applyToAll 
-        ? `Consultando la web de la federación y extrayendo equipos y actas arbitrales para todos los equipos...` 
-        : `Consultando la web de la federación para ${selectedTeam}...`
-    );
+    const toastId = toast.loading(`Consultando la web de la federación para ${selectedTeam}...`);
 
     try {
       setFilterJornada('all');
-      if (applyToAll) {
-        // Sync selected team first
-        const updated = await extractAndSyncFromCalendarUrl(selectedTeam, calendarInput.trim());
-        setConfig(updated);
-
-        // Apply same competition and rivals to all club teams
-        for (const team of CLUB_TEAMS) {
-          if (team !== selectedTeam) {
-            await extractAndSyncFromCalendarUrl(team, calendarInput.trim());
-          }
-        }
-        await syncTeamActasFromFederation(selectedTeam, calendarInput.trim()).catch((e) => {
-          console.warn('Actas detailed sync skipped/partial:', e);
-        });
-        setAllConfigs(getAllTeamCompetitionConfigs());
-        toast.success(
-          `¡Éxito! Se sincronizaron los ${CLUB_TEAMS.length} equipos y las actas arbitrales para todos los equipos del club.`,
-          { id: toastId }
-        );
-      } else {
-        const updated = await extractAndSyncFromCalendarUrl(selectedTeam, calendarInput.trim());
-        setConfig(updated);
-        setAllConfigs(getAllTeamCompetitionConfigs());
-        // Best-effort sync of detailed actas (cards, goals, sanctions, minutes) for Estadísticas/Partidos/Rivales
-        await syncTeamActasFromFederation(selectedTeam, calendarInput.trim()).catch((e) => {
-          console.warn('Actas detailed sync skipped/partial:', e);
-        });
-        toast.success(
-          `¡Sincronizado! Se extrajo "${updated.categoryName}" con ${updated.rivals.length} equipos y ${updated.matches?.length || 0} actas arbitrales.`,
-          { id: toastId }
-        );
-      }
+      const updated = await extractAndSyncFromCalendarUrl(selectedTeam, calendarInput.trim());
+      setConfig(updated);
+      setAllConfigs(getAllTeamCompetitionConfigs());
+      // Best-effort sync of detailed actas (cards, goals, sanctions, minutes) for Estadísticas/Partidos/Rivales
+      await syncTeamActasFromFederation(selectedTeam, calendarInput.trim()).catch((e) => {
+        console.warn('Actas detailed sync skipped/partial:', e);
+      });
+      toast.success(
+        `¡Sincronizado! Se extrajo "${updated.categoryName}" para ${selectedTeam} con ${updated.rivals.length} equipos y ${updated.matches?.length || 0} actas arbitrales.`,
+        { id: toastId }
+      );
     } catch (err: any) {
       console.error('Extraction error:', err);
       toast.error(err.message || 'Error al extraer los datos desde la URL del calendario.', { id: toastId });
@@ -225,13 +202,17 @@ export default function CompeticionesRivales() {
     saveTeamCompetitionConfig(updated);
   };
 
-  const handleResetToGrupo50 = () => {
-    if (confirm(`¿Restablecer ${selectedTeam} a los valores iniciales del Grupo 50 de Segunda Infantil?`)) {
+  const handleResetTeamConfig = () => {
+    const isInfantilB = selectedTeam.trim().toUpperCase() === 'INFANTIL B';
+    const message = isInfantilB
+      ? `¿Restablecer ${selectedTeam} a los valores iniciales del Grupo 50 de Segunda Infantil?`
+      : `¿Limpiar la configuración RFFM actual de ${selectedTeam}? No afectará a ningún otro equipo del club.`;
+    if (confirm(message)) {
       const fresh = resetTeamCompetitionConfig(selectedTeam);
       setConfig(fresh);
-      setCalendarInput(fresh.urlCalendario);
+      setCalendarInput(fresh.urlCalendario || '');
       setAllConfigs(getAllTeamCompetitionConfigs());
-      toast.success(`${selectedTeam} restablecido al Grupo 50.`);
+      toast.success(isInfantilB ? `${selectedTeam} restablecido al Grupo 50.` : `Configuración de ${selectedTeam} restablecida.`);
     }
   };
 
@@ -251,10 +232,6 @@ export default function CompeticionesRivales() {
         list.add(m.jornada);
       }
     });
-
-    if (list.size === 0) {
-      return [1, 2, 3, 4, 5];
-    }
 
     return Array.from(list).sort((a, b) => a - b);
   }, [config.matches, config.jornadasDisputadas]);
@@ -421,7 +398,7 @@ export default function CompeticionesRivales() {
                   type="url"
                   value={calendarInput}
                   onChange={(e) => setCalendarInput(e.target.value)}
-                  placeholder="https://www.rffm.es/competicion/calendario?temporada=22&competicion=26738324&grupo=27306559"
+                  placeholder="https://www.rffm.es/competicion/calendario?temporada=22&competicion=...&grupo=..."
                   className="w-full bg-slate-950 border border-blue-500/40 rounded-2xl p-3.5 pr-10 text-xs text-blue-200 font-mono font-medium focus:outline-none focus:border-blue-400 focus:ring-1 focus:ring-blue-400 transition-all shadow-inner"
                 />
                 {calendarInput && (
@@ -435,16 +412,16 @@ export default function CompeticionesRivales() {
                 )}
               </div>
               <p className="text-[11px] text-slate-400">
-                La URL contiene la temporada, competición y grupo (ej. <code className="text-blue-300 font-mono">temporada=22&competicion=26738324&grupo=27306559</code>).
+                La URL contiene la temporada, competición y grupo específicos de <strong>{selectedTeam}</strong> (ej. <code className="text-blue-300 font-mono">temporada=22&competicion=...&grupo=...</code>).
               </p>
             </div>
 
-            {/* Big Action Buttons */}
+            {/* Action Button + Isolation notice (never cross-category broadcast) */}
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-2">
               
               <Button
                 type="button"
-                onClick={() => handleExtractFromCalendar(false)}
+                onClick={handleExtractFromCalendar}
                 disabled={isExtracting}
                 className="text-xs font-black uppercase tracking-wider bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white flex items-center justify-center gap-2 rounded-2xl px-6 py-4 shadow-xl shadow-blue-950/60 cursor-pointer disabled:opacity-50"
               >
@@ -461,17 +438,10 @@ export default function CompeticionesRivales() {
                 )}
               </Button>
 
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => handleExtractFromCalendar(true)}
-                disabled={isExtracting}
-                className="text-xs font-bold border-blue-500/30 text-blue-300 hover:bg-blue-500/10 flex items-center justify-center gap-1.5 rounded-2xl py-3 px-4 cursor-pointer"
-                title={`Aplica esta misma competición y rivales a los ${CLUB_TEAMS.length} equipos del club`}
-              >
-                <Layers className="w-3.5 h-3.5 text-blue-400" />
-                <span>Aplicar a Todos los Equipos del Club</span>
-              </Button>
+              <div className="text-[11px] text-slate-400 bg-slate-950/80 border border-slate-800 rounded-2xl px-3.5 py-2.5 flex items-center gap-2">
+                <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span>Aislado exclusivamente para <strong>{selectedTeam}</strong></span>
+              </div>
 
             </div>
 
@@ -500,7 +470,7 @@ export default function CompeticionesRivales() {
                     type="button"
                     variant="ghost"
                     size="sm"
-                    onClick={handleResetToGrupo50}
+                    onClick={handleResetTeamConfig}
                     className="text-xs text-slate-400 hover:text-amber-400 flex items-center gap-1"
                   >
                     <RotateCcw className="w-3 h-3" />
@@ -875,6 +845,31 @@ export default function CompeticionesRivales() {
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-white font-bold"
                   />
                 </div>
+              </div>
+
+              <div className="space-y-1 pt-1">
+                <label className="text-[11px] font-bold text-slate-300 uppercase block">
+                  Duración reglamentaria del partido (competición + temporada)
+                </label>
+                <select
+                  value={resolveCompetitionMatchDuration(config).totalMinutes}
+                  onChange={(e) => {
+                    const total = parseInt(e.target.value, 10);
+                    setConfig({
+                      ...config,
+                      matchDurationMinutes: total,
+                      halfDurationMinutes: Math.round(total / 2),
+                      durationSource: 'competition_config'
+                    });
+                  }}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-cyan-300 font-bold"
+                >
+                  {OFFICIAL_MATCH_DURATION_OPTIONS.map((opt) => (
+                    <option key={opt.totalMinutes} value={opt.totalMinutes}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
               </div>
 
               <div className="space-y-3 pt-2">

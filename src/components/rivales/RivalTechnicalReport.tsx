@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { 
   TeamCollectiveStats, 
-  TeamTechnicalReport,
-  RivalTeam
+  TeamTechnicalReport
 } from '@/types/rivals';
-import { RIVAL_MATCHES_COLLECTIVE } from '@/data/rivalStatsData';
+import { getLiveCollectiveMatchesForConfig } from '@/lib/liveRivalStats';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import { generateLocalTacticalAdvice } from '@/lib/tacticalAdvisor';
 import { supabase } from '@/lib/supabase';
 import {
@@ -18,15 +18,9 @@ import {
   Share2, 
   Save, 
   Sparkles, 
-  RefreshCw, 
   Check, 
-  Copy, 
   ShieldCheck, 
   AlertTriangle, 
-  TrendingUp, 
-  Clock, 
-  ArrowLeftRight, 
-  Swords, 
   Users, 
   Target, 
   Zap, 
@@ -35,19 +29,25 @@ import {
   ChevronDown,
   Shield,
   MessageCircle,
-  HelpCircle,
   Award,
-  Layers,
   SlidersHorizontal,
-  Home,
-  Plane,
   BrainCircuit
 } from 'lucide-react';
 import { toast } from 'sonner';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+import {
+  getScopedMatchPlanId,
+  readScopedTechnicalReport,
+  writeScopedTechnicalReport,
+} from '@/lib/teamCompetitions';
+
 interface RivalTechnicalReportProps {
   stats: TeamCollectiveStats[];
   initialTeamId?: string | null;
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
+  onSelectTeamId?: (teamId: string) => void;
   onSelectTeamDossier?: (teamId: string) => void;
   onOpenSimulator?: (teamId: string) => void;
 }
@@ -55,10 +55,21 @@ interface RivalTechnicalReportProps {
 export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
   stats,
   initialTeamId,
+  selectedClubTeam,
+  competitionConfig,
+  onSelectTeamId,
   onSelectTeamDossier,
   onOpenSimulator
 }) => {
-  // Find default team (prefer initial, or rival Retiro Sur, or first team)
+  const activeClubTeam = selectedClubTeam || competitionConfig?.teamName || '';
+  const duration = useMemo(
+    () => resolveCompetitionMatchDuration({ ...competitionConfig, teamName: activeClubTeam }),
+    [competitionConfig, activeClubTeam]
+  );
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+  const seasonLabel = competitionConfig?.temporada || '2026-2027';
+
+  // Find default team
   const defaultTeam = useMemo(() => {
     if (initialTeamId) {
       const found = stats.find(s => s.team.id === initialTeamId);
@@ -68,32 +79,57 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
     return nonMyTeam || stats[0];
   }, [stats, initialTeamId]);
 
-  const [selectedTeamId, setSelectedTeamId] = useState<string>(defaultTeam.team.id);
+  const [selectedTeamId, setSelectedTeamId] = useState<string>(defaultTeam?.team.id || '');
   const [selectedSystemRival, setSelectedSystemRival] = useState<string>('1-4-3-3');
   const [isCopied, setIsCopied] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+
+  useEffect(() => {
+    if (initialTeamId && stats.some(s => s.team.id === initialTeamId)) {
+      setSelectedTeamId(initialTeamId);
+    } else if (!stats.some(s => s.team.id === selectedTeamId)) {
+      setSelectedTeamId(defaultTeam?.team.id || '');
+    }
+  }, [initialTeamId, stats, selectedClubTeam, defaultTeam]);
 
   // Active team statistics
   const currentTeamStats = useMemo(() => {
     return stats.find(s => s.team.id === selectedTeamId) || stats[0];
   }, [stats, selectedTeamId]);
 
-  // Our team statistics (Fundación AFE 'B')
+  // Our team statistics
   const myTeamStats = useMemo(() => {
     return stats.find(s => s.team.isMyTeam) || stats[0];
   }, [stats]);
 
+  const ourDisplayName = myTeamStats?.team.shortName || selectedClubTeam || 'Nuestro Equipo';
+
   // Historical matches for current team
+  const liveMatches = useMemo(
+    () => getLiveCollectiveMatchesForConfig(selectedClubTeam || '', competitionConfig),
+    [selectedClubTeam, competitionConfig]
+  );
+
   const teamMatches = useMemo(() => {
-    return RIVAL_MATCHES_COLLECTIVE.filter(
-      m => m.localTeamId === currentTeamStats.team.id || m.visitanteTeamId === currentTeamStats.team.id
+    if (!currentTeamStats) return [];
+    return liveMatches.filter(
+      m => m.jugado && (m.localTeamId === currentTeamStats.team.id || m.visitanteTeamId === currentTeamStats.team.id)
     ).sort((a, b) => a.jornada - b.jornada);
-  }, [currentTeamStats]);
+  }, [currentTeamStats, liveMatches]);
+
+  const maxJornadaPlayed = useMemo(() => {
+    const fromMatches = teamMatches.reduce((max, m) => Math.max(max, m.jornada), 0);
+    if (fromMatches > 0) return fromMatches;
+    if (competitionConfig?.jornadasDisputadas?.length) {
+      return Math.max(...competitionConfig.jornadasDisputadas);
+    }
+    return currentTeamStats?.pj || 0;
+  }, [teamMatches, competitionConfig, currentTeamStats]);
 
   // Report state
   const [report, setReport] = useState<TeamTechnicalReport>({
-    teamId: currentTeamStats.team.id,
-    teamName: currentTeamStats.team.name,
+    teamId: currentTeamStats?.team.id || '',
+    teamName: currentTeamStats?.team.name || '',
     fechaInforme: new Date().toISOString().split('T')[0],
     sistemaRival: '1-4-3-3',
     sistemaPropio: '1-4-2-3-1',
@@ -111,28 +147,27 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
 
   // Generate tactical recommendations tailored to real statistics
   const generateBaselineReport = (tStats: TeamCollectiveStats, rivalSys: string = '1-4-3-3') => {
-    const isOurTeam = tStats.team.isMyTeam;
     const rivalName = tStats.team.shortName;
-    const baseAdvice = generateLocalTacticalAdvice(rivalSys, rivalName, [], 'AFE');
+    const baseAdvice = generateLocalTacticalAdvice(rivalSys, rivalName, [], ourDisplayName);
 
     // Tailored offensive objectives based on stats
     const vulnInterval = tStats.franjaMayorVulnerabilidad;
     let objOfensivos = `1. Iniciar con circulación paciente en salida de balón atrayendo su primera línea de presión.\n2. Acelerar el juego y buscar verticalidad especialmente en el tramo de mayor vulnerabilidad rival (${vulnInterval}'), donde suelen conceder espacios.\n3. Buscar cambios de orientación rápidos para desorganizar su basculación defensiva y explotar los 1v1 exteriores.`;
 
     if (tStats.gc > 10) {
-      objOfensivos += `\n4. Probar disparos desde media distancia: su repliegue defensivo ha concedido ${tStats.gc} goles en 4 jornadas (${tStats.promedioGc} GC/partido).`;
+      objOfensivos += `\n4. Probar disparos desde media distancia: su repliegue defensivo ha concedido ${tStats.gc} goles en ${tStats.pj} jornadas (${tStats.promedioGc} GC/partido).`;
     }
 
     // Tailored defensive objectives based on stats
     const prodInterval = tStats.franjaMayorProduccion;
     let objDefensivos = `1. Máxima concentración en la franja más letal de ${rivalName} (${prodInterval}'), reforzando vigilancias defensivas y evitando faltas cerca del área.\n2. Presión tras pérdida inmediata en campo rival para abortar su transición ofensiva antes de que conecten con sus atacantes.\n3. Mantener línea defensiva compacta y en basculación coordinada.`;
 
-    if (tStats.substitutions.minutoPrimerCambio && tStats.substitutions.minutoPrimerCambio < 35) {
+    if (tStats.substitutions.minutoPrimerCambio && tStats.substitutions.minutoPrimerCambio < duration.halfMinutes) {
       objDefensivos += `\n4. Atención a sus modificaciones tácticas tempranas: este equipo suele intervenir desde el banquillo antes del descanso (1er cambio registrado al min ${tStats.substitutions.minutoPrimerCambio}').`;
     }
 
     // Puntos fuertes
-    let fuertes = `• Potencia ofensiva: acumulan ${tStats.gf} goles (${tStats.promedioGf} por partido).\n• Mayor pegada concentrada en el intervalo ${tStats.franjaMayorProduccion}'.\n• Su primer cambio promedio se produce sobre el minuto ${tStats.substitutions.minutoMedioCambios}', refrescando la plantilla de forma regular en 2ª Parte.`;
+    let fuertes = `• Potencia ofensiva: acumulan ${tStats.gf} goles (${tStats.promedioGf} por partido).\n• Mayor pegada concentrada en el intervalo ${tStats.franjaMayorProduccion}'.\n• Su minuto medio de sustituciones se produce sobre el ${tStats.substitutions.minutoMedioCambios}', refrescando el equipo de forma regular.`;
     if (tStats.home.pg > tStats.away.pg) {
       fuertes += `\n• Se muestran especialmente firmes como locales (${tStats.home.puntos} puntos en casa).`;
     }
@@ -144,7 +179,7 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
     }
 
     // Balón Parado (ABP)
-    const balonParado = `• Córners Ofensivos: Envío tenso al primer palo con dos atacantes atacando la zona de prolongación y uno al rechace en la frontal.\n• Córners Defensivos: Marcaje combinado mixto con 3 hombres zonales en área pequeña y marcas individuales sobre sus rematadores más altos.\n• Faltas Frontales: Barrera coordinada de 4 jugadores con un vigilante en la corta para evitar centros rasos.`;
+    const balonParado = `• Córners Ofensivos: Envío tenso al primer palo con atacantes atacando la zona de prolongación y vigilancia al rechace en la frontal.\n• Córners Defensivos: Marcaje combinado mixto en área pequeña y referencias individuales sobre sus principales rematadores.\n• Faltas Frontales: Barrera coordinada con vigilancia en la corta para evitar centros rasos.`;
 
     // Charla Técnica Motivacional
     const charla = `1. 'La intensidad desde el minuto 1 es innegociable: si ganamos las segundas jugadas tendremos el control del partido'.\n2. 'Ojo a su momento crítico en la franja ${tStats.franjaMayorProduccion}': es donde ellos más empujan. Si estamos juntos y comunicativos, el partido es nuestro'.\n3. 'Valientes en ataque, con personalidad para pedir el balón y solidarios en el esfuerzo sin balón'.`;
@@ -161,30 +196,30 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
       vulnerabilidadesRival: debiles,
       balonParado,
       charlaTecnica: charla,
-      alineacionPrevista: '1-4-3-3: Sofía (PO); Elena, Carlos, Marcos, Jose; Santi, Luis, Cris; Paula, Maria, Jorge',
+      alineacionPrevista: `${baseAdvice.sistemaRecomendado}: POR; LD, DFC, DFC, LI; MC, MC, MP; ED, DC, EI`,
       convocatoria: [],
-      notasEntrenador: `Informe elaborado para preparar el choque de la 2ª Infantil Grupo 50. Datos oficiales RFFM validados.`,
+      notasEntrenador: `Informe elaborado para preparar el encuentro de ${categoryLabel} (${duration.totalMinutes} min). Datos oficiales RFFM validados.`,
       ultimaModificacion: new Date().toISOString()
     };
   };
 
   // Load saved report or baseline on team change
   useEffect(() => {
-    const storageKey = `technical_report_g50_${selectedTeamId}`;
-    const saved = localStorage.getItem(storageKey);
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        setReport(parsed);
-        setSelectedSystemRival(parsed.sistemaRival || '1-4-3-3');
-        return;
-      } catch (e) {
-        console.warn('Error reading saved technical report:', e);
-      }
+    if (!currentTeamStats) return;
+    const savedParsed = readScopedTechnicalReport(
+      activeClubTeam,
+      competitionConfig?.competicionId,
+      competitionConfig?.grupoId,
+      selectedTeamId
+    );
+    if (savedParsed) {
+      setReport(savedParsed);
+      setSelectedSystemRival(savedParsed.sistemaRival || '1-4-3-3');
+      return;
     }
 
-    // Fallback: check match_plans in Supabase/localStorage
-    const gameplansKey = `team_gameplans_INFANTIL B`;
+    // Fallback: check match_plans in localStorage for activeClubTeam only
+    const gameplansKey = `team_gameplans_${activeClubTeam}`;
     const savedPlans = localStorage.getItem(gameplansKey);
     let matchingPlan = null;
     if (savedPlans) {
@@ -221,7 +256,7 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
       const generated = generateBaselineReport(currentTeamStats, selectedSystemRival);
       setReport(generated);
     }
-  }, [selectedTeamId, currentTeamStats]);
+  }, [selectedTeamId, currentTeamStats, activeClubTeam, competitionConfig]);
 
   // Handle Save
   const handleSaveReport = async () => {
@@ -233,12 +268,17 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
         ultimaModificacion: new Date().toISOString()
       };
 
-      const storageKey = `technical_report_g50_${selectedTeamId}`;
-      localStorage.setItem(storageKey, JSON.stringify(updatedReport));
+      writeScopedTechnicalReport(
+        activeClubTeam,
+        competitionConfig?.competicionId,
+        competitionConfig?.grupoId,
+        selectedTeamId,
+        updatedReport
+      );
 
-      // Also try to sync into match_plans for Infantil B
+      // Also sync into match_plans for activeClubTeam
       const matchPlanPayload = {
-        team: 'INFANTIL B',
+        team: activeClubTeam,
         rival_name: currentTeamStats.team.shortName,
         fecha_partido: updatedReport.fechaInforme,
         sistema: updatedReport.sistemaPropio,
@@ -258,7 +298,15 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
         // Fallback to local storage handled
       }
 
-      const planId = sanitizeFirestoreId(`plan-infantil-b-${selectedTeamId}`);
+      const planId = sanitizeFirestoreId(
+        getScopedMatchPlanId(
+          'plan',
+          activeClubTeam,
+          competitionConfig?.competicionId,
+          competitionConfig?.grupoId,
+          selectedTeamId
+        )
+      );
       const firestorePlan = {
         id: planId,
         matchId: '',
@@ -276,7 +324,7 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
       };
 
       try {
-        const plansKey = 'team_gameplans_INFANTIL B';
+        const plansKey = `team_gameplans_${activeClubTeam}`;
         const existingPlansRaw = localStorage.getItem(plansKey);
         const existingPlans: any[] = existingPlansRaw ? JSON.parse(existingPlansRaw) : [];
         const updatedPlans = [
@@ -288,7 +336,7 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
 
       if (isFirebaseAuthReady()) {
         try {
-          await upsertMatchPlansToFirestore([firestorePlan], 'INFANTIL B');
+          await upsertMatchPlansToFirestore([firestorePlan], activeClubTeam);
         } catch {}
       }
 
@@ -314,7 +362,8 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
 
   // Copy structured WhatsApp summary for coaching staff
   const handleCopyWhatsApp = () => {
-    const text = `📋 *INFORME TÉCNICO OFICIAL - RFFM GRUPO 50*
+    if (!currentTeamStats) return;
+    const text = `📋 *INFORME TÉCNICO OFICIAL - ${categoryLabel}*
 ⚽ *RIVAL:* ${currentTeamStats.team.name}
 📊 *CLASIFICACIÓN:* ${currentTeamStats.pos}º PUESTO (${currentTeamStats.puntos} PTS • ${currentTeamStats.gf} GF / ${currentTeamStats.gc} GC)
 📅 *FECHA EMISIÓN:* ${report.fechaInforme}
@@ -326,7 +375,7 @@ export const RivalTechnicalReport: React.FC<RivalTechnicalReportProps> = ({
 ⚠️ *ALERTAS ESTADÍSTICAS RFFM:*
 • Momento más letal rival: Franja ${currentTeamStats.franjaMayorProduccion}'
 • Momento más vulnerable: Franja ${currentTeamStats.franjaMayorVulnerabilidad}'
-• 1er Cambio habitual: Minuto ${currentTeamStats.substitutions.minutoPrimerCambio || 35}'
+• 1er Cambio habitual: ${currentTeamStats.substitutions.minutoPrimerCambio ? `Minuto ${currentTeamStats.substitutions.minutoPrimerCambio}'` : 'N/D'}
 • Minuto medio de sustituciones: ${currentTeamStats.substitutions.minutoMedioCambios}'
 • Disciplina: ${currentTeamStats.discipline.totalTarjetas} tarjetas (${currentTeamStats.discipline.promedioPorPartido}/p)
 
@@ -348,7 +397,7 @@ ${report.balonParado}
 🗣️ *PAUTAS CHARLA TÉCNICA:*
 ${report.charlaTecnica}
 
-_Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
+_Cuerpo Técnico • ${ourDisplayName}_`;
 
     navigator.clipboard.writeText(text);
     setIsCopied(true);
@@ -360,6 +409,14 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
   const handlePrint = () => {
     window.print();
   };
+
+  if (!currentTeamStats) {
+    return (
+      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 text-slate-300 text-sm">
+        No hay equipos disponibles en la competición seleccionada para generar informes.
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -374,7 +431,7 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
                 Herramienta de Scouting & Cuerpo Técnico
               </span>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-300 border border-emerald-500/20">
-                RFFM Segunda Infantil • Grupo 50
+                {categoryLabel}
               </span>
             </div>
             <h3 className="text-xl font-black text-white flex items-center gap-2 mt-1">
@@ -449,7 +506,7 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
                   Seleccionar Equipo a Analizar:
                 </label>
                 <span className="text-[11px] text-slate-400">
-                  {stats.length} Equipos catalogados • RFFM Segunda Infantil Grupo 50
+                  {stats.length} Equipos catalogados • {categoryLabel}
                 </span>
               </div>
             </div>
@@ -459,9 +516,12 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
               <button
                 type="button"
                 onClick={() => {
+                  if (stats.length === 0) return;
                   const currentIndex = stats.findIndex(s => s.team.id === selectedTeamId);
                   const newIndex = currentIndex > 0 ? currentIndex - 1 : stats.length - 1;
-                  setSelectedTeamId(stats[newIndex].team.id);
+                  const nextId = stats[newIndex].team.id;
+                  setSelectedTeamId(nextId);
+                  onSelectTeamId?.(nextId);
                 }}
                 className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 flex items-center justify-center cursor-pointer transition-all flex-shrink-0"
                 title="Equipo anterior"
@@ -484,12 +544,16 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
                 <select
                   id="team-select-report"
                   value={selectedTeamId}
-                  onChange={(e) => setSelectedTeamId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedTeamId(nextId);
+                    onSelectTeamId?.(nextId);
+                  }}
                   className="w-full h-10 bg-slate-900 border-2 border-indigo-500/60 hover:border-indigo-400 text-white text-xs sm:text-sm font-bold rounded-xl pl-10 pr-9 shadow-inner focus:outline-none focus:ring-2 focus:ring-indigo-400 cursor-pointer appearance-none transition-all truncate"
                 >
                   {stats.map((s) => (
                     <option key={s.team.id} value={s.team.id} className="bg-slate-950 text-white py-1">
-                      {s.pos}º {s.team.name} ({s.puntos} pts){s.team.isMyTeam ? ' ★ (AFE)' : ''}
+                      {s.pos}º {s.team.name} ({s.puntos} pts){s.team.isMyTeam ? ` ★ (${selectedClubTeam || 'Nuestro'})` : ''}
                     </option>
                   ))}
                 </select>
@@ -502,9 +566,12 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
               <button
                 type="button"
                 onClick={() => {
+                  if (stats.length === 0) return;
                   const currentIndex = stats.findIndex(s => s.team.id === selectedTeamId);
                   const newIndex = currentIndex < stats.length - 1 ? currentIndex + 1 : 0;
-                  setSelectedTeamId(stats[newIndex].team.id);
+                  const nextId = stats[newIndex].team.id;
+                  setSelectedTeamId(nextId);
+                  onSelectTeamId?.(nextId);
                 }}
                 className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 flex items-center justify-center cursor-pointer transition-all flex-shrink-0"
                 title="Siguiente equipo"
@@ -539,7 +606,7 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
                   {currentTeamStats.team.name}
                 </h1>
                 <p className="text-xs text-slate-400 print:text-gray-600 font-medium">
-                  Segunda Infantil • Grupo 50 • Temporada 2026-2027 • Partidos oficiales de 70 minutos
+                  {categoryLabel} • Temporada {seasonLabel} • Partidos oficiales de {duration.totalMinutes} minutos
                 </p>
               </div>
             </div>
@@ -596,7 +663,7 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
 
             <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-800 print:bg-gray-100 print:border-gray-300">
               <span className="text-[10px] uppercase font-bold text-slate-500 print:text-gray-600 block">Autor del Informe</span>
-              <span className="font-bold text-white print:text-black block truncate">Cuerpo Técnico AFE 'B'</span>
+              <span className="font-bold text-white print:text-black block truncate">Cuerpo Técnico {selectedClubTeam || ourDisplayName}</span>
             </div>
           </div>
         </div>
@@ -606,7 +673,7 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
           <div className="flex items-center gap-2 pb-1 border-b border-slate-800 print:border-gray-300">
             <Award className="w-4 h-4 text-indigo-400 print:text-black" />
             <h3 className="text-xs font-black text-white print:text-black uppercase tracking-wider">
-              1. Radiografía Estadística Colectiva (Actas Oficiales RFFM - Jornadas 1 a 4)
+              1. Radiografía Estadística Colectiva (Actas Oficiales RFFM{maxJornadaPlayed > 0 ? ` - Jornadas 1 a ${maxJornadaPlayed}` : ''})
             </h3>
           </div>
 
@@ -656,16 +723,18 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
               <span className="text-base font-black text-purple-400 print:text-black">
                 {currentTeamStats.discipline.totalTarjetas} Tarj • {currentTeamStats.substitutions.totalCambios} Subs
               </span>
-              <span className="text-[10px] text-slate-400 block">1er cambio: {currentTeamStats.substitutions.minutoPrimerCambio || 35}'</span>
+              <span className="text-[10px] text-slate-400 block">
+                1er cambio: {currentTeamStats.substitutions.minutoPrimerCambio ? `${currentTeamStats.substitutions.minutoPrimerCambio}'` : 'N/D'}
+              </span>
             </div>
           </div>
 
           {/* Table of intervals */}
           <div className="bg-slate-950 rounded-2xl p-4 border border-slate-850 print:bg-gray-50 print:border-gray-200 space-y-2">
             <span className="text-[11px] font-black uppercase tracking-wider text-slate-400 print:text-black block">
-              Distribución de Goles en Franjas de 15 Minutos (70 min)
+              Distribución de Goles en Franjas de 15 Minutos ({duration.totalMinutes} min)
             </span>
-            <div className="grid grid-cols-6 gap-2 text-center text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-center text-xs">
               {currentTeamStats.intervals.map(i => (
                 <div 
                   key={i.franja}
@@ -848,8 +917,8 @@ _Cuerpo Técnico • S.A.D. Fundación Escuela de Fútbol AFE 'B'_`;
 
         {/* Footer info for print */}
         <div className="border-t border-slate-800 pt-4 flex flex-col sm:flex-row items-center justify-between text-[11px] text-slate-500 print:text-gray-600 print:border-gray-300">
-          <span>Fuente Oficial: Real Federación de Fútbol de Madrid (RFFM) • 2ª Infantil G.50</span>
-          <span>Elaboración Técnica Interna: S.A.D. Fundación Escuela de Fútbol AFE 'B'</span>
+          <span>Fuente Oficial: {competitionConfig?.federationName || 'Real Federación de Fútbol de Madrid (RFFM)'} • {categoryLabel}</span>
+          <span>Elaboración Técnica Interna: {ourDisplayName}</span>
         </div>
 
       </div>

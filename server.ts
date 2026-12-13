@@ -23,6 +23,21 @@ import {
   type ServerScoutAccessState,
   type ClubApplicationRole,
 } from "./src/server/clubAuth";
+import {
+  DEFAULT_BATCH_ACTA_BUDGET_MS,
+  DEFAULT_SINGLE_ACTA_BUDGET_MS,
+  fetchAndExtractTeamActas,
+  type RffmTeamActaRequestItem,
+} from "./src/server/rffmPlayerStats";
+import {
+  validateRffmActaCode,
+  validateRffmCalendarUrl,
+  validateRffmCodactasBatch,
+  validateRffmMatchDuration,
+  validateRffmOptionalNumericId,
+  validateRffmTeamCode,
+  validateRffmTeamName,
+} from "./src/server/rffmValidation";
 export {
   EXPECTED_FIREBASE_PROJECT_ID,
   ADMIN_AUTHORIZED_EMAIL,
@@ -409,18 +424,148 @@ async function startServer() {
     requireClubAuth(["estadisticas-rivales", "gestion-equipo"]),
     async (req, res) => {
       try {
+        const body = req.body || {};
+        const calendarUrl = (body.calendarUrl || "").toString();
+        const urlError = validateRffmCalendarUrl(calendarUrl);
+        if (urlError) return res.status(400).json({ error: urlError });
+
+        const targetTeamName = (body.teamName || "").toString().trim();
+        const teamNameError = validateRffmTeamName(targetTeamName);
+        if (teamNameError) return res.status(400).json({ error: teamNameError });
+
+        const rawMatches = Array.isArray(body.matches)
+          ? body.matches.map((m: any) => ({
+              codacta: String(m?.codacta || "").trim(),
+              jornada: typeof m?.jornada === "number" ? m.jornada : parseInt(String(m?.jornada || "0"), 10) || 0,
+              fecha: typeof m?.fecha === "string" ? m.fecha.slice(0, 40) : "",
+            }))
+          : Array.isArray(body.codactas)
+            ? body.codactas.map((c: unknown) => ({ codacta: String(c || "").trim(), jornada: 0 }))
+            : undefined;
+
+        if (rawMatches && rawMatches.length > 0) {
+          const batchErr = validateRffmCodactasBatch(
+            rawMatches.map((m: { codacta: string }) => m.codacta),
+            25
+          );
+          if (batchErr) return res.status(400).json({ error: batchErr });
+        }
+
+        let matchDurationMinutes: number | undefined = undefined;
+        if (body.matchDurationMinutes !== undefined && body.matchDurationMinutes !== null) {
+          const durErr = validateRffmMatchDuration(Number(body.matchDurationMinutes));
+          if (durErr) return res.status(400).json({ error: durErr });
+          matchDurationMinutes = Number(body.matchDurationMinutes);
+        }
+
+        const maxActasRaw = body.maxActas !== undefined ? Number(body.maxActas) : undefined;
+        const maxActas =
+          typeof maxActasRaw === "number" && Number.isInteger(maxActasRaw) && maxActasRaw > 0
+            ? Math.min(25, maxActasRaw)
+            : undefined;
+
         const databasePayload = await syncActasDetailedData({
-          calendarUrl: (req.body?.calendarUrl || "").toString(),
-          temporada: (req.body?.temporada || "").toString(),
-          competicion: (req.body?.competicion || "").toString(),
-          grupo: (req.body?.grupo || "").toString(),
-          tipojuego: (req.body?.tipojuego || "").toString(),
-          teamName: (req.body?.teamName || "INFANTIL B").toString(),
+          calendarUrl,
+          temporada: (body.temporada || "").toString(),
+          competicion: (body.competicion || "").toString(),
+          grupo: (body.grupo || "").toString(),
+          tipojuego: (body.tipojuego || "").toString(),
+          teamName: targetTeamName,
+          categoryName: (body.categoryName || "").toString().trim().slice(0, 140),
+          matchDurationMinutes,
+          matches: rawMatches,
+          maxActas,
         });
         res.json({ ok: true, data: databasePayload });
       } catch (err: any) {
         console.error("Error in /api/rffm/sync-actas-detailed:", err);
-        res.status(500).json({ error: err.message || "Error al procesar actas arbitrales." });
+        res.status(err?.statusCode || 500).json({ error: err.message || "Error al procesar actas arbitrales." });
+      }
+    }
+  );
+
+  // On-demand individual player statistics per team from official RFFM actas
+  app.post(
+    "/api/rffm/team-player-stats",
+    createRateLimiter(90),
+    requireClubAuth(["estadisticas-rivales", "gestion-equipo"]),
+    async (req, res) => {
+      try {
+        const startedAt = Date.now();
+        const body = req.body || {};
+        const teamName = String(body.teamName || "").trim();
+        const teamCodequipo = String(body.teamCodequipo || "").trim();
+        const temporadaId = String(body.temporadaId || "").trim();
+        const competicionId = String(body.competicionId || "").trim();
+        const grupoId = String(body.grupoId || "").trim();
+        const matchDurationMinutes = Number(body.matchDurationMinutes);
+
+        const teamNameErr = validateRffmTeamName(teamName);
+        if (teamNameErr) return res.status(400).json({ error: teamNameErr });
+
+        const teamCodeErr = validateRffmTeamCode(teamCodequipo);
+        if (teamCodeErr) return res.status(400).json({ error: teamCodeErr });
+
+        const tempErr = validateRffmOptionalNumericId(temporadaId, "temporadaId");
+        if (tempErr) return res.status(400).json({ error: tempErr });
+        const compErr = validateRffmOptionalNumericId(competicionId, "competicionId");
+        if (compErr) return res.status(400).json({ error: compErr });
+        const grpErr = validateRffmOptionalNumericId(grupoId, "grupoId");
+        if (grpErr) return res.status(400).json({ error: grpErr });
+
+        if (!teamName && !teamCodequipo) {
+          return res.status(400).json({ error: "Debe indicarse teamName o teamCodequipo del equipo." });
+        }
+
+        const durationErr = validateRffmMatchDuration(matchDurationMinutes);
+        if (durationErr) return res.status(400).json({ error: durationErr });
+
+        const rawMatches: RffmTeamActaRequestItem[] = Array.isArray(body.matches)
+          ? body.matches.map((m: any) => ({
+              codacta: String(m?.codacta || "").trim(),
+              jornada: typeof m?.jornada === "number" ? m.jornada : parseInt(String(m?.jornada || "0"), 10) || 0,
+              fecha: typeof m?.fecha === "string" ? m.fecha.slice(0, 40) : "",
+              local: typeof m?.local === "string" ? m.local.slice(0, 120) : "",
+              visitante: typeof m?.visitante === "string" ? m.visitante.slice(0, 120) : "",
+            }))
+          : Array.isArray(body.codactas)
+            ? body.codactas.map((c: unknown) => ({ codacta: String(c || "").trim() }))
+            : [];
+
+        const codactasList = rawMatches.map((m) => m.codacta);
+        const batchErr = validateRffmCodactasBatch(codactasList, 40);
+        if (batchErr) return res.status(400).json({ error: batchErr });
+
+        for (const c of codactasList) {
+          const cErr = validateRffmActaCode(c);
+          if (cErr) return res.status(400).json({ error: cErr });
+        }
+
+        const totalBudgetMs =
+          rawMatches.length <= 1 ? DEFAULT_SINGLE_ACTA_BUDGET_MS : DEFAULT_BATCH_ACTA_BUDGET_MS;
+
+        const result = await fetchAndExtractTeamActas({
+          matches: rawMatches,
+          teamCodequipo,
+          teamName,
+          temporadaId,
+          competicionId,
+          grupoId,
+          matchDurationMinutes,
+          totalBudgetMs,
+        });
+
+        return res.status(200).json({
+          ok: true,
+          matchDurationMinutes,
+          elapsedMs: Date.now() - startedAt,
+          budgetMs: totalBudgetMs,
+          extractedActas: result.extractedActas,
+          skippedCodactas: result.skippedCodactas,
+        });
+      } catch (err: any) {
+        console.error("Error in /api/rffm/team-player-stats:", err);
+        return res.status(500).json({ error: err?.message || "Error procesando estadísticas individuales RFFM." });
       }
     }
   );

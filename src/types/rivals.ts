@@ -1,4 +1,15 @@
-export type Franja15Min = '0-15' | '16-30' | '31-35' | '36-50' | '51-65' | '66-70';
+export type Franja15Min =
+  | '0-15'
+  | '16-30'
+  | '31-35'
+  | '36-50'
+  | '51-65'
+  | '66-70'
+  | '31-45'
+  | '46-60'
+  | '61-75'
+  | '76-90'
+  | (string & {});
 
 export interface RivalTeam {
   id: string;
@@ -106,14 +117,7 @@ export interface TeamSubstitutionStats {
   minutoPrimerCambio: number | null;
   minutoPrimerCambioJornada?: number;
   minutoMedioCambios: number;
-  distribucionFranjas: {
-    '1-15': number;
-    '16-34': number;
-    '35 (Descanso)': number;
-    '36-50': number;
-    '51-65': number;
-    '66-70': number;
-  };
+  distribucionFranjas: Record<string, number>;
   eventos: CollectiveSubstitutionEvent[];
 }
 

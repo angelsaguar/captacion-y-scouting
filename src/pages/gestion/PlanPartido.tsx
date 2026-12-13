@@ -42,7 +42,13 @@ import { generateLocalTacticalAdvice, getTacticalAdvice } from '@/lib/tacticalAd
 import RivalBadge from '@/components/partidos/RivalBadge';
 import RivalCrestsManagerModal from '@/components/partidos/RivalCrestsManagerModal';
 import { RIVAL_TEAMS } from '@/data/rivalStatsData';
-import { getTeamCompetitionConfig, getTeamRivals, COMPETITION_UPDATED_EVENT } from '@/lib/teamCompetitions';
+import {
+  getTeamCompetitionConfig,
+  getTeamRivals,
+  isInfantilGrupo50Team,
+  readScopedTechnicalReport,
+  COMPETITION_UPDATED_EVENT,
+} from '@/lib/teamCompetitions';
 import TeamCompetitionManagerModal from '@/components/competitions/TeamCompetitionManagerModal';
 import { 
   getPlayerActaStats, 
@@ -410,18 +416,18 @@ export default function PlanPartido() {
   };
 
   const handleSelectRffmRival = (rivalId: string) => {
-    const rival = currentRivals.find(r => r.id === rivalId) || RIVAL_TEAMS.find(r => r.id === rivalId);
+    const rival =
+      currentRivals.find(r => r.id === rivalId) ||
+      (isInfantilGrupo50Team(selectedTeam) ? RIVAL_TEAMS.find(r => r.id === rivalId) : undefined);
     if (!rival) return;
 
-    // Check if a prepared technical report exists in localStorage
-    const storageKey = `technical_report_g50_${rival.id}`;
-    const saved = localStorage.getItem(storageKey);
-    let reportData: any = null;
-    if (saved) {
-      try {
-        reportData = JSON.parse(saved);
-      } catch (e) {}
-    }
+    // Check if a prepared technical report exists in scoped localStorage for this team & competition
+    const reportData = readScopedTechnicalReport(
+      selectedTeam,
+      currentConfig?.competicionId,
+      currentConfig?.grupoId,
+      rival.id
+    );
 
     setFormData(prev => ({
       ...prev,

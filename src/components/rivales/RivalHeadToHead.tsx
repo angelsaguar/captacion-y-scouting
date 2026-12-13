@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { TeamCollectiveStats } from '@/types/rivals';
 import { 
   Swords, 
@@ -24,10 +24,15 @@ import {
   Tooltip
 } from 'recharts';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
+
 interface RivalHeadToHeadProps {
   stats: TeamCollectiveStats[];
   initialTeamAId?: string;
   initialTeamBId?: string;
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
   onSelectTeamDossier?: (teamId: string) => void;
 }
 
@@ -35,22 +40,57 @@ export const RivalHeadToHead: React.FC<RivalHeadToHeadProps> = ({
   stats,
   initialTeamAId,
   initialTeamBId,
+  selectedClubTeam,
+  competitionConfig,
   onSelectTeamDossier
 }) => {
   const myTeam = stats.find(s => s.team.isMyTeam);
   const rivalDefault = stats.find(s => s.team.id !== myTeam?.team.id);
 
-  const [teamAId, setTeamAId] = useState<string>(initialTeamAId || myTeam?.team.id || stats[0]?.team.id);
-  const [teamBId, setTeamBId] = useState<string>(initialTeamBId || rivalDefault?.team.id || stats[1]?.team.id);
+  const [teamAId, setTeamAId] = useState<string>(initialTeamAId || myTeam?.team.id || stats[0]?.team.id || '');
+  const [teamBId, setTeamBId] = useState<string>(initialTeamBId || rivalDefault?.team.id || stats[1]?.team.id || stats[0]?.team.id || '');
+
+  useEffect(() => {
+    if (initialTeamAId && stats.some(s => s.team.id === initialTeamAId)) {
+      setTeamAId(initialTeamAId);
+    } else if (!stats.some(s => s.team.id === teamAId)) {
+      setTeamAId(myTeam?.team.id || stats[0]?.team.id || '');
+    }
+
+    if (initialTeamBId && stats.some(s => s.team.id === initialTeamBId)) {
+      setTeamBId(initialTeamBId);
+    } else if (!stats.some(s => s.team.id === teamBId)) {
+      setTeamBId(rivalDefault?.team.id || stats[1]?.team.id || stats[0]?.team.id || '');
+    }
+  }, [initialTeamAId, initialTeamBId, stats, selectedClubTeam]);
 
   const teamA = stats.find(s => s.team.id === teamAId) || stats[0];
-  const teamB = stats.find(s => s.team.id === teamBId) || stats[1];
+  const teamB = stats.find(s => s.team.id === teamBId) || stats[1] || stats[0];
+
+  const duration = resolveCompetitionMatchDuration({
+    ...competitionConfig,
+    teamName: selectedClubTeam
+  });
+
+  if (!teamA || !teamB) {
+    return (
+      <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 text-slate-300 text-sm">
+        Selecciona una competición con equipos configurados para comparar cara a cara.
+      </div>
+    );
+  }
 
   // Radar Metrics Normalization (0-100 scale)
   // Max values for scale
   const maxGf = Math.max(...stats.map(s => s.promedioGf), 1);
   const maxGc = Math.max(...stats.map(s => s.promedioGc), 1);
-  const maxPuntos = Math.max(...stats.map(s => s.puntos), 1);
+
+  const teamA2ndHalfGoals = teamA.intervals
+    .filter(i => i.periodo === '2ª Parte')
+    .reduce((acc, i) => acc + i.golesFavor, 0);
+  const teamB2ndHalfGoals = teamB.intervals
+    .filter(i => i.periodo === '2ª Parte')
+    .reduce((acc, i) => acc + i.golesFavor, 0);
 
   const radarData = [
     {
@@ -68,8 +108,8 @@ export const RivalHeadToHead: React.FC<RivalHeadToHeadProps> = ({
     },
     {
       subject: 'Eficacia Puntos',
-      A: Math.round((teamA.puntos / (teamA.pj * 3)) * 100),
-      B: Math.round((teamB.puntos / (teamB.pj * 3)) * 100),
+      A: Math.round((teamA.puntos / Math.max(teamA.pj * 3, 1)) * 100),
+      B: Math.round((teamB.puntos / Math.max(teamB.pj * 3, 1)) * 100),
       fullMark: 100
     },
     {
@@ -86,8 +126,8 @@ export const RivalHeadToHead: React.FC<RivalHeadToHeadProps> = ({
     },
     {
       subject: 'Goles 2ª Mitad',
-      A: Math.round(((teamA.intervals.slice(3, 6).reduce((acc, i) => acc + i.golesFavor, 0)) / Math.max(teamA.gf, 1)) * 100),
-      B: Math.round(((teamB.intervals.slice(3, 6).reduce((acc, i) => acc + i.golesFavor, 0)) / Math.max(teamB.gf, 1)) * 100),
+      A: Math.round((teamA2ndHalfGoals / Math.max(teamA.gf, 1)) * 100),
+      B: Math.round((teamB2ndHalfGoals / Math.max(teamB.gf, 1)) * 100),
       fullMark: 100
     }
   ];
@@ -149,13 +189,13 @@ export const RivalHeadToHead: React.FC<RivalHeadToHeadProps> = ({
       winner: 'draw'
     },
     {
-      label: 'Cambios en 1ª Parte (1-34\')',
+      label: `Cambios en 1ª Parte (1-${duration.halfMinutes - 1}')`,
       valA: `${teamA.substitutions.cambiosPrimeraParte} (${teamA.substitutions.porcentajePrimeraParte}%)`,
       valB: `${teamB.substitutions.cambiosPrimeraParte} (${teamB.substitutions.porcentajePrimeraParte}%)`,
       winner: 'draw'
     },
     {
-      label: 'Cambios en Descanso (35\')',
+      label: `Cambios en Descanso (${duration.halfMinutes}')`,
       valA: `${teamA.substitutions.cambiosDescanso} (${teamA.substitutions.porcentajeDescanso}%)`,
       valB: `${teamB.substitutions.cambiosDescanso} (${teamB.substitutions.porcentajeDescanso}%)`,
       winner: 'draw'
@@ -214,7 +254,7 @@ export const RivalHeadToHead: React.FC<RivalHeadToHeadProps> = ({
           </div>
           <div className="flex-1 min-w-0">
             <span className="text-[10px] uppercase font-bold text-emerald-400 block">
-              Equipo Local / Referencia {teamA.team.isMyTeam ? '(AFE)' : ''}
+              Equipo Local / Referencia {teamA.team.isMyTeam ? `(${selectedClubTeam || 'Nuestro'})` : ''}
             </span>
             <select
               value={teamAId}
@@ -244,7 +284,7 @@ export const RivalHeadToHead: React.FC<RivalHeadToHeadProps> = ({
           </div>
           <div className="flex-1 min-w-0">
             <span className="text-[10px] uppercase font-bold text-blue-400 block">
-              Equipo Rival / Visitante {teamB.team.isMyTeam ? '(AFE)' : ''}
+              Equipo Rival / Visitante {teamB.team.isMyTeam ? `(${selectedClubTeam || 'Nuestro'})` : ''}
             </span>
             <select
               value={teamBId}
@@ -316,7 +356,7 @@ export const RivalHeadToHead: React.FC<RivalHeadToHeadProps> = ({
           </div>
 
           <p className="text-[10px] text-slate-500 text-center">
-            Escala normalizada sobre 100 puntos en base a los registros colectivos del Grupo 50.
+            Escala normalizada sobre 100 puntos en base a los registros colectivos de {competitionConfig?.categoryName || 'la competición'}.
           </p>
         </div>
 

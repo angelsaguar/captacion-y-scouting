@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   TeamCollectiveStats, 
-  RivalTeam, 
   Franja15Min 
 } from '@/types/rivals';
+import { getFranjaFromMinute, getSubstitutionFranjasForDuration } from '@/data/rivalStatsData';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import { 
   BrainCircuit, 
   Play, 
@@ -44,9 +45,18 @@ import {
 } from '@/lib/firestoreMatches';
 import { toast } from 'sonner';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+import {
+  getScopedMatchPlanId,
+  writeScopedTacticalSimulation,
+} from '@/lib/teamCompetitions';
+
 interface RivalTacticalSimulatorProps {
   stats: TeamCollectiveStats[];
   initialTeamId?: string | null;
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
+  onSelectTeamId?: (teamId: string) => void;
   onOpenReport?: (teamId: string) => void;
   onOpenDashboard?: (teamId: string) => void;
 }
@@ -83,9 +93,22 @@ interface PlayerToken {
 export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
   stats,
   initialTeamId,
+  selectedClubTeam,
+  competitionConfig,
+  onSelectTeamId,
   onOpenReport,
   onOpenDashboard
 }) => {
+  const activeClubTeam = selectedClubTeam || competitionConfig?.teamName || '';
+  const duration = resolveCompetitionMatchDuration(
+    competitionConfig || (selectedClubTeam ? { teamName: selectedClubTeam } : undefined)
+  );
+  const totalMinutes = duration.totalMinutes;
+  const halfMinutes = duration.halfMinutes;
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+  const fatigueStart = Math.min(totalMinutes - 5, halfMinutes + 15);
+  const closingMinute = Math.max(halfMinutes + 5, totalMinutes - 5);
+
   // 1. Team selection
   const defaultTeam = useMemo(() => {
     if (initialTeamId) {
@@ -96,7 +119,22 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
     return nonMyTeam || stats[0];
   }, [stats, initialTeamId]);
 
-  const [selectedRivalId, setSelectedRivalId] = useState<string>(defaultTeam?.team.id || 'team-retiro-sur');
+  const [selectedRivalId, setSelectedRivalId] = useState<string>(defaultTeam?.team.id || '');
+
+  useEffect(() => {
+    if (initialTeamId && stats.some(s => s.team.id === initialTeamId)) {
+      setSelectedRivalId(initialTeamId);
+    } else if (!stats.some(s => s.team.id === selectedRivalId)) {
+      setSelectedRivalId(defaultTeam?.team.id || '');
+    }
+  }, [stats, initialTeamId, selectedRivalId, selectedClubTeam, defaultTeam]);
+
+  const handleRivalSelect = (nextId: string) => {
+    setSelectedRivalId(nextId);
+    setSelectedScenarioId('custom');
+    if (onSelectTeamId) onSelectTeamId(nextId);
+  };
+
   const rivalStats = useMemo(() => {
     return stats.find(s => s.team.id === selectedRivalId) || defaultTeam;
   }, [stats, selectedRivalId, defaultTeam]);
@@ -105,7 +143,9 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
     return stats.find(s => s.team.isMyTeam) || stats[0];
   }, [stats]);
 
-  // 2. Simulation State (Segunda Infantil: 1' to 70')
+  const ourDisplayName = ourTeamStats?.team.shortName || selectedClubTeam || 'Nuestro Equipo';
+
+  // 2. Simulation State (dynamic regulation duration)
   const [currentMinute, setCurrentMinute] = useState<number>(1);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [playSpeed, setPlaySpeed] = useState<number>(1); // 1 = 1s per min, 2 = 0.5s per min
@@ -122,6 +162,10 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
   const [copiedSuccess, setCopiedSuccess] = useState<boolean>(false);
   const [isSavingPlan, setIsSavingPlan] = useState<boolean>(false);
 
+  useEffect(() => {
+    setCurrentMinute((prev) => Math.min(totalMinutes, Math.max(1, prev)));
+  }, [totalMinutes]);
+
   // Auto-play timer
   const playTimerRef = useRef<NodeJS.Timeout | null>(null);
 
@@ -130,9 +174,9 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
       const intervalMs = Math.max(200, 1000 / playSpeed);
       playTimerRef.current = setInterval(() => {
         setCurrentMinute((prev) => {
-          if (prev >= 70) {
+          if (prev >= totalMinutes) {
             setIsPlaying(false);
-            return 70;
+            return totalMinutes;
           }
           return prev + 1;
         });
@@ -147,23 +191,18 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
         clearInterval(playTimerRef.current);
       }
     };
-  }, [isPlaying, playSpeed]);
+  }, [isPlaying, playSpeed, totalMinutes]);
 
   // Determine current match period & franja
   const currentPeriod = useMemo(() => {
-    if (currentMinute < 35) return '1ª Parte';
-    if (currentMinute === 35) return 'Descanso (35\')';
+    if (currentMinute < halfMinutes) return '1ª Parte';
+    if (currentMinute === halfMinutes) return `Descanso (${halfMinutes}')`;
     return '2ª Parte';
-  }, [currentMinute]);
+  }, [currentMinute, halfMinutes]);
 
   const currentFranja: Franja15Min = useMemo(() => {
-    if (currentMinute <= 15) return '0-15';
-    if (currentMinute <= 30) return '16-30';
-    if (currentMinute <= 35) return '31-35';
-    if (currentMinute <= 50) return '36-50';
-    if (currentMinute <= 65) return '51-65';
-    return '66-70';
-  }, [currentMinute]);
+    return getFranjaFromMinute(currentMinute, totalMinutes);
+  }, [currentMinute, totalMinutes]);
 
   // Statistical evaluation of rival at this current minute
   const currentIntervalData = useMemo(() => {
@@ -252,20 +291,30 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
     if (!rivalStats) return null;
     const subs = rivalStats.substitutions;
     const minute = currentMinute;
+    const subFranjas = getSubstitutionFranjasForDuration(totalMinutes);
+    const secondHalfFatigueDef = subFranjas.find(
+      f => f.periodo === '2ª Parte' && minute >= f.minStart && minute <= f.minEnd
+    );
+    const fatigueWindowStart = Math.max(halfMinutes + 10, fatigueStart - 2);
+    const fatigueWindowEnd = Math.min(totalMinutes - 5, fatigueStart + 8);
     
     // Check if within rival's frequent change window
     let isWindow = false;
     let windowText = '';
 
-    if (minute >= 33 && minute <= 37) {
+    if (Math.abs(minute - halfMinutes) <= 2) {
       isWindow = true;
-      windowText = `Descanso (35'): El rival concentra ${subs.cambiosDescanso} cambios (${subs.porcentajeDescanso.toFixed(0)}% del total) en el intermedio. Esperar modificaciones tácticas y piernas frescas en su reinicio.`;
-    } else if (minute >= 48 && minute <= 58) {
+      windowText = `Descanso (${halfMinutes}'): El rival concentra ${subs.cambiosDescanso} cambios (${subs.porcentajeDescanso.toFixed(0)}% del total) en el intermedio. Esperar modificaciones tácticas y piernas frescas en su reinicio.`;
+    } else if (minute >= fatigueWindowStart && minute <= fatigueWindowEnd) {
       isWindow = true;
-      windowText = `Minutos 48'-58': Ventana de fatiga rival. Han realizado ${subs.distribucionFranjas['51-65']} cambios en este periodo. Momento para castigar físicamente con nuestros extremos.`;
-    } else if (minute < 30 && subs.cambiosPrimeraParte > 2) {
+      const windowCount = secondHalfFatigueDef
+        ? (subs.distribucionFranjas[secondHalfFatigueDef.key] || 0)
+        : subs.cambiosSegundaParte;
+      const windowRange = secondHalfFatigueDef ? `${secondHalfFatigueDef.minStart}'-${secondHalfFatigueDef.minEnd}'` : `${fatigueWindowStart}'-${fatigueWindowEnd}'`;
+      windowText = `Minutos ${windowRange}: Ventana de fatiga rival. Han realizado ${windowCount} cambios en este tramo. Momento para castigar físicamente con nuestros extremos.`;
+    } else if (minute < halfMinutes - 5 && subs.cambiosPrimeraParte > 2) {
       isWindow = true;
-      windowText = `1ª Parte temprana: Este rival ya ha efectuado ${subs.cambiosPrimeraParte} cambios en 1ª parte por corrección táctica o desgate.`;
+      windowText = `1ª Parte temprana: Este rival ya ha efectuado ${subs.cambiosPrimeraParte} cambios en 1ª parte por corrección táctica o desgaste.`;
     }
 
     return {
@@ -275,113 +324,121 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
       totalCambios: subs.totalCambios,
       promedio: subs.promedioPorPartido.toFixed(1)
     };
-  }, [rivalStats, currentMinute]);
+  }, [rivalStats, currentMinute, totalMinutes, halfMinutes, fatigueStart]);
 
-  // Pre-configured Scenarios
-  const PRESET_SCENARIOS: TacticalScenario[] = useMemo(() => [
-    {
-      id: 'sc-1',
-      name: 'Ventaja por la mínima al Descanso (1-0, min 35\')',
-      scoreafe: 1,
-      scoreRival: 0,
-      minute: 35,
-      description: 'Llegamos al intermedio ganando. El rival suele reaccionar con intensidad o cambios entre el 35\' y el 45\'.',
-      tacticalFocus: 'Control de ritmo y contragolpe vertical',
-      recommendedBlock: 'medio',
-      subAdvice: 'Pausar los primeros 10 min de la 2ª parte. Preparar doble cambio de extremos en el 48\' para explotar sus espaldas.',
-      abpAdvice: 'Evitar faltas innecesarias a menos de 30 metros. Cerrar zona en balones parados rivales.',
-      keyInstructions: [
-        'No precipitarse en saque de portería: buscar apoyos seguros de interiores.',
-        'Presión tras pérdida de 5 segundos; si no se recupera, repliegue ordenado a bloque medio.',
-        'Extremos con orden de fijar a laterales rivales para evitar subidas 2v1.'
-      ]
-    },
-    {
-      id: 'sc-2',
-      name: 'Gol tempranero encajado (0-1, min 10\')',
-      scoreafe: 0,
-      scoreRival: 1,
-      minute: 10,
-      description: 'Accidente al inicio del partido. Restan 60 minutos de juego en Segunda Infantil.',
-      tacticalFocus: 'Serenidad posicional y circulación exterior',
-      recommendedBlock: 'medio',
-      subAdvice: 'No alterar el plan ni realizar sustituciones prematuras. Transmitir calma desde la banda.',
-      abpAdvice: 'Buscar saques de esquina directos al punto de penalti donde el rival duda en salida aérea.',
-      keyInstructions: [
-        'Cero histeria: el rival suele sufrir bajón físico en los tramos 51\'-65\'.',
-        'Buscar amplitud total con los laterales abiertos y el mediocentro bajando entre centrales.',
-        'Prohibido el balón dividido frontal: progresar con paredes en banda.'
-      ]
-    },
-    {
-      id: 'sc-3',
-      name: 'Empate en el tramo caliente (1-1, min 55\')',
-      scoreafe: 1,
-      scoreRival: 1,
-      minute: 55,
-      description: 'Partido cerrado entrando en el último cuarto. El equipo que domine la frescura se lleva los 3 puntos.',
-      tacticalFocus: 'Presión alta asfixiante y refresco físico masivo',
-      recommendedBlock: 'alto',
-      subAdvice: 'Ejecutar 2 o 3 sustituciones inmediatas: meter extremo desequilibrante y centrocampista ' + 'box-to-box' + '.',
-      abpAdvice: 'Jugada ensayada en córner corto para sacar de zona a sus dos centrales más altos.',
-      keyInstructions: [
-        'Adelantar la línea defensiva al círculo central para ahogar su salida de balón.',
-        'Forzar córners y faltas en banda: el rival acumula tarjetas en los últimos 20 minutos.',
-        'Disparo de media distancia aprovechando el desgaste de sus mediocentros.'
-      ]
-    },
-    {
-      id: 'sc-4',
-      name: 'Inferioridad numérica (Expulsión / Lesión min 45\')',
-      scoreafe: 1,
-      scoreRival: 1,
-      minute: 45,
-      description: 'Jugamos con 10 futbolistas tras una cartulina roja o lesión sin recambio inmediato.',
-      tacticalFocus: 'Estructura 1-4-4-1 compacta y basculación en bloque bajo',
-      recommendedBlock: 'bajo',
-      subAdvice: 'Retirar un punta o mediapunta y reforzar el doble pivote defensivo.',
-      abpAdvice: '100% de jugadores en repliegue en córners defensivos (dejar solo 1 descolgado para salida veloz).',
-      keyInstructions: [
-        'Cerrar carriles interiores: obligar al rival a enviar centros bombeados laterales.',
-        'Temporizar cada saque de banda y falta para que el bloque tome aire.',
-        'Aprovechar la velocidad del único punta atacando la espalda de su central lento.'
-      ]
-    },
-    {
-      id: 'sc-5',
-      name: 'Cierre de partido agónico (2-1 ganando, min 65\')',
-      scoreafe: 2,
-      scoreRival: 1,
-      minute: 65,
-      description: 'Últimos 5 minutos reglamentarios. El rival va a quemar todas sus naves al ataque.',
-      tacticalFocus: 'Bunker defensivo, despejes a bandas y posesión en esquina rival',
-      recommendedBlock: 'bajo',
-      subAdvice: 'Último cambio: refrescar central o mediocentro destructor para frenar segundos balones.',
-      abpAdvice: 'Marcar al hombre al jugador más alto rival en cualquier balón colgado.',
-      keyInstructions: [
-        'Prohibido cometer faltas en la frontal del área: aguantar el uno contra uno sin tirarse.',
-        'Cuando tengamos el balón, conducirlo al banderín de córner contrario para agotar el cronómetro.',
-        'Portero con orden de asegurar balones aéreos y pausar la reanudación con seguridad.'
-      ]
-    },
-    {
-      id: 'sc-6',
-      name: 'Acoso final por la remontada (0-1 perdiendo, min 63\')',
-      scoreafe: 0,
-      scoreRival: 1,
-      minute: 63,
-      description: 'Restan 7 minutos. Oportunidad de rescatar puntos mediante juego directo agresivo.',
-      tacticalFocus: 'Transición a 1-3-4-3 ofensivo con 2 delanteros centro',
-      recommendedBlock: 'alto',
-      subAdvice: 'Quitar un defensa lateral y meter un segundo delantero rematador alto.',
-      abpAdvice: 'Subir a un central de envergadura a rematar todos los balones parados.',
-      keyInstructions: [
-        'Balones diagonales directos a la espalda de sus centrales: cazar la segunda jugada.',
-        'Poner centros tensos desde tres cuartos sin esperar a línea de fondo.',
-        'Presión suicida tras pérdida: no permitir que el rival respire ni pierda tiempo.'
-      ]
-    }
-  ], []);
+  // Pre-configured Scenarios (scaled dynamically to competition duration)
+  const PRESET_SCENARIOS: TacticalScenario[] = useMemo(() => {
+    const sc3Min = Math.min(totalMinutes - 10, halfMinutes + Math.round((totalMinutes - halfMinutes) * 0.55));
+    const sc4Min = Math.min(totalMinutes - 15, halfMinutes + 10);
+    const sc5Min = closingMinute;
+    const sc6Min = Math.max(halfMinutes + 5, totalMinutes - 7);
+    const secondHalfSubMin = Math.min(totalMinutes - 10, halfMinutes + 13);
+
+    return [
+      {
+        id: 'sc-1',
+        name: `Ventaja por la mínima al Descanso (1-0, min ${halfMinutes}')`,
+        scoreafe: 1,
+        scoreRival: 0,
+        minute: halfMinutes,
+        description: `Llegamos al intermedio ganando. El rival suele reaccionar con intensidad o cambios entre el ${halfMinutes}' y el ${halfMinutes + 10}'.`,
+        tacticalFocus: 'Control de ritmo y contragolpe vertical',
+        recommendedBlock: 'medio',
+        subAdvice: `Pausar los primeros 10 min de la 2ª parte. Preparar doble cambio de extremos en el ${secondHalfSubMin}' para explotar sus espaldas.`,
+        abpAdvice: 'Evitar faltas innecesarias a menos de 30 metros. Cerrar zona en balones parados rivales.',
+        keyInstructions: [
+          'No precipitarse en saque de portería: buscar apoyos seguros de interiores.',
+          'Presión tras pérdida de 5 segundos; si no se recupera, repliegue ordenado a bloque medio.',
+          'Extremos con orden de fijar a laterales rivales para evitar subidas 2v1.'
+        ]
+      },
+      {
+        id: 'sc-2',
+        name: 'Gol tempranero encajado (0-1, min 10\')',
+        scoreafe: 0,
+        scoreRival: 1,
+        minute: 10,
+        description: `Accidente al inicio del partido. Restan ${totalMinutes - 10} minutos de juego en ${categoryLabel}.`,
+        tacticalFocus: 'Serenidad posicional y circulación exterior',
+        recommendedBlock: 'medio',
+        subAdvice: 'No alterar el plan ni realizar sustituciones prematuras. Transmitir calma desde la banda.',
+        abpAdvice: 'Buscar saques de esquina directos al punto de penalti donde el rival duda en salida aérea.',
+        keyInstructions: [
+          `Cero histeria: el rival suele sufrir bajón físico a partir del minuto ${fatigueStart}'.`,
+          'Buscar amplitud total con los laterales abiertos y el mediocentro bajando entre centrales.',
+          'Prohibido el balón dividido frontal: progresar con paredes en banda.'
+        ]
+      },
+      {
+        id: 'sc-3',
+        name: `Empate en el tramo caliente (1-1, min ${sc3Min}')`,
+        scoreafe: 1,
+        scoreRival: 1,
+        minute: sc3Min,
+        description: 'Partido cerrado entrando en el último cuarto. El equipo que domine la frescura se lleva los 3 puntos.',
+        tacticalFocus: 'Presión alta asfixiante y refresco físico masivo',
+        recommendedBlock: 'alto',
+        subAdvice: 'Ejecutar 2 o 3 sustituciones inmediatas: meter extremo desequilibrante y centrocampista box-to-box.',
+        abpAdvice: 'Jugada ensayada en córner corto para sacar de zona a sus dos centrales más altos.',
+        keyInstructions: [
+          'Adelantar la línea defensiva al círculo central para ahogar su salida de balón.',
+          'Forzar córners y faltas en banda: el rival acumula tarjetas en el tramo final.',
+          'Disparo de media distancia aprovechando el desgaste de sus mediocentros.'
+        ]
+      },
+      {
+        id: 'sc-4',
+        name: `Inferioridad numérica (Expulsión / Lesión min ${sc4Min}')`,
+        scoreafe: 1,
+        scoreRival: 1,
+        minute: sc4Min,
+        description: 'Jugamos con 10 futbolistas tras una cartulina roja o lesión sin recambio inmediato.',
+        tacticalFocus: 'Estructura 1-4-4-1 compacta y basculación en bloque bajo',
+        recommendedBlock: 'bajo',
+        subAdvice: 'Retirar un punta o mediapunta y reforzar el doble pivote defensivo.',
+        abpAdvice: '100% de jugadores en repliegue en córners defensivos (dejar solo 1 descolgado para salida veloz).',
+        keyInstructions: [
+          'Cerrar carriles interiores: obligar al rival a enviar centros bombeados laterales.',
+          'Temporizar cada saque de banda y falta para que el bloque tome aire.',
+          'Aprovechar la velocidad del único punta atacando la espalda de su central lento.'
+        ]
+      },
+      {
+        id: 'sc-5',
+        name: `Cierre de partido agónico (2-1 ganando, min ${sc5Min}')`,
+        scoreafe: 2,
+        scoreRival: 1,
+        minute: sc5Min,
+        description: `Últimos ${totalMinutes - sc5Min} minutos reglamentarios. El rival va a quemar todas sus naves al ataque.`,
+        tacticalFocus: 'Bunker defensivo, despejes a bandas y posesión en esquina rival',
+        recommendedBlock: 'bajo',
+        subAdvice: 'Último cambio: refrescar central o mediocentro destructor para frenar segundos balones.',
+        abpAdvice: 'Marcar al hombre al jugador más alto rival en cualquier balón colgado.',
+        keyInstructions: [
+          'Prohibido cometer faltas en la frontal del área: aguantar el uno contra uno sin tirarse.',
+          'Cuando tengamos el balón, conducirlo al banderín de córner contrario para agotar el cronómetro.',
+          'Portero con orden de asegurar balones aéreos y pausar la reanudación con seguridad.'
+        ]
+      },
+      {
+        id: 'sc-6',
+        name: `Acoso final por la remontada (0-1 perdiendo, min ${sc6Min}')`,
+        scoreafe: 0,
+        scoreRival: 1,
+        minute: sc6Min,
+        description: `Restan ${totalMinutes - sc6Min} minutos. Oportunidad de rescatar puntos mediante juego directo agresivo.`,
+        tacticalFocus: 'Transición a 1-3-4-3 ofensivo con 2 delanteros centro',
+        recommendedBlock: 'alto',
+        subAdvice: 'Quitar un defensa lateral y meter un segundo delantero rematador alto.',
+        abpAdvice: 'Subir a un central de envergadura a rematar todos los balones parados.',
+        keyInstructions: [
+          'Balones diagonales directos a la espalda de sus centrales: cazar la segunda jugada.',
+          'Poner centros tensos desde tres cuartos sin esperar a línea de fondo.',
+          'Presión suicida tras pérdida: no permitir que el rival respire ni pierda tiempo.'
+        ]
+      }
+    ];
+  }, [halfMinutes, totalMinutes, categoryLabel, fatigueStart, closingMinute]);
 
   // Apply a scenario
   const handleApplyScenario = (scenario: TacticalScenario) => {
@@ -474,16 +531,16 @@ export const RivalTacticalSimulator: React.FC<RivalTacticalSimulatorProps> = ({
     const isTied = scoreAfe === scoreRival;
     const situation = isAhead ? 'Ganando' : isTied ? 'Empate' : 'Desventaja';
 
-    const text = `⚽ *SIMULADOR TÁCTICO RFFM - FUNDACIÓN AFE 'B'* ⚽
-🆚 *Rival:* ${rivalStats?.team.name} (G50)
-⏱ *Minuto Simulado:* ${currentMinute}' / 70' (${currentPeriod})
-📊 *Marcador:* Fundación AFE 'B' ${scoreAfe} - ${scoreRival} ${rivalStats?.team.shortName} (${situation})
+    const text = `⚽ *SIMULADOR TÁCTICO RFFM - ${ourDisplayName.toUpperCase()}* ⚽
+🆚 *Rival:* ${rivalStats?.team.name || 'Rival'} (${categoryLabel})
+⏱ *Minuto Simulado:* ${currentMinute}' / ${totalMinutes}' (${currentPeriod})
+📊 *Marcador:* ${ourDisplayName} ${scoreAfe} - ${scoreRival} ${rivalStats?.team.shortName || ''} (${situation})
 🛡 *Sistema Propio:* ${ourFormation} (Bloque ${currentBlock.toUpperCase()})
 ⚠️ *Nivel de Peligro Rival:* ${dangerAnalysis.label}
 🔍 *Diagnóstico:* ${dangerAnalysis.desc}
 🎯 *Ventana Ofensiva:* ${vulnerabilityAnalysis.label}
 🔄 *Pautas de Sustituciones:*
-${subIntelligence?.windowText || 'Gestión según fatiga y rendimiento en Segunda Infantil.'}
+${subIntelligence?.windowText || `Gestión según fatiga y rendimiento en ${categoryLabel}.`}
 
 📌 *Consigna Inmediata de Banda:*
 ${selectedScenarioId !== 'custom' 
@@ -502,7 +559,7 @@ ${selectedScenarioId !== 'custom'
     try {
       const activeScenario = PRESET_SCENARIOS.find(s => s.id === selectedScenarioId);
       const planPayload = {
-        team: 'INFANTIL B',
+        team: activeClubTeam,
         rival_name: rivalStats.team.shortName,
         fecha_partido: new Date().toISOString().split('T')[0],
         sistema: ourFormation,
@@ -522,16 +579,30 @@ ${selectedScenarioId !== 'custom'
         // Fallback to local storage
       }
 
-      localStorage.setItem(`tactical_simulation_${selectedRivalId}`, JSON.stringify({
-        ...planPayload,
-        scoreAfe,
-        scoreRival,
-        currentMinute,
-        currentBlock,
-        timestamp: new Date().toISOString()
-      }));
+      writeScopedTacticalSimulation(
+        activeClubTeam,
+        competitionConfig?.competicionId,
+        competitionConfig?.grupoId,
+        selectedRivalId,
+        {
+          ...planPayload,
+          scoreAfe,
+          scoreRival,
+          currentMinute,
+          currentBlock,
+          timestamp: new Date().toISOString()
+        }
+      );
 
-      const planId = sanitizeFirestoreId(`sim-infantil-b-${selectedRivalId}`);
+      const planId = sanitizeFirestoreId(
+        getScopedMatchPlanId(
+          'sim',
+          activeClubTeam,
+          competitionConfig?.competicionId,
+          competitionConfig?.grupoId,
+          selectedRivalId
+        )
+      );
       const firestorePlan = {
         id: planId,
         matchId: '',
@@ -549,7 +620,7 @@ ${selectedScenarioId !== 'custom'
       };
 
       try {
-        const plansKey = 'team_gameplans_INFANTIL B';
+        const plansKey = `team_gameplans_${activeClubTeam}`;
         const existingPlansRaw = localStorage.getItem(plansKey);
         const existingPlans: any[] = existingPlansRaw ? JSON.parse(existingPlansRaw) : [];
         const updatedPlans = [
@@ -561,7 +632,7 @@ ${selectedScenarioId !== 'custom'
 
       if (isFirebaseAuthReady()) {
         try {
-          await upsertMatchPlansToFirestore([firestorePlan], 'INFANTIL B');
+          await upsertMatchPlansToFirestore([firestorePlan], activeClubTeam);
         } catch {}
       }
 
@@ -584,13 +655,13 @@ ${selectedScenarioId !== 'custom'
           <div>
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-500/10 border border-blue-500/20 text-blue-400 text-xs font-bold mb-2">
               <BrainCircuit className="w-3.5 h-3.5" />
-              <span>Motor Táctico y Simulación de Partidos RFFM (70 Minutos)</span>
+              <span>Motor Táctico y Simulación de Partidos RFFM ({totalMinutes} Minutos)</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight flex items-center gap-3">
-              Simulador Inteligente Segunda Infantil Grupo 50
+              Simulador Inteligente • {categoryLabel}
             </h2>
             <p className="text-xs sm:text-sm text-slate-400 mt-1 max-w-2xl">
-              Simula minutos de partido (1' a 70'), fases de fatiga, cambios rivales y escenarios de marcador cruzados con las actas arbitrales oficiales.
+              Simula minutos de partido (1' a {totalMinutes}'), fases de fatiga, cambios rivales y escenarios de marcador cruzados con las actas arbitrales oficiales.
             </p>
           </div>
 
@@ -651,7 +722,7 @@ ${selectedScenarioId !== 'custom'
                   Seleccionar Rival de Competición:
                 </label>
                 <span className="text-[11px] text-slate-400">
-                  {stats.length} Equipos catalogados • RFFM Segunda Infantil Grupo 50
+                  {stats.length} Equipos catalogados • {categoryLabel}
                 </span>
               </div>
             </div>
@@ -661,10 +732,10 @@ ${selectedScenarioId !== 'custom'
               <button
                 type="button"
                 onClick={() => {
+                  if (stats.length === 0) return;
                   const currentIndex = stats.findIndex(s => s.team.id === selectedRivalId);
                   const newIndex = currentIndex > 0 ? currentIndex - 1 : stats.length - 1;
-                  setSelectedRivalId(stats[newIndex].team.id);
-                  setSelectedScenarioId('custom');
+                  handleRivalSelect(stats[newIndex].team.id);
                 }}
                 className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 flex items-center justify-center cursor-pointer transition-all flex-shrink-0"
                 title="Rival anterior"
@@ -675,27 +746,26 @@ ${selectedScenarioId !== 'custom'
               {/* Styled Dropdown Container */}
               <div className="relative flex-1 sm:w-96">
                 <div className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none flex items-center">
-                  <img
-                    src={rivalStats.team.crestUrl}
-                    alt={rivalStats.team.shortName}
-                    className="w-5 h-5 rounded-full object-contain bg-white/10 p-0.5"
-                    onError={(e) => {
-                      (e.target as HTMLElement).style.display = 'none';
-                    }}
-                  />
+                  {rivalStats?.team?.crestUrl && (
+                    <img
+                      src={rivalStats.team.crestUrl}
+                      alt={rivalStats.team.shortName}
+                      className="w-5 h-5 rounded-full object-contain bg-white/10 p-0.5"
+                      onError={(e) => {
+                        (e.target as HTMLElement).style.display = 'none';
+                      }}
+                    />
+                  )}
                 </div>
                 <select
                   id="rival-select-simulator"
                   value={selectedRivalId}
-                  onChange={(e) => {
-                    setSelectedRivalId(e.target.value);
-                    setSelectedScenarioId('custom');
-                  }}
+                  onChange={(e) => handleRivalSelect(e.target.value)}
                   className="w-full h-10 bg-slate-900 border-2 border-blue-500/60 hover:border-blue-400 text-white text-xs sm:text-sm font-bold rounded-xl pl-10 pr-9 shadow-inner focus:outline-none focus:ring-2 focus:ring-blue-400 cursor-pointer appearance-none transition-all truncate"
                 >
                   {stats.map((s) => (
                     <option key={s.team.id} value={s.team.id} className="bg-slate-950 text-white py-1">
-                      {s.pos}º {s.team.name} ({s.puntos} pts){s.team.isMyTeam ? ' ★ (AFE)' : ''}
+                      {s.pos}º {s.team.name} ({s.puntos} pts){s.team.isMyTeam ? ' ★ (Nuestro)' : ''}
                     </option>
                   ))}
                 </select>
@@ -708,10 +778,10 @@ ${selectedScenarioId !== 'custom'
               <button
                 type="button"
                 onClick={() => {
+                  if (stats.length === 0) return;
                   const currentIndex = stats.findIndex(s => s.team.id === selectedRivalId);
                   const newIndex = currentIndex < stats.length - 1 ? currentIndex + 1 : 0;
-                  setSelectedRivalId(stats[newIndex].team.id);
-                  setSelectedScenarioId('custom');
+                  handleRivalSelect(stats[newIndex].team.id);
                 }}
                 className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 flex items-center justify-center cursor-pointer transition-all flex-shrink-0"
                 title="Siguiente rival"
@@ -735,8 +805,8 @@ ${selectedScenarioId !== 'custom'
               AFE
             </div>
             <div>
-              <span className="text-[10px] font-bold text-emerald-400 uppercase">Fundación AFE 'B'</span>
-              <h4 className="text-sm font-black text-white">Segunda Infantil</h4>
+              <span className="text-[10px] font-bold text-emerald-400 uppercase">{ourDisplayName}</span>
+              <h4 className="text-sm font-black text-white">{categoryLabel}</h4>
             </div>
             <div className="flex items-center gap-1.5 ml-auto sm:ml-4">
               <button
@@ -765,7 +835,7 @@ ${selectedScenarioId !== 'custom'
                 {String(currentMinute).padStart(2, '0')}:00'
               </span>
               <span className="text-xs px-2 py-0.5 rounded-md bg-slate-800 text-slate-400 border border-slate-700">
-                / 70'
+                / {totalMinutes}'
               </span>
             </div>
             <div className="flex items-center gap-1.5 mt-1">
@@ -807,32 +877,34 @@ ${selectedScenarioId !== 'custom'
             </div>
             <div className="text-right">
               <span className="text-[10px] font-bold text-amber-400 uppercase">Rival RFFM</span>
-              <h4 className="text-sm font-black text-white truncate max-w-[140px]">{rivalStats.team.shortName}</h4>
+              <h4 className="text-sm font-black text-white truncate max-w-[140px]">{rivalStats?.team.shortName || '-'}</h4>
             </div>
-            <img
-              src={rivalStats.team.crestUrl}
-              alt={rivalStats.team.shortName}
-              className="w-10 h-10 rounded-xl bg-white/5 border border-slate-700 p-1 object-contain"
-            />
+            {rivalStats?.team?.crestUrl && (
+              <img
+                src={rivalStats.team.crestUrl}
+                alt={rivalStats.team.shortName}
+                className="w-10 h-10 rounded-xl bg-white/5 border border-slate-700 p-1 object-contain"
+              />
+            )}
           </div>
 
         </div>
 
-        {/* Interactive Minute Slider (1' to 70') */}
+        {/* Interactive Minute Slider (1' to totalMinutes') */}
         <div className="space-y-2 pt-2">
           <div className="flex items-center justify-between text-xs font-bold text-slate-400">
             <span className="flex items-center gap-1.5">
               <Clock className="w-3.5 h-3.5 text-blue-400" />
               Línea Temporal de Simulación:
             </span>
-            <span className="text-white font-mono">{currentMinute}' de 70'</span>
+            <span className="text-white font-mono">{currentMinute}' de {totalMinutes}'</span>
           </div>
 
           <div className="relative pt-1 pb-2">
             <input
               type="range"
               min={1}
-              max={70}
+              max={totalMinutes}
               value={currentMinute}
               onChange={(e) => setCurrentMinute(Number(e.target.value))}
               className="w-full h-3 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-blue-500 focus:outline-none"
@@ -841,12 +913,12 @@ ${selectedScenarioId !== 'custom'
             <div className="flex justify-between text-[10px] font-bold text-slate-500 mt-1 px-1">
               <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(1)}>1' Inicio</span>
               <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(15)}>15'</span>
-              <span className="cursor-pointer hover:text-amber-400 text-amber-500/80 font-black" onClick={() => handleJumpToMinute(35)}>
-                35' Descanso
+              <span className="cursor-pointer hover:text-amber-400 text-amber-500/80 font-black" onClick={() => handleJumpToMinute(halfMinutes)}>
+                {halfMinutes}' Descanso
               </span>
-              <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(50)}>50'</span>
-              <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(65)}>65'</span>
-              <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(70)}>70' Final</span>
+              <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(fatigueStart)}>{fatigueStart}'</span>
+              <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(closingMinute)}>{closingMinute}'</span>
+              <span className="cursor-pointer hover:text-white" onClick={() => handleJumpToMinute(totalMinutes)}>{totalMinutes}' Final</span>
             </div>
           </div>
 
@@ -879,7 +951,7 @@ ${selectedScenarioId !== 'custom'
                 <span>{isPlaying ? 'Pausar Simulación' : 'Simular en Vivo'}</span>
               </button>
               <button
-                onClick={() => setCurrentMinute(prev => Math.min(70, prev + 5))}
+                onClick={() => setCurrentMinute(prev => Math.min(totalMinutes, prev + 5))}
                 className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
                 title="Avanzar 5 minutos"
               >
@@ -914,28 +986,28 @@ ${selectedScenarioId !== 'custom'
                 1' Inicio
               </button>
               <button
-                onClick={() => handleJumpToMinute(35)}
+                onClick={() => handleJumpToMinute(halfMinutes)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  currentMinute === 35 ? 'bg-amber-600 text-white' : 'bg-slate-800 text-amber-400 hover:bg-slate-700'
+                  currentMinute === halfMinutes ? 'bg-amber-600 text-white' : 'bg-slate-800 text-amber-400 hover:bg-slate-700'
                 }`}
               >
-                35' Descanso
+                {halfMinutes}' Descanso
               </button>
               <button
-                onClick={() => handleJumpToMinute(50)}
+                onClick={() => handleJumpToMinute(fatigueStart)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  currentMinute === 50 ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                  currentMinute === fatigueStart ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                 }`}
               >
-                50' Fatiga
+                {fatigueStart}' Fatiga
               </button>
               <button
-                onClick={() => handleJumpToMinute(65)}
+                onClick={() => handleJumpToMinute(closingMinute)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${
-                  currentMinute === 65 ? 'bg-rose-600 text-white' : 'bg-slate-800 text-rose-400 hover:bg-slate-700'
+                  currentMinute === closingMinute ? 'bg-rose-600 text-white' : 'bg-slate-800 text-rose-400 hover:bg-slate-700'
                 }`}
               >
-                65' Cierre
+                {closingMinute}' Cierre
               </button>
             </div>
           </div>
@@ -989,7 +1061,7 @@ ${selectedScenarioId !== 'custom'
           <div className="flex items-center justify-between mb-2">
             <span className="text-[10px] uppercase font-bold text-slate-400 flex items-center gap-1.5">
               <Target className="w-3.5 h-3.5 text-emerald-400" />
-              Oportunidad de Gol AFE ({currentFranja}')
+              Oportunidad de Gol ({currentFranja}')
             </span>
             <span className={`text-[10px] font-black px-2 py-0.5 rounded-full ${
               vulnerabilityAnalysis.level === 'oro'
@@ -1020,11 +1092,11 @@ ${selectedScenarioId !== 'custom'
             </span>
           </div>
           <p className="text-xs text-slate-300 font-medium">
-            {subIntelligence?.windowText || `1º cambio medio del rival: min ${subIntelligence?.primerCambioMin || 35}'. Monitorizar frescura física de sus laterales.`}
+            {subIntelligence?.windowText || `1º cambio medio del rival: min ${subIntelligence?.primerCambioMin || halfMinutes}'. Monitorizar frescura física de sus laterales.`}
           </p>
           <div className="mt-3 pt-2 border-t border-slate-800/80 flex items-center justify-between text-[11px] text-slate-400">
-            <span>Cambios en Descanso: <strong className="text-white">{rivalStats.substitutions.cambiosDescanso}</strong></span>
-            <span>Cambios en 2ª Parte: <strong className="text-white">{rivalStats.substitutions.cambiosSegundaParte}</strong></span>
+            <span>Cambios en Descanso: <strong className="text-white">{rivalStats?.substitutions.cambiosDescanso || 0}</strong></span>
+            <span>Cambios en 2ª Parte: <strong className="text-white">{rivalStats?.substitutions.cambiosSegundaParte || 0}</strong></span>
           </div>
         </div>
 
@@ -1087,7 +1159,7 @@ ${selectedScenarioId !== 'custom'
           <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-950/90 border border-slate-800 p-2.5 rounded-2xl">
             {/* Formation Selector */}
             <div className="flex items-center gap-2">
-              <span className="text-[11px] font-bold text-slate-400">Sistema AFE:</span>
+              <span className="text-[11px] font-bold text-slate-400">Sistema Propio:</span>
               <select
                 value={ourFormation}
                 onChange={(e) => setOurFormation(e.target.value as Formation)}
@@ -1195,11 +1267,11 @@ ${selectedScenarioId !== 'custom'
           <div className="flex items-center justify-between text-[11px] text-slate-400 px-2">
             <span className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-blue-500 inline-block" />
-              Fundación AFE 'B' (Azul)
+              {ourDisplayName} (Azul)
             </span>
             <span className="flex items-center gap-1.5">
               <span className="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block" />
-              {rivalStats.team.shortName} (Rojo)
+              {rivalStats?.team.shortName || 'Rival'} (Rojo)
             </span>
             <span>Haz clic en un dorsal para ver su asignación</span>
           </div>
@@ -1231,7 +1303,7 @@ ${selectedScenarioId !== 'custom'
                   </div>
                   <div>
                     <h4 className="text-sm font-black text-white">{selectedPlayer.label}</h4>
-                    <span className="text-xs text-blue-400 font-bold">{selectedPlayer.role} • Segunda Infantil</span>
+                    <span className="text-xs text-blue-400 font-bold">{selectedPlayer.role} • {categoryLabel}</span>
                   </div>
                 </div>
                 <div className="pt-2 border-t border-slate-800">
@@ -1294,7 +1366,7 @@ ${selectedScenarioId !== 'custom'
                     <>
                       <li>Cerrar líneas de pase interior para obligar al rival a jugar por fuera.</li>
                       <li>Vigilancia estricta sobre su atacante más adelantado en caso de pérdida.</li>
-                      <li>Aprovechar la fatiga rival entre el minuto 50' y 65' para acelerar la velocidad del balón.</li>
+                      <li>Aprovechar la fatiga rival a partir del minuto {fatigueStart}' para acelerar la velocidad del balón.</li>
                     </>
                   )}
                 </ul>

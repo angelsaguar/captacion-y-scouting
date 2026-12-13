@@ -2,6 +2,10 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "cleanUrls": true,
   "functions": {
+    "api/rffm/team-player-stats.ts": {
+      "includeFiles": "src/server/**/*.ts",
+      "maxDuration": 30
+    },
     "api/**/*.ts": {
       "includeFiles": "src/server/**/*.ts"
     }

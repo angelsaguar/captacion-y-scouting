@@ -35,6 +35,9 @@ export interface TeamCompetitionConfig {
   rivals: RivalTeam[]; // Lista de rivales y nuestro equipo en este grupo
   matches?: MatchActaRecord[]; // Partidos y actas arbitrales extraídos del calendario
   jornadasDisputadas?: number[]; // Lista de jornadas disputadas en este grupo
+  matchDurationMinutes?: number; // Duración reglamentaria explícita para esta competición y temporada (ej. 50, 60, 70, 80, 90)
+  halfDurationMinutes?: number; // Duración de cada parte (ej. 25, 30, 35, 40, 45)
+  durationSource?: 'competition_config' | 'category_default'; // Origen de la duración reglamentaria
   lastSync?: string; // Timestamp de la última sincronización
   notes?: string;
   updatedAt: string;

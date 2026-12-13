@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   X, 
   ShieldCheck, 
@@ -13,9 +13,10 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
-import { RIVAL_TEAMS, FRANJAS_15M } from '@/data/rivalStatsData';
-import { syncTeamWithFederationFull } from '@/lib/liveRivalStats';
+import { RIVAL_TEAMS } from '@/data/rivalStatsData';
+import { getTeamActasCoverageStatus, syncTeamWithFederationFull } from '@/lib/liveRivalStats';
 import { TeamCompetitionConfig } from '@/types/competitions';
+import { isInfantilGrupo50Team } from '@/lib/teamCompetitions';
 
 interface RivalSyncModalProps {
   isOpen: boolean;
@@ -28,23 +29,39 @@ interface RivalSyncModalProps {
 export const RivalSyncModal: React.FC<RivalSyncModalProps> = ({
   isOpen,
   onClose,
-  selectedClubTeam = 'INFANTIL B',
+  selectedClubTeam = '',
   competitionConfig,
   onDataUpdated
 }) => {
   const [activeTab, setActiveTab] = useState<'status' | 'manual' | 'upload'>('status');
   const [isSyncingModal, setIsSyncingModal] = useState(false);
-  
-  const modalRivals = (competitionConfig?.rivals && competitionConfig.rivals.length > 1)
-    ? competitionConfig.rivals
-    : RIVAL_TEAMS;
+
+  const effectiveClubTeam = selectedClubTeam || competitionConfig?.teamName || '';
+  const isGrupo50 =
+    isInfantilGrupo50Team(effectiveClubTeam) &&
+    (!competitionConfig?.competicionId || competitionConfig.competicionId === '26738324');
+  const coverage = getTeamActasCoverageStatus(effectiveClubTeam, competitionConfig);
+
+  const modalRivals =
+    competitionConfig?.rivals && competitionConfig.rivals.length > 1
+      ? competitionConfig.rivals
+      : isGrupo50
+      ? RIVAL_TEAMS
+      : [];
   const disputedJornadas = competitionConfig?.jornadasDisputadas || [];
-  const latestJornada = disputedJornadas.length > 0 ? Math.max(...disputedJornadas) : 5;
+  const latestJornada = disputedJornadas.length > 0 ? Math.max(...disputedJornadas) : isGrupo50 ? 5 : 1;
 
   // Manual match entry state
   const [jornada, setJornada] = useState<number>(latestJornada);
-  const [localTeamId, setLocalTeamId] = useState<string>(modalRivals[0]?.id || RIVAL_TEAMS[0].id);
-  const [visitanteTeamId, setVisitanteTeamId] = useState<string>(modalRivals[1]?.id || RIVAL_TEAMS[1].id);
+  const [localTeamId, setLocalTeamId] = useState<string>(modalRivals[0]?.id || '');
+  const [visitanteTeamId, setVisitanteTeamId] = useState<string>(modalRivals[1]?.id || modalRivals[0]?.id || '');
+
+  useEffect(() => {
+    setJornada(latestJornada);
+    setLocalTeamId(modalRivals[0]?.id || '');
+    setVisitanteTeamId(modalRivals[1]?.id || modalRivals[0]?.id || '');
+  }, [isOpen, selectedClubTeam, competitionConfig]);
+
   const [golesLocal, setGolesLocal] = useState<number>(0);
   const [golesVisitante, setGolesVisitante] = useState<number>(0);
   const [amarillasLocal, setAmarillasLocal] = useState<number>(0);
@@ -139,17 +156,21 @@ export const RivalSyncModal: React.FC<RivalSyncModalProps> = ({
         {/* Modal Content */}
         <div className="p-6 overflow-y-auto space-y-5 flex-1">
           
-          {/* TAB 1: STATUS & FEASIBILITY */}
+          {/* TAB 1: STATUS & ACTAS COVERAGE */}
           {activeTab === 'status' && (
             <div className="space-y-4">
-              <div className="bg-amber-950/20 border border-amber-500/30 rounded-2xl p-4 flex items-start gap-3">
-                <Lock className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+              <div className="bg-blue-950/25 border border-blue-500/30 rounded-2xl p-4 flex items-start gap-3">
+                <ShieldCheck className="w-5 h-5 text-blue-400 flex-shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <h4 className="text-xs font-black uppercase tracking-wider text-amber-300">
-                    Extracción Automatizada RFFM: En Espera de Autorización Expresa
+                  <h4 className="text-xs font-black uppercase tracking-wider text-blue-300">
+                    Sincronización Oficial RFFM y Cobertura de Actas
                   </h4>
                   <p className="text-xs text-slate-300 leading-relaxed">
-                    Conforme a la normativa y condiciones de uso del portal de la RFFM, la sincronización mediante scraping directo desatendido permanece <strong>inhabilitada por seguridad jurídica</strong>. El módulo opera actualmente mediante <strong>validación de actas públicas colectivas y datos verificados</strong>.
+                    {coverage.status === 'pending_download'
+                      ? `Faltan por descargar ${coverage.totalPlayedWithCodacta} actas oficiales disputadas. Ejecuta la actualización para poblar sustituciones, franjas de gol, cronometría y sanciones.`
+                      : coverage.status === 'partial'
+                      ? `Cobertura parcial: ${coverage.syncedActasCount} de ${coverage.totalPlayedWithCodacta} actas descargadas (${coverage.pendingCount} pendientes, ${coverage.failedCount} sin respuesta temporal).`
+                      : `Cobertura completa: ${coverage.syncedActasCount} actas oficiales procesadas para ${competitionConfig?.categoryName || effectiveClubTeam}.`}
                   </p>
                 </div>
               </div>
@@ -179,9 +200,11 @@ export const RivalSyncModal: React.FC<RivalSyncModalProps> = ({
                     <span className="text-sm font-black text-white">{modalRivals.length} equipos</span>
                   </div>
                   <div className="p-2.5 bg-slate-900/60 rounded-xl border border-slate-800">
-                    <span className="text-slate-500 text-[10px] uppercase font-bold block">Partidos / Actas</span>
+                    <span className="text-slate-500 text-[10px] uppercase font-bold block">Actas Detalladas</span>
                     <span className="text-sm font-black text-blue-400">
-                      {competitionConfig?.matches?.length || 0} partidos registrados
+                      {coverage.isGrupo50Baseline
+                        ? `${coverage.syncedActasCount} actas base`
+                        : `${coverage.syncedActasCount} / ${coverage.totalPlayedWithCodacta || competitionConfig?.matches?.length || 0} descargadas`}
                     </span>
                   </div>
                 </div>
@@ -191,23 +214,32 @@ export const RivalSyncModal: React.FC<RivalSyncModalProps> = ({
                 <Button
                   type="button"
                   onClick={async () => {
+                    if (!effectiveClubTeam) return;
                     setIsSyncingModal(true);
+                    const toastId = toast.loading(`Sincronizando ${effectiveClubTeam} con RFFM...`);
                     try {
-                      const res = await syncTeamWithFederationFull(selectedClubTeam);
+                      const res = await syncTeamWithFederationFull(effectiveClubTeam, {
+                        onProgress: (synced, total) => {
+                          toast.loading(`Descargando actas oficiales (${synced} de ${total})...`, { id: toastId });
+                        },
+                      });
                       if (onDataUpdated) onDataUpdated();
-                      toast.success(`¡Datos actualizados con la web de la RFFM! ${res.config.categoryName} (Jornada ${res.latestJornada}) sincronizada.`);
+                      toast.success(
+                        `¡Datos actualizados con la web de la RFFM! ${res.config.categoryName} (Jornada ${res.latestJornada}) sincronizada.`,
+                        { id: toastId }
+                      );
                       onClose();
                     } catch (e: any) {
-                      toast.error(e?.message || "Error al sincronizar con RFFM.");
+                      toast.error(e?.message || 'Error al sincronizar con RFFM.', { id: toastId });
                     } finally {
                       setIsSyncingModal(false);
                     }
                   }}
-                  disabled={isSyncingModal}
+                  disabled={isSyncingModal || !effectiveClubTeam}
                   className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold rounded-xl text-xs h-10 gap-2 shadow-lg shadow-blue-900/30"
                 >
                   <RefreshCw className={`w-4 h-4 ${isSyncingModal ? 'animate-spin' : ''}`} />
-                  <span>{isSyncingModal ? 'Sincronizando con RFFM Web...' : `Actualizar ${selectedClubTeam} con la Web de la Federación`}</span>
+                  <span>{isSyncingModal ? 'Sincronizando con RFFM Web...' : `Actualizar ${effectiveClubTeam || 'Equipo'} con la Web de la Federación`}</span>
                 </Button>
               </div>
 

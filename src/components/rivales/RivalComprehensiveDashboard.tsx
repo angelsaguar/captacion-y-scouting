@@ -1,15 +1,15 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   TeamCollectiveStats, 
   RivalTeam, 
-  RivalMatchCollective,
   Franja15Min 
 } from '@/types/rivals';
 import { 
-  RIVAL_MATCHES_COLLECTIVE, 
-  FRANJAS_15M, 
+  getFranjasForDuration, 
   getFranjaFromMinute 
 } from '@/data/rivalStatsData';
+import { getLiveCollectiveMatchesForConfig } from '@/lib/liveRivalStats';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import { 
   LayoutDashboard, 
   Trophy, 
@@ -45,9 +45,14 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 
+import { TeamCompetitionConfig } from '@/types/competitions';
+
 interface RivalComprehensiveDashboardProps {
   stats: TeamCollectiveStats[];
   initialTeamId?: string | null;
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
+  onSelectTeamId?: (teamId: string) => void;
   onOpenSimulator?: (teamId: string) => void;
   onOpenReport?: (teamId: string) => void;
   onOpenDossier?: (teamId: string) => void;
@@ -56,10 +61,22 @@ interface RivalComprehensiveDashboardProps {
 export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardProps> = ({
   stats,
   initialTeamId,
+  selectedClubTeam,
+  competitionConfig,
+  onSelectTeamId,
   onOpenSimulator,
   onOpenReport,
   onOpenDossier
 }) => {
+  const duration = useMemo(
+    () => resolveCompetitionMatchDuration({ ...competitionConfig, teamName: selectedClubTeam }),
+    [competitionConfig, selectedClubTeam]
+  );
+  const franjas = useMemo(() => getFranjasForDuration(duration.totalMinutes), [duration.totalMinutes]);
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+  const myTeamStats = useMemo(() => stats.find(s => s.team.isMyTeam), [stats]);
+  const ourDisplayName = myTeamStats?.team.shortName || selectedClubTeam || 'Nuestro Equipo';
+
   // Team selection
   const defaultTeam = useMemo(() => {
     if (initialTeamId) {
@@ -70,23 +87,42 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
     return nonMyTeam || stats[0];
   }, [stats, initialTeamId]);
 
-  const [selectedTeamId, setSelectedTeamId] = useState<string>(defaultTeam?.team.id || 'team-retiro-sur');
+  const [selectedTeamId, setSelectedTeamId] = useState<string>(defaultTeam?.team.id || '');
   const [copiedSuccess, setCopiedSuccess] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (initialTeamId && stats.some(s => s.team.id === initialTeamId)) {
+      setSelectedTeamId(initialTeamId);
+    } else if (!stats.some(s => s.team.id === selectedTeamId)) {
+      setSelectedTeamId(defaultTeam?.team.id || '');
+    }
+  }, [initialTeamId, stats, selectedClubTeam, defaultTeam]);
 
   const teamStats = useMemo(() => {
     return stats.find(s => s.team.id === selectedTeamId) || defaultTeam;
   }, [stats, selectedTeamId, defaultTeam]);
 
   // Matches for this team (all played matches in chronological order)
+  const liveMatches = useMemo(
+    () => getLiveCollectiveMatchesForConfig(selectedClubTeam || '', competitionConfig),
+    [selectedClubTeam, competitionConfig]
+  );
+
   const teamMatches = useMemo(() => {
     if (!teamStats) return [];
-    return RIVAL_MATCHES_COLLECTIVE.filter(
+    return liveMatches.filter(
       m => m.jugado && (m.localTeamId === teamStats.team.id || m.visitanteTeamId === teamStats.team.id)
     ).sort((a, b) => a.jornada - b.jornada);
-  }, [teamStats]);
+  }, [teamStats, liveMatches]);
 
   // Advanced Match-by-Match Metrics Computation
   const advancedMetrics = useMemo(() => {
+    const emptyTarjetas: Record<string, number> = {};
+    franjas.forEach((f) => {
+      emptyTarjetas[f.key] = 0;
+    });
+    const defaultCardFranja = (franjas[Math.min(3, Math.max(0, franjas.length - 1))]?.key || '0-15') as Franja15Min;
+
     if (!teamStats || teamMatches.length === 0) {
       return {
         partidosMarcaPrimero: 0,
@@ -107,17 +143,10 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
         mejorRachaInvicto: 0,
         tendenciaOfensiva: { golesUltimos3: 0, promedioUltimos3: 0, tendencia: 'estable' as const, diff: 0 },
         tendenciaDefensiva: { gcUltimos3: 0, promedioGcUltimos3: 0, tendencia: 'estable' as const, diff: 0 },
-        tarjetasPorFranja: {
-          '0-15': 0,
-          '16-30': 0,
-          '31-35': 0,
-          '36-50': 0,
-          '51-65': 0,
-          '66-70': 0
-        },
+        tarjetasPorFranja: emptyTarjetas,
         tarjetas1T: 0,
         tarjetas2T: 0,
-        franjaMayorTarjetas: '36-50' as Franja15Min
+        franjaMayorTarjetas: defaultCardFranja
       };
     }
 
@@ -135,14 +164,7 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
     let ventajasPerdidasEmpate = 0;  // Empató tras adelantarse
     let ventajasPerdidasDerrota = 0; // Perdió tras adelantarse
 
-    const tarjetasFranjas: Record<Franja15Min, number> = {
-      '0-15': 0,
-      '16-30': 0,
-      '31-35': 0,
-      '36-50': 0,
-      '51-65': 0,
-      '66-70': 0
-    };
+    const tarjetasFranjas: Record<string, number> = { ...emptyTarjetas };
     let tarjetas1T = 0;
     let tarjetas2T = 0;
 
@@ -215,9 +237,9 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
       // Tally cards by minute and period
       m.cardEvents.forEach(ce => {
         if (ce.teamId === teamStats.team.id) {
-          const franja = getFranjaFromMinute(ce.minuto);
-          tarjetasFranjas[franja]++;
-          if (ce.minuto <= 35) tarjetas1T++;
+          const franja = getFranjaFromMinute(ce.minuto, duration.totalMinutes);
+          tarjetasFranjas[franja] = (tarjetasFranjas[franja] || 0) + 1;
+          if (ce.minuto <= duration.halfMinutes) tarjetas1T++;
           else tarjetas2T++;
         }
       });
@@ -225,7 +247,7 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
 
     // Detect franja with most cards
     let maxTarjetasCount = -1;
-    let franjaMayorTarjetas: Franja15Min = '36-50';
+    let franjaMayorTarjetas: Franja15Min = (franjas[Math.min(3, Math.max(0, franjas.length - 1))]?.key || '0-15') as Franja15Min;
     (Object.keys(tarjetasFranjas) as Franja15Min[]).forEach(fr => {
       if (tarjetasFranjas[fr] > maxTarjetasCount) {
         maxTarjetasCount = tarjetasFranjas[fr];
@@ -343,18 +365,20 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
       tarjetas2T,
       franjaMayorTarjetas
     };
-  }, [teamStats, teamMatches, stats]);
+  }, [teamStats, teamMatches, stats, franjas, duration.totalMinutes, duration.halfMinutes]);
 
   // Copy Executive Dashboard to Clipboard
   const handleCopyDashboard = () => {
     if (!teamStats) return;
-    const text = `📊 *DASHBOARD INTEGRAL DE SCOUTING RFFM (G50)* 📊
+    const effPct = ((teamStats.puntos / Math.max(teamStats.pj * 3, 1)) * 100).toFixed(1);
+    const cleanPct = ((teamStats.porteriasCero / Math.max(teamStats.pj, 1)) * 100).toFixed(0);
+    const text = `📊 *DASHBOARD INTEGRAL DE SCOUTING RFFM (${categoryLabel})* 📊
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━
 👤 *EQUIPO:* ${teamStats.team.name}
 🏆 *Posición:* ${teamStats.pos}º | *Puntos:* ${teamStats.puntos} pts | *PJ:* ${teamStats.pj} (${teamStats.pg}V - ${teamStats.pe}E - ${teamStats.pp}D)
 
 *A. IDENTIFICACIÓN COMPETITIVA:*
-• Efectividad de puntos: ${((teamStats.puntos / (teamStats.pj * 3)) * 100).toFixed(1)}%
+• Efectividad de puntos: ${effPct}%
 • Diferencia de goles: ${teamStats.dg > 0 ? '+' : ''}${teamStats.dg} (${teamStats.gf} GF / ${teamStats.gc} GC)
 
 *B. POTENCIAL OFENSIVO:*
@@ -367,11 +391,11 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
 *C. COMPORTAMIENTO DEFENSIVO:*
 • Promedio goles encajados: ${teamStats.promedioGc} g/partido
 • Franja más vulnerable: ${teamStats.franjaMayorVulnerabilidad}' (${teamStats.intervals.find(i => i.franja === teamStats.franjaMayorVulnerabilidad)?.golesContra || 0} recibidos)
-• Porterías a cero: ${teamStats.porteriasCero} partidos (${((teamStats.porteriasCero / teamStats.pj) * 100).toFixed(0)}%)
+• Porterías a cero: ${teamStats.porteriasCero} partidos (${cleanPct}%)
 • Eficacia cuando se adelanta: ${advancedMetrics.marcaPrimeroResultados.pctVictorias}% de victorias
 
 *D. COMPORTAMIENTO DURANTE EL PARTIDO:*
-• Sustituciones: 1º cambio al min ${teamStats.substitutions.minutoPrimerCambio || 35}' (Media: ${teamStats.substitutions.minutoMedioCambios}')
+• Sustituciones: 1º cambio al min ${teamStats.substitutions.minutoPrimerCambio ? `${teamStats.substitutions.minutoPrimerCambio}'` : 'N/D'} (Media: ${teamStats.substitutions.minutoMedioCambios}')
 • Remontadas conseguidas: ${advancedMetrics.remontadasTotal} (${advancedMetrics.remontadasCompletas} victorias / ${advancedMetrics.remontadasParciales} empates)
 • Ventajas perdidas tras liderar: ${advancedMetrics.ventajasPerdidasTotal} partidos
 
@@ -384,7 +408,7 @@ export const RivalComprehensiveDashboard: React.FC<RivalComprehensiveDashboardPr
 • Mejor racha de victorias: ${advancedMetrics.mejorRachaVictorias} seguidas (Invicto: ${advancedMetrics.mejorRachaInvicto})
 • Tendencia últimos 3 partidos: ${advancedMetrics.tendenciaOfensiva.promedioUltimos3} GF/p (${advancedMetrics.tendenciaOfensiva.diff >= 0 ? '+' : ''}${advancedMetrics.tendenciaOfensiva.diff}) | ${advancedMetrics.tendenciaDefensiva.promedioGcUltimos3} GC/p
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━
-_S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
+_${ourDisplayName} • Departamento de Scouting_`;
 
     navigator.clipboard.writeText(text);
     setCopiedSuccess(true);
@@ -411,13 +435,13 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
   return (
     <div className="space-y-6">
 
-      {/* Top Banner & Rival Selector (All 14 Teams of Grupo 50 accessible without scroll) */}
+      {/* Top Banner & Rival Selector */}
       <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-2xl relative overflow-hidden print:border-none print:p-2">
         <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 border-b border-slate-800/80 pb-4">
           <div>
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-500/10 border border-blue-500/20 text-blue-400 text-xs font-bold mb-2">
               <LayoutDashboard className="w-3.5 h-3.5" />
-              <span>Dashboard Integral de Rival • RFFM Segunda Infantil Grupo 50</span>
+              <span>Dashboard Integral de Rival • {categoryLabel}</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight flex items-center gap-2.5">
               Informe Exhaustivo de Análisis (Bloques A - F)
@@ -483,7 +507,7 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
                   Seleccionar Equipo a Examinar:
                 </label>
                 <span className="text-[11px] text-slate-400">
-                  {stats.length} Equipos catalogados • RFFM Segunda Infantil Grupo 50
+                  {stats.length} Equipos catalogados • {categoryLabel}
                 </span>
               </div>
             </div>
@@ -493,12 +517,13 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
               <button
                 type="button"
                 onClick={() => {
+                  if (stats.length === 0) return;
                   const currentIndex = stats.findIndex(s => s.team.id === selectedTeamId);
-                  if (currentIndex > 0) {
-                    setSelectedTeamId(stats[currentIndex - 1].team.id);
-                  } else {
-                    setSelectedTeamId(stats[stats.length - 1].team.id);
-                  }
+                  const nextId = currentIndex > 0
+                    ? stats[currentIndex - 1].team.id
+                    : stats[stats.length - 1].team.id;
+                  setSelectedTeamId(nextId);
+                  onSelectTeamId?.(nextId);
                 }}
                 className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 flex items-center justify-center cursor-pointer transition-all flex-shrink-0"
                 title="Equipo anterior"
@@ -521,12 +546,16 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
                 <select
                   id="team-select-dashboard"
                   value={selectedTeamId}
-                  onChange={(e) => setSelectedTeamId(e.target.value)}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    setSelectedTeamId(nextId);
+                    onSelectTeamId?.(nextId);
+                  }}
                   className="w-full h-10 bg-slate-900 border-2 border-blue-500/60 hover:border-blue-400 text-white text-xs sm:text-sm font-bold rounded-xl pl-10 pr-9 shadow-inner focus:outline-none focus:ring-2 focus:ring-blue-400 cursor-pointer appearance-none transition-all truncate"
                 >
                   {stats.map((s) => (
                     <option key={s.team.id} value={s.team.id} className="bg-slate-950 text-white py-1">
-                      {s.pos}º {s.team.name} ({s.puntos} pts){s.team.isMyTeam ? ' ★ (AFE)' : ''}
+                      {s.pos}º {s.team.name} ({s.puntos} pts){s.team.isMyTeam ? ` ★ (${selectedClubTeam || 'Nuestro'})` : ''}
                     </option>
                   ))}
                 </select>
@@ -539,12 +568,13 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
               <button
                 type="button"
                 onClick={() => {
+                  if (stats.length === 0) return;
                   const currentIndex = stats.findIndex(s => s.team.id === selectedTeamId);
-                  if (currentIndex < stats.length - 1) {
-                    setSelectedTeamId(stats[currentIndex + 1].team.id);
-                  } else {
-                    setSelectedTeamId(stats[0].team.id);
-                  }
+                  const nextId = currentIndex < stats.length - 1
+                    ? stats[currentIndex + 1].team.id
+                    : stats[0].team.id;
+                  setSelectedTeamId(nextId);
+                  onSelectTeamId?.(nextId);
                 }}
                 className="w-10 h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700/80 flex items-center justify-center cursor-pointer transition-all flex-shrink-0"
                 title="Siguiente equipo"
@@ -572,11 +602,11 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
                 </span>
                 {teamStats.team.isMyTeam && (
                   <span className="text-xs px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 font-black">
-                    Nuestro Equipo (AFE)
+                    Nuestro Equipo ({selectedClubTeam || 'Club'})
                   </span>
                 )}
                 <span className="text-xs text-slate-400 font-medium">
-                  Segunda Infantil • Grupo 50
+                  {categoryLabel}
                 </span>
               </div>
               <h3 className="text-lg sm:text-xl font-black text-white mt-1">
@@ -633,7 +663,7 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
             <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-3 text-center">
               <span className="text-[10px] uppercase font-bold text-slate-400 block">Posición Actual</span>
               <span className="text-xl font-black text-white">{teamStats.pos}º</span>
-              <span className="text-[10px] text-slate-500 block">en el Grupo 50</span>
+              <span className="text-[10px] text-slate-500 block truncate">{categoryLabel}</span>
             </div>
             <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-3 text-center">
               <span className="text-[10px] uppercase font-bold text-slate-400 block">Puntos Totales</span>
@@ -643,7 +673,7 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
             <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-3 text-center">
               <span className="text-[10px] uppercase font-bold text-slate-400 block">Partidos (PJ)</span>
               <span className="text-xl font-black text-white">{teamStats.pj}</span>
-              <span className="text-[10px] text-slate-500 block">70 min reglamentarios</span>
+              <span className="text-[10px] text-slate-500 block">{duration.totalMinutes} min reglamentarios</span>
             </div>
             <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-3 text-center">
               <span className="text-[10px] uppercase font-bold text-slate-400 block">Dif. de Goles (DG)</span>
@@ -734,7 +764,7 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
             <span className="text-[10px] uppercase font-bold text-slate-400 block">
               Distribución de Goles Marcados por Minutos (Franjas RFFM):
             </span>
-            <div className="grid grid-cols-6 gap-1.5 pt-1">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 pt-1">
               {teamStats.intervals.map(int => (
                 <div key={int.franja} className="bg-slate-900 border border-slate-800 rounded-xl p-2 text-center">
                   <span className="text-[9px] font-bold text-slate-400 block truncate">{int.franja}'</span>
@@ -817,7 +847,7 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
             <span className="text-[10px] uppercase font-bold text-slate-400 block">
               Distribución de Goles Recibidos por Minutos (Franjas RFFM):
             </span>
-            <div className="grid grid-cols-6 gap-1.5 pt-1">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 pt-1">
               {teamStats.intervals.map(int => (
                 <div key={int.franja} className="bg-slate-900 border border-slate-800 rounded-xl p-2 text-center">
                   <span className="text-[9px] font-bold text-slate-400 block truncate">{int.franja}'</span>
@@ -872,7 +902,7 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5">
                 <span className="text-[9px] text-slate-400 font-bold block">1er Cambio Medio</span>
                 <span className="text-base font-black text-white">
-                  Min {teamStats.substitutions.minutoPrimerCambio || 35}'
+                  {teamStats.substitutions.minutoPrimerCambio ? `Min ${teamStats.substitutions.minutoPrimerCambio}'` : 'N/D'}
                 </span>
               </div>
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5">
@@ -889,7 +919,7 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
               </div>
             </div>
             <p className="text-[11px] text-slate-400 pt-1">
-              Reparto: 1ª Parte (<strong>{teamStats.substitutions.cambiosPrimeraParte}</strong> cambios), Descanso min 35' (<strong>{teamStats.substitutions.cambiosDescanso}</strong> cambios), 2ª Parte (<strong>{teamStats.substitutions.cambiosSegundaParte}</strong> cambios).
+              Reparto: 1ª Parte (<strong>{teamStats.substitutions.cambiosPrimeraParte}</strong> cambios), Descanso min {duration.halfMinutes}' (<strong>{teamStats.substitutions.cambiosDescanso}</strong> cambios), 2ª Parte (<strong>{teamStats.substitutions.cambiosSegundaParte}</strong> cambios).
             </p>
           </div>
 
@@ -977,11 +1007,11 @@ _S.A.D. Fundación Escuela de Fútbol AFE 'B' • Departamento de Scouting_`;
             </div>
             <div className="grid grid-cols-2 gap-2 text-center text-xs">
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[10px] text-slate-400 block">1ª Parte (1' - 35')</span>
+                <span className="text-[10px] text-slate-400 block">1ª Parte (1' - {duration.halfMinutes}')</span>
                 <span className="text-lg font-black text-white">{advancedMetrics.tarjetas1T} Tarjetas</span>
               </div>
               <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5">
-                <span className="text-[10px] text-slate-400 block">2ª Parte (36' - 70')</span>
+                <span className="text-[10px] text-slate-400 block">2ª Parte ({duration.halfMinutes + 1}' - {duration.totalMinutes}')</span>
                 <span className="text-lg font-black text-amber-400">{advancedMetrics.tarjetas2T} Tarjetas</span>
               </div>
             </div>

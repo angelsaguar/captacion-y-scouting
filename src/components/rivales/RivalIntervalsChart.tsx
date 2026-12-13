@@ -1,15 +1,15 @@
-import React, { useState } from 'react';
-import { TeamCollectiveStats, Franja15Min } from '@/types/rivals';
-import { FRANJAS_15M } from '@/data/rivalStatsData';
+import React, { useEffect, useState } from 'react';
+import { TeamCollectiveStats } from '@/types/rivals';
+import { getFranjasForDuration } from '@/data/rivalStatsData';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
+import { getTeamActasCoverageStatus } from '@/lib/liveRivalStats';
 import { 
   Clock, 
   Flame, 
   AlertTriangle, 
   BarChart2, 
-  PieChart as PieIcon, 
   CheckCircle2,
-  TrendingUp,
-  Percent
+  TrendingUp
 } from 'lucide-react';
 import { 
   BarChart, 
@@ -18,31 +18,51 @@ import {
   YAxis, 
   CartesianGrid, 
   Tooltip, 
-  Legend, 
-  ResponsiveContainer,
-  Cell
+  ResponsiveContainer
 } from 'recharts';
+
+import { TeamCompetitionConfig } from '@/types/competitions';
 
 interface RivalIntervalsChartProps {
   stats: TeamCollectiveStats[];
   selectedTeamId?: string | null;
+  selectedClubTeam?: string;
+  competitionConfig?: TeamCompetitionConfig;
   onSelectTeam?: (teamId: string) => void;
 }
 
 export const RivalIntervalsChart: React.FC<RivalIntervalsChartProps> = ({
   stats,
   selectedTeamId,
+  selectedClubTeam,
+  competitionConfig,
   onSelectTeam
 }) => {
   const [currentTeamId, setCurrentTeamId] = useState<string>(
-    selectedTeamId || stats.find(s => s.team.isMyTeam)?.team.id || stats[0]?.team.id
+    selectedTeamId || stats.find(s => s.team.isMyTeam)?.team.id || stats[0]?.team.id || ''
   );
   const [viewMode, setViewMode] = useState<'individual' | 'group'>('individual');
 
+  useEffect(() => {
+    if (selectedTeamId && stats.some(s => s.team.id === selectedTeamId)) {
+      setCurrentTeamId(selectedTeamId);
+    } else if (!stats.some(s => s.team.id === currentTeamId)) {
+      const nextId = stats.find(s => s.team.isMyTeam)?.team.id || stats[0]?.team.id || '';
+      setCurrentTeamId(nextId);
+    }
+  }, [selectedTeamId, stats, currentTeamId]);
+
+  const duration = resolveCompetitionMatchDuration(
+    competitionConfig || (selectedClubTeam ? { teamName: selectedClubTeam } : undefined)
+  );
+  const franjas = getFranjasForDuration(duration.totalMinutes);
+  const categoryLabel = competitionConfig?.categoryName || duration.categoryName;
+  const coverage = getTeamActasCoverageStatus(selectedClubTeam || competitionConfig?.teamName || '', competitionConfig);
+
   const selectedTeamStats = stats.find(s => s.team.id === currentTeamId) || stats[0];
 
-  // Group aggregate calculation across all 14 teams
-  const groupIntervals = FRANJAS_15M.map(f => {
+  // Group aggregate calculation across all teams in the active competition
+  const groupIntervals = franjas.map(f => {
     let gfTotal = 0;
     let gcTotal = 0;
     stats.forEach(s => {
@@ -71,16 +91,23 @@ export const RivalIntervalsChart: React.FC<RivalIntervalsChartProps> = ({
     g.porcentajeContra = totalGcGroup > 0 ? Math.round((g.golesContra / totalGcGroup) * 100) : 0;
   });
 
+  const groupLethalInterval = totalGfGroup > 0
+    ? [...groupIntervals].sort((a, b) => b.golesFavor - a.golesFavor)[0]
+    : null;
+  const groupVulnerableInterval = totalGcGroup > 0
+    ? [...groupIntervals].sort((a, b) => b.golesContra - a.golesContra)[0]
+    : null;
+
   // Decide which data to plot
   const activeIntervals = viewMode === 'group' ? groupIntervals : (selectedTeamStats?.intervals || []);
   const activeGfTotal = viewMode === 'group' ? totalGfGroup : (selectedTeamStats?.gf || 0);
   const activeGcTotal = viewMode === 'group' ? totalGcGroup : (selectedTeamStats?.gc || 0);
 
-  // 1st half vs 2nd half calculation
-  const firstHalfGf = activeIntervals.slice(0, 3).reduce((acc, i) => acc + i.golesFavor, 0);
-  const secondHalfGf = activeIntervals.slice(3, 6).reduce((acc, i) => acc + i.golesFavor, 0);
-  const firstHalfGc = activeIntervals.slice(0, 3).reduce((acc, i) => acc + i.golesContra, 0);
-  const secondHalfGc = activeIntervals.slice(3, 6).reduce((acc, i) => acc + i.golesContra, 0);
+  // 1st half vs 2nd half calculation by periodo
+  const firstHalfGf = activeIntervals.filter(i => i.periodo === '1ª Parte').reduce((acc, i) => acc + i.golesFavor, 0);
+  const secondHalfGf = activeIntervals.filter(i => i.periodo === '2ª Parte').reduce((acc, i) => acc + i.golesFavor, 0);
+  const firstHalfGc = activeIntervals.filter(i => i.periodo === '1ª Parte').reduce((acc, i) => acc + i.golesContra, 0);
+  const secondHalfGc = activeIntervals.filter(i => i.periodo === '2ª Parte').reduce((acc, i) => acc + i.golesContra, 0);
 
   // Prepare chart data format
   const chartData = activeIntervals.map(i => ({
@@ -107,11 +134,11 @@ export const RivalIntervalsChart: React.FC<RivalIntervalsChartProps> = ({
           <div className="flex items-center gap-2">
             <Clock className="w-5 h-5 text-blue-400" />
             <h3 className="text-lg font-black text-white uppercase tracking-tight">
-              Goles por Franjas de 15 Minutos • Infantil RFFM (70 min)
+              Goles por Franjas de 15 Minutos • {categoryLabel} ({duration.totalMinutes} min)
             </h3>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Distribución temporal de goles marcados y encajados en 6 franjas reglamentarias (35' por tiempo).
+            Distribución temporal de goles marcados y encajados en {franjas.length} franjas reglamentarias ({duration.halfMinutes}' por tiempo).
           </p>
         </div>
 
@@ -136,7 +163,7 @@ export const RivalIntervalsChart: React.FC<RivalIntervalsChartProps> = ({
                   : 'text-slate-400 hover:text-white'
               }`}
             >
-              Total Grupo 50
+              Total del Grupo
             </button>
           </div>
 
@@ -170,8 +197,12 @@ export const RivalIntervalsChart: React.FC<RivalIntervalsChartProps> = ({
             </span>
             <div className="text-base font-black text-white">
               {viewMode === 'individual' 
-                ? `${selectedTeamStats?.franjaMayorProduccion}'` 
-                : "51' a 65' (2T)"}
+                ? (selectedTeamStats?.franjaMayorProduccion && selectedTeamStats.franjaMayorProduccion !== 'Sin datos'
+                    ? `${selectedTeamStats.franjaMayorProduccion}'`
+                    : (coverage.status === 'pending_download' ? 'Pendiente actas' : 'Sin goles'))
+                : (groupLethalInterval
+                    ? `${groupLethalInterval.label} (${groupLethalInterval.periodo === '1ª Parte' ? '1T' : '2T'})`
+                    : (coverage.status === 'pending_download' ? 'Pendiente actas' : 'Sin goles'))}
             </div>
             <p className="text-[11px] text-slate-400">
               Momento de máxima letalidad ofensiva
@@ -190,8 +221,12 @@ export const RivalIntervalsChart: React.FC<RivalIntervalsChartProps> = ({
             </span>
             <div className="text-base font-black text-white">
               {viewMode === 'individual' 
-                ? `${selectedTeamStats?.franjaMayorVulnerabilidad}'` 
-                : "16' a 30' (1T)"}
+                ? (selectedTeamStats?.franjaMayorVulnerabilidad && selectedTeamStats.franjaMayorVulnerabilidad !== 'Sin datos'
+                    ? `${selectedTeamStats.franjaMayorVulnerabilidad}'`
+                    : (coverage.status === 'pending_download' ? 'Pendiente actas' : 'Sin goles'))
+                : (groupVulnerableInterval
+                    ? `${groupVulnerableInterval.label} (${groupVulnerableInterval.periodo === '1ª Parte' ? '1T' : '2T'})`
+                    : (coverage.status === 'pending_download' ? 'Pendiente actas' : 'Sin goles'))}
             </div>
             <p className="text-[11px] text-slate-400">
               Minutos con mayor cantidad de goles recibidos
@@ -243,8 +278,8 @@ export const RivalIntervalsChart: React.FC<RivalIntervalsChartProps> = ({
             <BarChart2 className="w-4 h-4 text-emerald-400" />
             <h4 className="text-xs font-black text-white uppercase tracking-wider">
               {viewMode === 'individual'
-                ? `Radiografía Temporal de Goles • ${selectedTeamStats?.team.shortName}`
-                : 'Distribución Global de Goles en Grupo 50'}
+                ? `Radiografía Temporal de Goles • ${selectedTeamStats?.team.shortName || ''}`
+                : `Distribución Global de Goles • ${categoryLabel}`}
             </h4>
           </div>
           <div className="flex items-center gap-4 text-xs font-bold">

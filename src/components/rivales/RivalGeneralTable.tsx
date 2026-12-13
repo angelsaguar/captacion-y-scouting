@@ -22,6 +22,8 @@ import {
 import { Input } from '@/components/ui/input';
 import { syncTeamWithFederationFull } from '@/lib/liveRivalStats';
 import { TeamCompetitionConfig } from '@/types/competitions';
+import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
+import { isInfantilGrupo50Team } from '@/lib/teamCompetitions';
 import { toast } from 'sonner';
 
 interface RivalGeneralTableProps {
@@ -40,7 +42,7 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
   stats,
   onSelectTeam,
   selectedTeamId,
-  selectedClubTeam = 'INFANTIL B',
+  selectedClubTeam = '',
   competitionConfig,
   onDataUpdated
 }) => {
@@ -60,25 +62,46 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
     timestamp: string;
   } | null>(null);
 
+  const isGrupo50 =
+    isInfantilGrupo50Team(selectedClubTeam) &&
+    (!competitionConfig?.competicionId || competitionConfig.competicionId === '26738324');
+
+  const duration = useMemo(
+    () => resolveCompetitionMatchDuration({ ...competitionConfig, teamName: selectedClubTeam }),
+    [competitionConfig, selectedClubTeam]
+  );
+
+  const myTeamStats = useMemo(() => stats.find(s => s.team.isMyTeam), [stats]);
+
   const jornadas = competitionConfig?.jornadasDisputadas || [];
   const latestJornada =
     jornadas.length > 0
       ? Math.max(...jornadas)
       : (competitionConfig?.matches || []).reduce((max, m) => Math.max(max, m.jornada || 0), 0) ||
         syncedInfo?.jornada ||
-        5;
+        (isGrupo50 ? 5 : 0);
 
   const lastSyncTime =
     (competitionConfig?.lastSync
       ? new Date(competitionConfig.lastSync).toLocaleString('es-ES')
       : '') ||
     syncedInfo?.timestamp ||
-    (typeof window !== 'undefined' ? localStorage.getItem('rffm_g50_last_sync_time') || '' : '');
+    (isGrupo50 && typeof window !== 'undefined' ? localStorage.getItem('rffm_g50_last_sync_time') || '' : '');
 
   const handleSyncWithRFFM = async () => {
+    const targetTeam = selectedClubTeam || competitionConfig?.teamName || '';
+    if (!targetTeam) {
+      toast.error('Selecciona primero un equipo del club.');
+      return;
+    }
     setIsSyncing(true);
+    const toastId = toast.loading(`Sincronizando calendario y actas RFFM para ${targetTeam}...`);
     try {
-      const result = await syncTeamWithFederationFull(selectedClubTeam);
+      const result = await syncTeamWithFederationFull(targetTeam, {
+        onProgress: (synced, total) => {
+          toast.loading(`Descargando actas oficiales (${synced} de ${total})...`, { id: toastId });
+        },
+      });
       const nowStr = new Date().toLocaleString('es-ES');
       setSyncedInfo({
         jornada: result.latestJornada,
@@ -91,12 +114,13 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
         onDataUpdated();
       }
       toast.success(
-        `¡Datos actualizados con la web de la RFFM! ${result.config.categoryName} (Jornada ${result.latestJornada}) sincronizada.`
+        `¡Datos actualizados con la web de la RFFM! ${result.config.categoryName} (Jornada ${result.latestJornada}) sincronizada.`,
+        { id: toastId }
       );
       setShowSyncSummary(true);
     } catch (error: any) {
       console.error('Error syncing with RFFM:', error);
-      toast.error(error?.message || 'Error al conectar con la web de la federación.');
+      toast.error(error?.message || 'Error al conectar con la web de la federación.', { id: toastId });
     } finally {
       setIsSyncing(false);
     }
@@ -166,7 +190,7 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
           <div className="flex items-center gap-2">
             <Trophy className="w-5 h-5 text-amber-400" />
             <h3 className="text-lg font-black text-white uppercase tracking-tight">
-              Tabla Colectiva General • {competitionConfig?.categoryName || 'Grupo 50'}
+              Tabla Colectiva General • {competitionConfig?.categoryName || duration.categoryName}
             </h3>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
@@ -295,7 +319,7 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
                       </span>
                     </div>
                     <p className="text-xs text-slate-400">
-                      Fuente: Real Federación de Fútbol de Madrid (rffm.es) • {competitionConfig?.categoryName || 'Grupo 50'}
+                      Fuente: Real Federación de Fútbol de Madrid (rffm.es) • {competitionConfig?.categoryName || duration.categoryName}
                     </p>
                   </div>
                 </div>
@@ -541,13 +565,13 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
                   <td className="py-3 px-3 text-center hidden lg:table-cell">
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded-md">
                       <Flame className="w-3 h-3" />
-                      {item.franjaMayorProduccion}'
+                      {item.franjaMayorProduccion && item.franjaMayorProduccion !== 'Sin datos' ? `${item.franjaMayorProduccion}'` : 'Pendiente'}
                     </span>
                   </td>
                   <td className="py-3 px-3 text-center hidden lg:table-cell">
                     <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-rose-400 bg-rose-500/10 px-2 py-0.5 rounded-md">
                       <AlertTriangle className="w-3 h-3" />
-                      {item.franjaMayorVulnerabilidad}'
+                      {item.franjaMayorVulnerabilidad && item.franjaMayorVulnerabilidad !== 'Sin datos' ? `${item.franjaMayorVulnerabilidad}'` : 'Pendiente'}
                     </span>
                   </td>
 
@@ -583,15 +607,15 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
         <div className="flex items-center gap-4 flex-wrap">
           <div className="flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-full bg-emerald-500/30 border border-emerald-500/60 inline-block"></span>
-            <span>Puestos 1º y 2º: Ascenso Directo a 1ª Infantil RFFM</span>
+            <span>Puestos 1º y 2º: Zona de Liderato / Ascenso</span>
           </div>
           <div className="flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-sm bg-emerald-500/20 border-l-2 border-l-emerald-500 inline-block"></span>
-            <span>Fundación Escuela AFE 'B' (Nuestro Equipo)</span>
+            <span>{myTeamStats?.team.shortName || selectedClubTeam} (Nuestro Equipo)</span>
           </div>
         </div>
         <div className="text-slate-400 font-medium">
-          Duración partidos oficial: 70 minutos (2 x 35')
+          Duración partidos oficial: {duration.totalMinutes} minutos (2 x {duration.halfMinutes}')
         </div>
       </div>
     </div>
