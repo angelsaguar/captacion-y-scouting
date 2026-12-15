@@ -148,7 +148,18 @@
     page-break-inside: auto;
   }
 
-  body[data-stat-report-active="true"] .statistical-report-print-root tr {
+  body[data-stat-report-active="true"] .statistical-report-print-root table.print-report-shell {
+    display: table !important;
+    width: 100% !important;
+    table-layout: fixed !important;
+  }
+
+  body[data-stat-report-active="true"] .statistical-report-print-root tr.print-report-shell-row {
+    page-break-inside: auto !important;
+    break-inside: auto !important;
+  }
+
+  body[data-stat-report-active="true"] .statistical-report-print-root table:not(.print-report-shell) tr {
     page-break-inside: avoid;
     break-inside: avoid;
   }

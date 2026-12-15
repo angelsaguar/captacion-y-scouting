@@ -9,9 +9,19 @@ import {
 } from 'lucide-react';
 import { DataCompletenessLevel, StatisticalReportData } from '@/lib/statisticalReportBuilder';
 
+export const STATISTICAL_REPORT_HEADER_LINES = [
+  'ANÁLISIS Y SCOUTING',
+  'INFORMES TÉCNICO-ESTADÍSTICOS',
+  'ANÁLISIS DE RENDIMIENTO Y COMPETICIÓN',
+] as const;
+
+export const STATISTICAL_REPORT_PRINT_TITLE =
+  'ANÁLISIS Y SCOUTING - INFORMES TÉCNICO-ESTADÍSTICOS - ANÁLISIS DE RENDIMIENTO Y COMPETICIÓN';
+
 export interface PrintExecutionOptions {
   targetWindow?: Pick<Window, 'print' | 'focus' | 'addEventListener' | 'removeEventListener'>;
-  targetDocument?: Pick<Document, 'body'>;
+  targetDocument?: Pick<Document, 'body'> & { title?: string };
+  printDocumentTitle?: string;
   enterPrintMode: () => void;
   exitPrintMode: () => void;
   onBlocked?: () => void;
@@ -27,7 +37,7 @@ export interface PrintExecutionResult {
 /**
  * Ejecuta window.print() de forma síncrona dentro de la interacción directa del usuario,
  * preservando el token de activación del navegador, gestionando beforeprint/afterprint
- * y restaurando el estado visual en cuanto finaliza o se detecta bloqueo por sandbox.
+ * y restaurando el estado visual y el título del documento al finalizar o ante bloqueo por sandbox.
  */
 export function executeStatisticalReportPrint(
   options: PrintExecutionOptions
@@ -44,6 +54,8 @@ export function executeStatisticalReportPrint(
   let beforePrintFired = false;
   let cleanedUp = false;
   let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  const hasMutableTitle = Boolean(doc && typeof doc.title === 'string');
+  const previousTitle = hasMutableTitle ? doc!.title : undefined;
 
   const cleanup = () => {
     if (cleanedUp) return;
@@ -55,6 +67,9 @@ export function executeStatisticalReportPrint(
     win.removeEventListener('afterprint', handleAfterPrint);
     if (doc?.body) {
       doc.body.removeAttribute('data-stat-report-printing');
+    }
+    if (doc && previousTitle !== undefined) {
+      doc.title = previousTitle;
     }
     options.exitPrintMode();
   };
@@ -72,6 +87,9 @@ export function executeStatisticalReportPrint(
 
   if (doc?.body) {
     doc.body.setAttribute('data-stat-report-printing', 'true');
+  }
+  if (doc && hasMutableTitle) {
+    doc.title = options.printDocumentTitle ?? STATISTICAL_REPORT_PRINT_TITLE;
   }
 
   options.enterPrintMode();
@@ -186,6 +204,44 @@ export function PrintSectionHeader({
   );
 }
 
+export function PrintInstitutionalHeader({
+  teamName,
+  categoryName,
+  temporada,
+  stretchLabel,
+  generatedAtFormatted,
+}: {
+  teamName: string;
+  categoryName: string;
+  temporada: string;
+  stretchLabel: string;
+  generatedAtFormatted: string;
+}) {
+  return (
+    <header className="w-full border-b-2 border-slate-900 pb-2.5 flex items-end justify-between gap-4">
+      <div className="space-y-0.5 text-left">
+        <p className="text-[8.5px] font-black uppercase tracking-[0.22em] text-slate-600 leading-none">
+          {STATISTICAL_REPORT_HEADER_LINES[0]}
+        </p>
+        <p className="text-[13px] font-black uppercase tracking-tight text-slate-950 leading-tight">
+          {STATISTICAL_REPORT_HEADER_LINES[1]}
+        </p>
+        <p className="text-[9.5px] font-bold uppercase tracking-[0.12em] text-blue-800 leading-none">
+          {STATISTICAL_REPORT_HEADER_LINES[2]}
+        </p>
+      </div>
+      <div className="text-right space-y-0.5 flex-shrink-0">
+        <p className="text-[10px] font-black text-slate-900 leading-tight">
+          {teamName} • {categoryName}
+        </p>
+        <p className="text-[9px] font-semibold text-slate-600 leading-tight">
+          Temp. {temporada} • {stretchLabel} • {generatedAtFormatted}
+        </p>
+      </div>
+    </header>
+  );
+}
+
 export function PrintCoverPage({
   report,
   privacyNoticeText,
@@ -200,7 +256,7 @@ export function PrintCoverPage({
   return (
     <section
       id="sec-a"
-      className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-8 shadow-2xl space-y-6 print:bg-white print:text-slate-950 print:border-slate-300 print:shadow-none print:rounded-none print:p-6 print:min-h-[248mm] print:flex print:flex-col print:justify-between print:break-after-page"
+      className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-8 shadow-2xl space-y-6 print:bg-white print:text-slate-950 print:border-slate-300 print:shadow-none print:rounded-none print:p-6 print:block print:break-after-page"
     >
       <div className="space-y-6">
         {/* Top editorial banner */}
@@ -388,7 +444,7 @@ export function PrintCoverPage({
       </div>
 
       {/* Print Cover Footer */}
-      <div className="hidden print:flex items-center justify-between pt-4 border-t border-slate-300 text-[10px] text-slate-600">
+      <div className="hidden print:flex items-center justify-between pt-4 mt-8 border-t border-slate-300 text-[10px] text-slate-600">
         <span>
           {scope.teamName} • {scope.categoryName} ({scope.temporada})
         </span>

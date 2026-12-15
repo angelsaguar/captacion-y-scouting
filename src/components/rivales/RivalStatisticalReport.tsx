@@ -59,7 +59,9 @@ import {
   DataQualityBadge,
   executeStatisticalReportPrint,
   PrintCoverPage,
+  PrintInstitutionalHeader,
   PrintSectionHeader,
+  STATISTICAL_REPORT_PRINT_TITLE,
 } from './StatisticalReportPrintLayout';
 
 interface RivalStatisticalReportProps {
@@ -190,14 +192,17 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
     return () => window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
   }, []);
 
-  // Mark document body so global @media print rules cleanly format multi-page A4 output without touching Layout.tsx
+  // Mark document body and document.title so Chrome print header & multi-page A4 rules never show legacy title
   useEffect(() => {
+    const previousTitle = document.title;
+    document.title = STATISTICAL_REPORT_PRINT_TITLE;
     document.body.setAttribute('data-stat-report-active', 'true');
     const onBeforePrint = () => setIsPrintMode(true);
     const onAfterPrint = () => setIsPrintMode(false);
     window.addEventListener('beforeprint', onBeforePrint);
     window.addEventListener('afterprint', onAfterPrint);
     return () => {
+      document.title = previousTitle;
       document.body.removeAttribute('data-stat-report-active');
       window.removeEventListener('beforeprint', onBeforePrint);
       window.removeEventListener('afterprint', onAfterPrint);
@@ -293,6 +298,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
 
   const handlePrint = () => {
     executeStatisticalReportPrint({
+      printDocumentTitle: STATISTICAL_REPORT_PRINT_TITLE,
       enterPrintMode: () => {
         try {
           flushSync(() => {
@@ -540,24 +546,38 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
         </div>
       </div>
 
-      {/* Print-only running top bar across report body */}
-      <div className="hidden print:flex items-center justify-between pb-2 mb-4 border-b border-slate-300 text-[10px] font-bold text-slate-700">
-        <span>
-          INFORME ESTADÍSTICO • {scope.teamName} ({scope.categoryName})
-        </span>
-        <span>
-          Temporada {scope.temporada} • {scope.stretchLabel} • {scope.generatedAtFormatted}
-        </span>
-      </div>
+      {/* Print-only repeating institutional header across every PDF page */}
+      <table className="w-full border-collapse block print:table print-report-shell">
+        <thead className="hidden print:table-header-group">
+          <tr>
+            <td className="p-0 pb-4 align-top text-left">
+              <PrintInstitutionalHeader
+                teamName={scope.teamName}
+                categoryName={scope.categoryName}
+                temporada={scope.temporada}
+                stretchLabel={scope.stretchLabel}
+                generatedAtFormatted={scope.generatedAtFormatted}
+              />
+            </td>
+          </tr>
+        </thead>
+        <tbody className="block print:table-row-group">
+          {/* =====================================================================
+              A. PORTADA Y FICHA DEL EQUIPO
+             ===================================================================== */}
+          <tr className="block mb-8 print:mb-0 print:table-row print-report-cover-row print:break-after-page">
+            <td className="block print:table-cell p-0 align-top">
+              <PrintCoverPage
+                report={report}
+                privacyNoticeText={privacyNoticeText}
+                onJumpToSection={handleJumpToSection}
+              />
+            </td>
+          </tr>
 
-      {/* =====================================================================
-          A. PORTADA Y FICHA DEL EQUIPO
-         ===================================================================== */}
-      <PrintCoverPage
-        report={report}
-        privacyNoticeText={privacyNoticeText}
-        onJumpToSection={handleJumpToSection}
-      />
+          <tr className="block print:table-row print-report-shell-row">
+            <td className="block print:table-cell p-0 align-top">
+              <div className="space-y-8 print:space-y-6">
 
       {/* =====================================================================
           B. RESUMEN EJECUTIVO
@@ -1871,6 +1891,11 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
           <span>Generado el {scope.generatedAtFormatted}</span>
         </div>
       </section>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   );
 };

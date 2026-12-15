@@ -1,6 +1,10 @@
 import { test } from 'node:test';
 import * as assert from 'node:assert/strict';
-import { executeStatisticalReportPrint } from './StatisticalReportPrintLayout';
+import {
+  executeStatisticalReportPrint,
+  STATISTICAL_REPORT_HEADER_LINES,
+  STATISTICAL_REPORT_PRINT_TITLE,
+} from './StatisticalReportPrintLayout';
 
 function createMockEventWindow(behavior: 'normal' | 'blocked' | 'throws') {
   const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
@@ -48,30 +52,41 @@ function createMockEventWindow(behavior: 'normal' | 'blocked' | 'throws') {
   };
 }
 
-function createMockDoc() {
+function createMockDoc(initialTitle = 'FUNDACION. AFE - Captación y Scouting') {
   const attrs = new Map<string, string>();
+  const docObj = {
+    title: initialTitle,
+    body: {
+      setAttribute(k: string, v: string) {
+        attrs.set(k, v);
+      },
+      removeAttribute(k: string) {
+        attrs.delete(k);
+      },
+    } as unknown as HTMLElement,
+  };
   return {
     attrs,
-    doc: {
-      body: {
-        setAttribute(k: string, v: string) {
-          attrs.set(k, v);
-        },
-        removeAttribute(k: string) {
-          attrs.delete(k);
-        },
-      } as unknown as HTMLElement,
-    },
+    doc: docObj,
   };
 }
 
-test('executeStatisticalReportPrint invokes print synchronously, activates print mode first, and restores on afterprint', () => {
+test('executeStatisticalReportPrint invokes print synchronously, updates document.title for Chrome print, and restores on afterprint', () => {
   const mockWin = createMockEventWindow('normal');
-  const mockDoc = createMockDoc();
+  const mockDoc = createMockDoc('FUNDACION. AFE - Captación y Scouting');
   const events: string[] = [];
+  let titleDuringPrint = '';
+
+  const wrappedWin = {
+    ...mockWin.win,
+    print() {
+      titleDuringPrint = mockDoc.doc.title;
+      mockWin.win.print();
+    },
+  };
 
   const result = executeStatisticalReportPrint({
-    targetWindow: mockWin.win,
+    targetWindow: wrappedWin,
     targetDocument: mockDoc.doc,
     enterPrintMode: () => events.push('enter'),
     exitPrintMode: () => events.push('exit'),
@@ -86,16 +101,23 @@ test('executeStatisticalReportPrint invokes print synchronously, activates print
   assert.equal(mockWin.printCallCount, 1);
   assert.deepEqual(events, ['enter']);
   assert.equal(mockDoc.attrs.get('data-stat-report-printing'), 'true');
+  assert.equal(titleDuringPrint, STATISTICAL_REPORT_PRINT_TITLE);
+  assert.equal(titleDuringPrint.includes('FUNDACION'), false);
+  assert.equal(titleDuringPrint.includes('AFE'), false);
+  for (const line of STATISTICAL_REPORT_HEADER_LINES) {
+    assert.equal(titleDuringPrint.includes(line), true);
+  }
 
   // Simulate closing/canceling browser print preview
   mockWin.dispatch('afterprint');
   assert.deepEqual(events, ['enter', 'exit']);
   assert.equal(mockDoc.attrs.has('data-stat-report-printing'), false);
+  assert.equal(mockDoc.doc.title, 'FUNDACION. AFE - Captación y Scouting');
 });
 
-test('executeStatisticalReportPrint detects silent iframe sandbox block (no beforeprint), restores UI, and notifies onBlocked', async () => {
+test('executeStatisticalReportPrint detects silent iframe sandbox block (no beforeprint), restores UI & title, and notifies onBlocked', async () => {
   const mockWin = createMockEventWindow('blocked');
-  const mockDoc = createMockDoc();
+  const mockDoc = createMockDoc('FUNDACION. AFE - Captación y Scouting');
   const events: string[] = [];
 
   const result = executeStatisticalReportPrint({
@@ -114,4 +136,5 @@ test('executeStatisticalReportPrint detects silent iframe sandbox block (no befo
   await new Promise((r) => setTimeout(r, 40));
   assert.deepEqual(events, ['enter', 'exit', 'blocked']);
   assert.equal(mockDoc.attrs.has('data-stat-report-printing'), false);
+  assert.equal(mockDoc.doc.title, 'FUNDACION. AFE - Captación y Scouting');
 });
