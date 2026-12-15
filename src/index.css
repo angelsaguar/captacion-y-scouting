@@ -87,3 +87,73 @@
   z-index: 10000 !important;
 }
 
+/* Dedicated A4 Vector Print Styles scoped exclusively to INFORME ESTADÍSTICO */
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 14mm 12mm 16mm 12mm;
+  }
+
+  html:has(body[data-stat-report-active="true"]),
+  body[data-stat-report-active="true"],
+  body[data-stat-report-active="true"] #root {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    height: auto !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body[data-stat-report-active="true"] .desktop-sidebar-container,
+  body[data-stat-report-active="true"] .mobile-header-container,
+  body[data-stat-report-active="true"] #toggle-sidebar-expand-btn,
+  body[data-stat-report-active="true"] .estadisticas-rivales-print-hide {
+    display: none !important;
+  }
+
+  body[data-stat-report-active="true"] div.h-screen.overflow-hidden,
+  body[data-stat-report-active="true"] main {
+    height: auto !important;
+    overflow: visible !important;
+    display: block !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+
+  body[data-stat-report-active="true"] main > div {
+    transform: none !important;
+    padding: 0 !important;
+  }
+
+  body[data-stat-report-active="true"] .estadisticas-rivales-root {
+    max-width: 100% !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+  }
+
+  body[data-stat-report-active="true"] .statistical-report-print-root .recharts-text,
+  body[data-stat-report-active="true"] .statistical-report-print-root .recharts-cartesian-axis-tick-value,
+  body[data-stat-report-active="true"] .statistical-report-print-root .recharts-legend-item-text {
+    fill: #0f172a !important;
+    color: #0f172a !important;
+  }
+
+  body[data-stat-report-active="true"] .statistical-report-print-root .recharts-cartesian-grid line {
+    stroke: #cbd5e1 !important;
+  }
+
+  body[data-stat-report-active="true"] .statistical-report-print-root table {
+    page-break-inside: auto;
+  }
+
+  body[data-stat-report-active="true"] .statistical-report-print-root tr {
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }
+
+  body[data-stat-report-active="true"] .statistical-report-print-root thead {
+    display: table-header-group;
+  }
+}

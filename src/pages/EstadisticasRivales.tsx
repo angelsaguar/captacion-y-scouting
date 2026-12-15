@@ -42,6 +42,7 @@ import { RivalTechnicalReport } from '@/components/rivales/RivalTechnicalReport'
 import { RivalTacticalSimulator } from '@/components/rivales/RivalTacticalSimulator';
 import { RivalComprehensiveDashboard } from '@/components/rivales/RivalComprehensiveDashboard';
 import { RivalTeamPlayersView } from '@/components/rivales/RivalTeamPlayersView';
+import { RivalStatisticalReport } from '@/components/rivales/RivalStatisticalReport';
 import { RivalSyncModal } from '@/components/rivales/RivalSyncModal';
 import { ActasCoverageAlert } from '@/components/rivales/ActasCoverageAlert';
 import { toast } from 'sonner';
@@ -51,6 +52,7 @@ type ActiveTab =
   | 'dashboard'
   | 'simulador'
   | 'informe'
+  | 'informe-estadistico'
   | 'cambios'
   | 'cronometria'
   | 'rankings' 
@@ -197,6 +199,7 @@ export default function EstadisticasRivales() {
     { id: 'dashboard', label: 'Dashboard Rival', icon: LayoutDashboard },
     { id: 'simulador', label: 'Simulador Táctico', icon: BrainCircuit },
     { id: 'informe', label: 'Informe Técnico', icon: FileText },
+    { id: 'informe-estadistico', label: 'Informe Estadístico', icon: BarChart3 },
     { id: 'cambios', label: 'Sustituciones', icon: ArrowLeftRight },
     { id: 'cronometria', label: 'Cronometría', icon: Hourglass },
     { id: 'rankings', label: 'Rankings Top', icon: Award },
@@ -209,10 +212,10 @@ export default function EstadisticasRivales() {
   ];
 
   return (
-    <div className="max-w-7xl mx-auto space-y-6 p-2 sm:p-4">
+    <div className="max-w-7xl mx-auto space-y-6 p-2 sm:p-4 estadisticas-rivales-root">
       
       {/* 0. Selector de Equipo del Club y Competición Activa */}
-      <div className="flex flex-col sm:flex-row gap-4 items-start sm:items-center justify-between bg-slate-900/80 border border-slate-800 p-4 rounded-2xl shadow-xl">
+      <div className="estadisticas-rivales-print-hide flex flex-col sm:flex-row gap-4 items-start sm:items-center justify-between bg-slate-900/80 border border-slate-800 p-4 rounded-2xl shadow-xl">
         <div className="flex flex-col sm:flex-row sm:items-center gap-3 w-full sm:w-auto">
           <div className="w-full sm:w-auto flex flex-col gap-1.5">
             <label className="text-[10px] text-slate-400 font-bold uppercase tracking-wider">
@@ -264,15 +267,17 @@ export default function EstadisticasRivales() {
       </div>
 
       {/* 1. Official Attribution & Privacy Banner */}
-      <RivalAttributionBanner 
-        onOpenSyncModal={() => setIsSyncModalOpen(true)}
-        dataVersion={dataVersion}
-        selectedClubTeam={selectedClubTeam}
-        competitionConfig={currentConfig}
-      />
+      <div className="estadisticas-rivales-print-hide">
+        <RivalAttributionBanner 
+          onOpenSyncModal={() => setIsSyncModalOpen(true)}
+          dataVersion={dataVersion}
+          selectedClubTeam={selectedClubTeam}
+          competitionConfig={currentConfig}
+        />
+      </div>
 
       {/* 2. Top Summary KPI Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div className="estadisticas-rivales-print-hide grid grid-cols-2 md:grid-cols-4 gap-4">
         {/* Leader Card */}
         <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 flex items-center gap-3 shadow-lg">
           <div className="w-12 h-12 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 flex-shrink-0">
@@ -331,7 +336,7 @@ export default function EstadisticasRivales() {
       </div>
 
       {/* 3. Navigation Sub-Tabs: 100% visible on screen without scroll */}
-      <div className="bg-slate-900/90 border border-slate-800 p-1.5 rounded-2xl shadow-xl">
+      <div className="estadisticas-rivales-print-hide bg-slate-900/90 border border-slate-800 p-1.5 rounded-2xl shadow-xl">
         <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 gap-1.5">
           {tabsConfig.map((tab) => {
             const Icon = tab.icon;
@@ -434,21 +439,23 @@ export default function EstadisticasRivales() {
           </div>
         ) : (
           <>
-            {activeTab !== 'jugadoras' && (
-              <ActasCoverageAlert
-                selectedClubTeam={selectedClubTeam}
-                competitionConfig={currentConfig}
-                onDataUpdated={() => setDataVersion(v => v + 1)}
-                contextHint={
-                  activeTab === 'cambios'
-                    ? 'substitutions'
-                    : activeTab === 'franjas' || activeTab === 'cronometria'
-                    ? 'goals'
-                    : activeTab === 'disciplina'
-                    ? 'discipline'
-                    : 'general'
-                }
-              />
+            {activeTab !== 'jugadoras' && activeTab !== 'informe-estadistico' && (
+              <div className="estadisticas-rivales-print-hide">
+                <ActasCoverageAlert
+                  selectedClubTeam={selectedClubTeam}
+                  competitionConfig={currentConfig}
+                  onDataUpdated={() => setDataVersion(v => v + 1)}
+                  contextHint={
+                    activeTab === 'cambios'
+                      ? 'substitutions'
+                      : activeTab === 'franjas' || activeTab === 'cronometria'
+                      ? 'goals'
+                      : activeTab === 'disciplina'
+                      ? 'discipline'
+                      : 'general'
+                  }
+                />
+              </div>
             )}
 
             {activeTab === 'general' && (
@@ -595,6 +602,16 @@ export default function EstadisticasRivales() {
                   setSelectedTeamId(id);
                   setActiveTab('dossier');
                 }}
+              />
+            )}
+
+            {activeTab === 'informe-estadistico' && (
+              <RivalStatisticalReport
+                stats={stats}
+                selectedClubTeam={selectedClubTeam}
+                selectedTeamId={selectedTeamId}
+                competitionConfig={currentConfig}
+                onSelectTeamId={(id) => setSelectedTeamId(id)}
               />
             )}
           </>
