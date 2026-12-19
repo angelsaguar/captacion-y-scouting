@@ -162,7 +162,11 @@ export default function PlayerDetail() {
         } catch {}
       }
 
-      syncAllClubDataWithFirestore({ direction: 'push' }).catch(() => {});
+      syncAllClubDataWithFirestore({
+        direction: 'push',
+        scopes: savedRoster ? ['scouting', 'rosters'] : ['scouting'],
+        teams: savedRoster ? [team] : undefined,
+      }).catch(() => {});
       toast.success(`Estado actualizado a "${newStatus}"`);
     } catch (err: any) {
       toast.error('Error al actualizar estado');
@@ -254,6 +258,7 @@ export default function PlayerDetail() {
       localStorage.setItem('scouting_local_players', JSON.stringify(localScoutingList));
 
       // Sync to ALL local team rosters
+      const affectedRosterTeams: string[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
         if (k && k.startsWith('team_roster_')) {
@@ -285,6 +290,8 @@ export default function PlayerDetail() {
               });
               if (rosterChanged) {
                 localStorage.setItem(k, JSON.stringify(updatedRoster));
+                const rosterTeam = k.replace('team_roster_', '').trim();
+                if (rosterTeam) affectedRosterTeams.push(rosterTeam);
               }
             }
           } catch {}
@@ -293,7 +300,11 @@ export default function PlayerDetail() {
 
       window.dispatchEvent(new CustomEvent('player-updated', { detail: updatedObj }));
       window.dispatchEvent(new Event('storage'));
-      syncAllClubDataWithFirestore({ direction: 'push' }).catch(() => {});
+      syncAllClubDataWithFirestore({
+        direction: 'push',
+        scopes: affectedRosterTeams.length > 0 ? ['scouting', 'rosters'] : ['scouting'],
+        teams: affectedRosterTeams.length > 0 ? affectedRosterTeams : undefined,
+      }).catch(() => {});
 
       toast.success('¡Datos personales guardados y sincronizados correctamente!');
       setShowEditPersonalModal(false);

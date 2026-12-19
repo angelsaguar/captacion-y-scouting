@@ -32,6 +32,97 @@ const AUTO_CHECK_THROTTLE_MS = 15 * 60 * 1000;
 
 export const PLAYER_STATS_UPDATED_EVENT = 'rffm_player_stats_updated';
 
+const memoryCacheByScope = new Map<string, TeamPlayerStatsCache>();
+let lastSeenStorageRef: unknown = undefined;
+
+function syncMemorySessionWithStorage(): void {
+  const currentStorage = typeof localStorage !== 'undefined' ? localStorage : null;
+  if (lastSeenStorageRef !== currentStorage) {
+    memoryCacheByScope.clear();
+    lastSeenStorageRef = currentStorage;
+  }
+}
+
+export function resetRffmPlayerStatsMemoryCacheForTests(): void {
+  memoryCacheByScope.clear();
+  lastSeenStorageRef = typeof localStorage !== 'undefined' ? localStorage : null;
+}
+
+export interface SaveTeamPlayerStatsCacheResult {
+  persisted: boolean;
+  evictedKeys: string[];
+  error: string | null;
+}
+
+export interface AutoSyncLifecycleCoordinator {
+  hasAttempted: (scopeKey: string) => boolean;
+  markManualAttempt: (scopeKey: string) => void;
+  clearActiveAutoScope: (scopeKey?: string) => void;
+  abortOnScopeChange: (nextScopeKey: string) => void;
+  abortOnUnmount: () => void;
+  schedule: (params: {
+    scopeKey: string;
+    hasMissingMatches: boolean;
+    isSyncing: () => boolean;
+    getCurrentScopeKey: () => string;
+    onStartAutoSync: (scopeKey: string) => void;
+    delayMs?: number;
+  }) => () => void;
+}
+
+export function createAutoSyncLifecycle(): AutoSyncLifecycleCoordinator {
+  const attemptedScopes = new Set<string>();
+  let activeAutoScope = '';
+
+  return {
+    hasAttempted: (scopeKey: string) => attemptedScopes.has(scopeKey),
+    markManualAttempt: (scopeKey: string) => {
+      if (scopeKey) attemptedScopes.add(scopeKey);
+      if (activeAutoScope === scopeKey) activeAutoScope = '';
+    },
+    clearActiveAutoScope: (scopeKey?: string) => {
+      if (!scopeKey || activeAutoScope === scopeKey) {
+        activeAutoScope = '';
+      }
+    },
+    abortOnScopeChange: (nextScopeKey: string) => {
+      if (activeAutoScope && activeAutoScope !== nextScopeKey) {
+        attemptedScopes.delete(activeAutoScope);
+      }
+      activeAutoScope = '';
+    },
+    abortOnUnmount: () => {
+      if (activeAutoScope) {
+        attemptedScopes.delete(activeAutoScope);
+        activeAutoScope = '';
+      }
+    },
+    schedule: ({
+      scopeKey,
+      hasMissingMatches,
+      isSyncing,
+      getCurrentScopeKey,
+      onStartAutoSync,
+      delayMs = 0,
+    }) => {
+      if (!scopeKey || !hasMissingMatches || isSyncing() || attemptedScopes.has(scopeKey)) {
+        return () => {};
+      }
+      const timerId = setTimeout(() => {
+        if (getCurrentScopeKey() !== scopeKey) return;
+        if (isSyncing() || attemptedScopes.has(scopeKey)) return;
+        attemptedScopes.add(scopeKey);
+        activeAutoScope = scopeKey;
+        onStartAutoSync(scopeKey);
+      }, delayMs);
+
+      return () => {
+        clearTimeout(timerId);
+      };
+    },
+  };
+}
+
 let inFlightWeeklySync: Promise<{ syncedGroups: number; updatedTeams: number; errors: string[] }> | null = null;
 
 export function normalizeCompareStr(raw?: string | null): string {
@@ -334,7 +425,85 @@ function registerCacheKeyInIndex(storageKey: string): void {
   }
 }
 
+function unregisterCacheKeysFromIndex(removedKeys: string[]): void {
+  if (typeof localStorage === 'undefined' || removedKeys.length === 0) return;
+  try {
+    const raw = localStorage.getItem(CACHE_INDEX_KEY);
+    if (!raw) return;
+    const list: string[] = JSON.parse(raw);
+    const removedSet = new Set(removedKeys);
+    const next = list.filter((k) => !removedSet.has(k));
+    if (next.length !== list.length) {
+      localStorage.setItem(CACHE_INDEX_KEY, JSON.stringify(next));
+    }
+  } catch {
+    // Ignore storage index update errors
+  }
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const anyErr = err as { name?: string; code?: number; message?: string };
+  return (
+    anyErr.name === 'QuotaExceededError' ||
+    anyErr.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    anyErr.code === 22 ||
+    anyErr.code === 1014 ||
+    /quota/i.test(String(anyErr.message || ''))
+  );
+}
+
+function collectOtherPlayerStatsKeys(activeStorageKey: string): Array<{ key: string; updatedAtMs: number }> {
+  if (typeof localStorage === 'undefined') return [];
+  const candidateKeys = new Set<string>();
+
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(CACHE_KEY_PREFIX) && k !== activeStorageKey) {
+        candidateKeys.add(k);
+      }
+    }
+  } catch {
+    // Fallback to index if storage enumeration fails
+  }
+
+  try {
+    const rawIdx = localStorage.getItem(CACHE_INDEX_KEY);
+    if (rawIdx) {
+      const indexed: unknown = JSON.parse(rawIdx);
+      if (Array.isArray(indexed)) {
+        for (const k of indexed) {
+          if (typeof k === 'string' && k.startsWith(CACHE_KEY_PREFIX) && k !== activeStorageKey) {
+            candidateKeys.add(k);
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore index parse errors
+  }
+
+  const entries: Array<{ key: string; updatedAtMs: number }> = [];
+  for (const key of candidateKeys) {
+    let updatedAtMs = 0;
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === null) continue;
+      const parsed = JSON.parse(raw) as Partial<TeamPlayerStatsCache>;
+      const ts = parsed?.updatedAt ? Date.parse(parsed.updatedAt) : NaN;
+      updatedAtMs = Number.isNaN(ts) ? 0 : ts;
+    } catch {
+      updatedAtMs = -1;
+    }
+    entries.push({ key, updatedAtMs });
+  }
+
+  return entries.sort((a, b) => a.updatedAtMs - b.updatedAtMs || a.key.localeCompare(b.key));
+}
+
 export function clearAllRffmPlayerStatsLocalCache(): void {
+  memoryCacheByScope.clear();
   if (typeof localStorage === 'undefined') return;
   try {
     const keysToRemove: string[] = [];
@@ -355,8 +524,10 @@ export function loadTeamPlayerStatsCache(
   teamDisplayName: string,
   matchDurationMinutes: number
 ): TeamPlayerStatsCache {
+  syncMemorySessionWithStorage();
   const scopeKey = buildRffmPlayerScopeKey(scopeParams);
   const storageKey = `${CACHE_KEY_PREFIX}${scopeKey}`;
+  const mem = memoryCacheByScope.get(scopeKey);
 
   if (typeof localStorage !== 'undefined') {
     try {
@@ -364,15 +535,34 @@ export function loadTeamPlayerStatsCache(
       if (raw) {
         const parsed = JSON.parse(raw) as TeamPlayerStatsCache;
         if (parsed && parsed.scopeKey === scopeKey && parsed.actasByCodacta) {
-          return {
+          if (mem && mem.scopeKey === scopeKey && mem.actasByCodacta) {
+            const memCount = Object.keys(mem.actasByCodacta).length;
+            const parsedCount = Object.keys(parsed.actasByCodacta).length;
+            if (memCount > parsedCount || (memCount === parsedCount && mem.updatedAt > parsed.updatedAt)) {
+              return {
+                ...mem,
+                teamDisplayName: teamDisplayName || mem.teamDisplayName,
+              };
+            }
+          }
+          const hydrated: TeamPlayerStatsCache = {
             ...parsed,
             teamDisplayName: teamDisplayName || parsed.teamDisplayName,
           };
+          memoryCacheByScope.set(scopeKey, hydrated);
+          return hydrated;
         }
       }
     } catch {
-      // Corrupted cache: start fresh
+      // Corrupted cache in localStorage: fallback to in-memory cache if available
     }
+  }
+
+  if (mem && mem.scopeKey === scopeKey && mem.actasByCodacta) {
+    return {
+      ...mem,
+      teamDisplayName: teamDisplayName || mem.teamDisplayName,
+    };
   }
 
   return {
@@ -385,17 +575,65 @@ export function loadTeamPlayerStatsCache(
   };
 }
 
-export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): void {
-  if (typeof localStorage === 'undefined') return;
+export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): SaveTeamPlayerStatsCacheResult {
+  syncMemorySessionWithStorage();
+  memoryCacheByScope.set(cache.scopeKey, cache);
+
   const storageKey = `${CACHE_KEY_PREFIX}${cache.scopeKey}`;
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(cache));
-    registerCacheKeyInIndex(storageKey);
+  const emitUpdate = (persisted: boolean, evictedKeys: string[]) => {
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent(PLAYER_STATS_UPDATED_EVENT, { detail: { scopeKey: cache.scopeKey } }));
+      window.dispatchEvent(
+        new CustomEvent(PLAYER_STATS_UPDATED_EVENT, {
+          detail: { scopeKey: cache.scopeKey, persisted, evictedKeys },
+        })
+      );
     }
+  };
+
+  if (typeof localStorage === 'undefined') {
+    emitUpdate(false, []);
+    return {
+      persisted: false,
+      evictedKeys: [],
+      error: 'El almacenamiento local (localStorage) no está disponible en este entorno.',
+    };
+  }
+
+  const serialized = JSON.stringify(cache);
+  const evictedKeys: string[] = [];
+
+  try {
+    localStorage.setItem(storageKey, serialized);
+    registerCacheKeyInIndex(storageKey);
+    emitUpdate(true, evictedKeys);
+    return { persisted: true, evictedKeys, error: null };
   } catch (err) {
+    if (isQuotaExceededError(err)) {
+      const candidates = collectOtherPlayerStatsKeys(storageKey);
+      for (const candidate of candidates) {
+        try {
+          localStorage.removeItem(candidate.key);
+          evictedKeys.push(candidate.key);
+          unregisterCacheKeysFromIndex([candidate.key]);
+          localStorage.setItem(storageKey, serialized);
+          registerCacheKeyInIndex(storageKey);
+          emitUpdate(true, evictedKeys);
+          return { persisted: true, evictedKeys, error: null };
+        } catch (retryErr) {
+          if (!isQuotaExceededError(retryErr)) {
+            console.warn('Error saving RFFM player stats cache after eviction:', retryErr);
+            break;
+          }
+        }
+      }
+    }
+
     console.warn('Error saving RFFM player stats cache:', err);
+    emitUpdate(false, evictedKeys);
+    const reason = isQuotaExceededError(err)
+      ? 'El almacenamiento local del navegador está lleno: los datos se mantienen en memoria durante esta sesión, pero no pudieron guardarse en disco.'
+      : (err as Error)?.message || 'No se pudo persistir la caché en el almacenamiento local.';
+    return { persisted: false, evictedKeys, error: reason };
   }
 }
 
@@ -545,6 +783,8 @@ export interface SyncTeamPlayerStatsResult {
   skippedCodactas: Array<{ codacta: string; reason: string }>;
   pendingCount: number;
   cancelled: boolean;
+  persistedToLocalStorage: boolean;
+  storageWarning: string | null;
   attemptLogs: SyncActaAttemptLog[];
 }
 
@@ -617,6 +857,8 @@ export async function syncTeamPlayerStatsOnDemand(params: {
       skippedCodactas: [],
       pendingCount: 0,
       cancelled: false,
+      persistedToLocalStorage: true,
+      storageWarning: null,
       attemptLogs: [],
     };
   }
@@ -659,6 +901,8 @@ export async function syncTeamPlayerStatsOnDemand(params: {
       skippedCodactas: [],
       pendingCount: 0,
       cancelled: false,
+      persistedToLocalStorage: true,
+      storageWarning: null,
       attemptLogs: [],
     };
   }
@@ -676,6 +920,8 @@ export async function syncTeamPlayerStatsOnDemand(params: {
   const attemptLogs: SyncActaAttemptLog[] = [];
   let lastError: string | null = null;
   let cancelled = false;
+  let persistedToLocalStorage = true;
+  let storageWarning: string | null = null;
 
   for (let idx = 0; idx < targetMatches.length; idx++) {
     if (signal?.aborted) {
@@ -783,7 +1029,15 @@ export async function syncTeamPlayerStatsOnDemand(params: {
             itemExtracted,
             duration.totalMinutes
           );
-          saveTeamPlayerStatsCache(workingCache);
+          const saveResult = saveTeamPlayerStatsCache(workingCache);
+          if (!saveResult.persisted) {
+            persistedToLocalStorage = false;
+            storageWarning =
+              saveResult.error ||
+              'Almacenamiento local lleno: las actas quedan disponibles en memoria durante esta sesión, pero no persistirán al recargar.';
+          } else if (persistedToLocalStorage) {
+            storageWarning = null;
+          }
           extractedAll.push(...itemExtracted);
           attemptLogs.push({
             codacta: matchItem.codacta,
@@ -895,6 +1149,8 @@ export async function syncTeamPlayerStatsOnDemand(params: {
     skippedCodactas: skippedAll,
     pendingCount: remainingMissing.length,
     cancelled,
+    persistedToLocalStorage,
+    storageWarning,
     attemptLogs,
   };
 }
@@ -1198,7 +1454,8 @@ export interface StaleCompetitionGroup {
 export function groupStaleCompetitionConfigs(
   configs: Record<string, TeamCompetitionConfig>,
   nowMs = Date.now(),
-  maxAgeMs = WEEKLY_SYNC_MAX_AGE_MS
+  maxAgeMs = WEEKLY_SYNC_MAX_AGE_MS,
+  options?: { includeMissingMatches?: boolean }
 ): StaleCompetitionGroup[] {
   const byGroup = new Map<string, StaleCompetitionGroup>();
 
@@ -1210,8 +1467,11 @@ export function groupStaleCompetitionConfigs(
         : cfg.urlCalendario.trim();
 
     const lastSyncMs = cfg.lastSync ? Date.parse(cfg.lastSync) : NaN;
-    const isStale = !cfg.lastSync || Number.isNaN(lastSyncMs) || nowMs - lastSyncMs >= maxAgeMs;
-    if (!isStale) continue;
+    const isAgeStale = !cfg.lastSync || Number.isNaN(lastSyncMs) || nowMs - lastSyncMs >= maxAgeMs;
+    const isMissingMatches =
+      Boolean(options?.includeMissingMatches) &&
+      (!Array.isArray(cfg.matches) || cfg.matches.length === 0);
+    if (!isAgeStale && !isMissingMatches) continue;
 
     const existing = byGroup.get(compKey);
     if (!existing) {
@@ -1243,10 +1503,33 @@ function isTeamOurClub(rawName: string, clubTeamName: string): boolean {
   return cleanTarget.length >= 4 && !['SENIOR FEMENINO', 'INFANTIL B'].includes(cleanTarget) && upper.includes(cleanTarget);
 }
 
+function hasCloudRelevantCompetitionChanges(
+  prev: TeamCompetitionConfig,
+  next: TeamCompetitionConfig
+): boolean {
+  if (!prev.lastSync) return true;
+  if (prev.categoryName !== next.categoryName) return true;
+  if (prev.temporada !== next.temporada) return true;
+  if ((prev.temporadaId || '') !== (next.temporadaId || '')) return true;
+  if ((prev.competicionId || '') !== (next.competicionId || '')) return true;
+  if ((prev.grupoId || '') !== (next.grupoId || '')) return true;
+  if (prev.matchDurationMinutes !== next.matchDurationMinutes) return true;
+  if (prev.halfDurationMinutes !== next.halfDurationMinutes) return true;
+  if ((prev.durationSource || '') !== (next.durationSource || '')) return true;
+  if ((prev.urlClasificacion || '') !== (next.urlClasificacion || '')) return true;
+  if ((prev.urlActas || '') !== (next.urlActas || '')) return true;
+  if (JSON.stringify(prev.rivals || []) !== JSON.stringify(next.rivals || [])) return true;
+  if (JSON.stringify(prev.jornadasDisputadas || []) !== JSON.stringify(next.jornadasDisputadas || [])) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Sincroniza semanalmente (>7 días desde lastSync) calendario, resultados, clasificación y nuevas jornadas
  * de todas las competiciones configuradas al entrar en la app o bajo demanda manual.
- * Agrupa equipos que comparten competición/grupo para no duplicar peticiones a la RFFM.
+ * También reconstruye localmente `matches[]` cuando la configuración viene de Firestore sin calendario.
+ * Agrupa equipos que comparten competición/grupo para no duplicar peticiones a la RFFM ni escrituras en Firestore.
  */
 export async function runWeeklyCompetitionSyncIfNeeded(options?: {
   force?: boolean;
@@ -1274,10 +1557,13 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
       localStorage.setItem(WEEKLY_CHECK_TS_KEY, String(Date.now()));
     }
 
+    const nowMs = Date.now();
     const allConfigs = getAllTeamCompetitionConfigs();
     const groups = force
-      ? groupStaleCompetitionConfigs(allConfigs, Date.now(), -1)
-      : groupStaleCompetitionConfigs(allConfigs, Date.now(), WEEKLY_SYNC_MAX_AGE_MS);
+      ? groupStaleCompetitionConfigs(allConfigs, nowMs, -1)
+      : groupStaleCompetitionConfigs(allConfigs, nowMs, WEEKLY_SYNC_MAX_AGE_MS, {
+          includeMissingMatches: true,
+        });
 
     if (groups.length === 0) {
       return { syncedGroups: 0, updatedTeams: 0, errors: [] };
@@ -1290,6 +1576,7 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
 
     let syncedGroups = 0;
     let updatedTeams = 0;
+    let shouldPushCloud = false;
     const errors: string[] = [];
 
     for (const grp of groups) {
@@ -1322,6 +1609,13 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
         for (const tName of teamTargets) {
           const prev = latestAll[tName];
           if (!prev) continue;
+          const prevLastSyncMs = prev.lastSync ? Date.parse(prev.lastSync) : NaN;
+          const wasAgeStale =
+            force ||
+            !prev.lastSync ||
+            Number.isNaN(prevLastSyncMs) ||
+            nowMs - prevLastSyncMs >= WEEKLY_SYNC_MAX_AGE_MS;
+
           const resolvedDuration = resolveCompetitionMatchDuration({
             matchDurationMinutes:
               prev.durationSource === 'competition_config' ? prev.matchDurationMinutes : undefined,
@@ -1344,7 +1638,7 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
               };
             });
 
-          saveTeamCompetitionConfig({
+          const candidateConfig: TeamCompetitionConfig = {
             ...prev,
             categoryName: data.categoryName || prev.categoryName,
             temporada: data.temporada || prev.temporada,
@@ -1364,9 +1658,17 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
             jornadasDisputadas: Array.isArray(data.jornadasDisputadas)
               ? data.jornadasDisputadas
               : prev.jornadasDisputadas,
-            lastSync: data.lastSync || nowIso,
-            updatedAt: nowIso,
-          });
+            lastSync: wasAgeStale ? data.lastSync || nowIso : prev.lastSync,
+            updatedAt: wasAgeStale ? nowIso : prev.updatedAt,
+          };
+
+          if (hasCloudRelevantCompetitionChanges(prev, candidateConfig)) {
+            shouldPushCloud = true;
+            candidateConfig.lastSync = data.lastSync || nowIso;
+            candidateConfig.updatedAt = nowIso;
+          }
+
+          saveTeamCompetitionConfig(candidateConfig, { skipCloudPush: true });
           updatedTeams += 1;
         }
 
@@ -1377,10 +1679,12 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
     }
 
     if (updatedTeams > 0) {
-      try {
-        await pushTeamCompetitionsToCloudBestEffort();
-      } catch (syncErr) {
-        console.warn('Weekly competition sync cloud push skipped:', syncErr);
+      if (shouldPushCloud) {
+        try {
+          await pushTeamCompetitionsToCloudBestEffort();
+        } catch (syncErr) {
+          console.warn('Weekly competition sync cloud push skipped:', syncErr);
+        }
       }
 
       if (typeof window !== 'undefined') {

@@ -245,14 +245,80 @@ export function isAuthorizedClubEmail(email?: string | null): boolean {
   return isStrictAdminEmail(email) || isStrictAlejandroEmail(email);
 }
 
+export type ClubSyncScope =
+  | 'scouting'
+  | 'needs'
+  | 'coaches'
+  | 'rosters'
+  | 'sessions'
+  | 'matches'
+  | 'plans'
+  | 'competitions';
+
+export interface ClubSyncOptions {
+  direction?: 'push' | 'pull' | 'bidirectional';
+  scopes?: ClubSyncScope[];
+  teams?: string[];
+}
+
+export interface ClubSyncUserLike {
+  uid: string;
+  email?: string | null;
+  emailVerified: boolean;
+  getIdToken?: () => Promise<string>;
+}
+
+export interface ClubSyncDriver {
+  getCurrentUser: () => ClubSyncUserLike | null;
+  fetchClubSyncDocs: () => Promise<Array<{ id: string; data: Record<string, any> }>>;
+  writeClubSyncDoc: (docId: string, record: Record<string, any>) => Promise<void>;
+  getAlejandroAccessConfig: () => Promise<ScoutAccessConfig>;
+  fetchTeamMatchesFromFirestore: (team: string) => Promise<any[]>;
+  upsertTeamMatchesToFirestore: (matches: any[], team: string) => Promise<void>;
+  fetchMatchPlansFromFirestore: (team: string) => Promise<any[]>;
+  upsertMatchPlansToFirestore: (plans: any[], team: string) => Promise<void>;
+  fetchSupabaseTable: (
+    table: 'players' | 'player_attributes' | 'team_matches' | 'match_plans'
+  ) => Promise<any[]>;
+}
+
+const defaultClubSyncDriver: ClubSyncDriver = {
+  getCurrentUser: () => auth.currentUser,
+  fetchClubSyncDocs: async () => {
+    const snap = await getDocs(collection(db, 'club_sync'));
+    return snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
+  },
+  writeClubSyncDoc: async (docId, record) => {
+    await setDoc(doc(db, 'club_sync', docId), record);
+  },
+  getAlejandroAccessConfig: () => getAlejandroAccessConfig(),
+  fetchTeamMatchesFromFirestore: (team) => fetchTeamMatchesFromFirestore(team),
+  upsertTeamMatchesToFirestore: (matches, team) => upsertTeamMatchesToFirestore(matches, team),
+  fetchMatchPlansFromFirestore: (team) => fetchMatchPlansFromFirestore(team),
+  upsertMatchPlansToFirestore: (plans, team) => upsertMatchPlansToFirestore(plans, team),
+  fetchSupabaseTable: async (table) => {
+    const { data } = await supabase.from(table).select('*');
+    return Array.isArray(data) ? data : [];
+  },
+};
+
+let activeClubSyncDriver: ClubSyncDriver = defaultClubSyncDriver;
+
+export function setClubSyncDriverForTests(overrides?: Partial<ClubSyncDriver> | null): void {
+  activeClubSyncDriver = overrides
+    ? { ...defaultClubSyncDriver, ...overrides }
+    : defaultClubSyncDriver;
+}
+
 /**
  * Returns HTTP headers with the current user's Firebase ID Token for authenticated /api/* calls.
  */
 export async function getAuthBearerHeaders(extraHeaders: Record<string, string> = {}): Promise<Record<string, string>> {
   const headers: Record<string, string> = { ...extraHeaders };
   try {
-    if (auth.currentUser) {
-      const token = await auth.currentUser.getIdToken();
+    const currentUser = activeClubSyncDriver.getCurrentUser();
+    if (currentUser && typeof currentUser.getIdToken === 'function') {
+      const token = await currentUser.getIdToken();
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
       }
@@ -500,9 +566,114 @@ export function isRouteAllowedForUser(
   return false;
 }
 
-// ---------------------------------------------------------------------------
-// Cross-Device (Mac <-> iPad) Firestore Synchronization (/club_sync/{docId})
-// ---------------------------------------------------------------------------
+const CLUB_SYNC_HASH_STORAGE_KEY = 'afe_club_sync_hashes_v1';
+const WEEKLY_CHECK_TS_KEY = 'rffm_weekly_sync_last_check_ms_v1';
+const VOLATILE_SYNC_KEYS = new Set(['syncedAtMs', 'updatedAt', 'updated_at']);
+
+const syncedClubDocHashCache = new Map<string, string>();
+let lastHashStorageRef: unknown = undefined;
+let inFlightFullSyncPromise: Promise<{ pushed: number; pulled: number }> | null = null;
+let inFlightFullSyncDirection: 'pull' | 'bidirectional' | null = null;
+let syncSerialQueue: Promise<void> = Promise.resolve();
+
+function ensureHashCacheSyncedWithStorage(): void {
+  const currentStorage = typeof localStorage !== 'undefined' ? localStorage : null;
+  if (lastHashStorageRef !== currentStorage) {
+    syncedClubDocHashCache.clear();
+    lastHashStorageRef = currentStorage;
+    if (currentStorage) {
+      try {
+        const raw = currentStorage.getItem(CLUB_SYNC_HASH_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object') {
+            for (const [k, v] of Object.entries(parsed)) {
+              if (typeof v === 'string' && v) {
+                syncedClubDocHashCache.set(k, v);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed local hash cache
+      }
+    }
+  }
+}
+
+function persistHashCacheToStorage(): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const obj: Record<string, string> = {};
+    syncedClubDocHashCache.forEach((v, k) => {
+      obj[k] = v;
+    });
+    localStorage.setItem(CLUB_SYNC_HASH_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // Ignore storage quota errors for metadata cache
+  }
+}
+
+export function clearClubSyncHashCache(): void {
+  syncedClubDocHashCache.clear();
+  lastHashStorageRef = typeof localStorage !== 'undefined' ? localStorage : null;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.removeItem(CLUB_SYNC_HASH_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export function resetClubSyncRuntimeStateForTests(): void {
+  activeClubSyncDriver = defaultClubSyncDriver;
+  inFlightFullSyncPromise = null;
+  inFlightFullSyncDirection = null;
+  syncSerialQueue = Promise.resolve();
+  clearClubSyncHashCache();
+}
+
+function canonicalizeSyncValue(value: unknown, keyName?: string): unknown {
+  if (keyName === 'lastSync') {
+    return value ? '__synced__' : '';
+  }
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeSyncValue(item));
+  }
+  const obj = value as Record<string, unknown>;
+  const sortedKeys = Object.keys(obj).sort();
+  const out: Record<string, unknown> = {};
+  for (const k of sortedKeys) {
+    if (VOLATILE_SYNC_KEYS.has(k)) continue;
+    const v = obj[k];
+    if (v === undefined) continue;
+    const canonicalChild = canonicalizeSyncValue(v, k);
+    if (canonicalChild !== undefined) {
+      out[k] = canonicalChild;
+    }
+  }
+  return out;
+}
+
+export function computeSyncContentHash(items: unknown): string {
+  const canonical = canonicalizeSyncValue(items);
+  const json = JSON.stringify(canonical) ?? 'undefined';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < json.length; i++) {
+    const c = json.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + (i & 0xff);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${json.length}_${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+}
 
 function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {
@@ -533,21 +704,28 @@ export async function upsertClubSyncDoc(params: {
   category: string;
   team: string;
   items: any;
-}): Promise<void> {
-  if (!auth.currentUser || !auth.currentUser.emailVerified) return;
+}): Promise<boolean> {
+  const currentUser = activeClubSyncDriver.getCurrentUser();
+  if (!currentUser || !currentUser.emailVerified) return false;
   const docId = sanitizeDocId(params.id);
-  const docRef = doc(db, 'club_sync', docId);
 
-  const safePayload = stripUndefinedDeep({
-    items: params.items,
+  const safeItems = stripUndefinedDeep(params.items);
+  ensureHashCacheSyncedWithStorage();
+  const nextHash = computeSyncContentHash(safeItems);
+  if (syncedClubDocHashCache.get(docId) === nextHash) {
+    return false;
+  }
+
+  const safePayload = {
+    items: safeItems,
     syncedAtMs: Date.now(),
-  });
+  };
 
   // Guard against exceeding Firestore 1 MiB document size limit
   const serializedSize = JSON.stringify(safePayload).length;
   if (serializedSize > 900_000) {
     console.warn(`Skipping /club_sync/${docId} upload because payload size (${serializedSize} bytes) approaches 1MB limit.`);
-    return;
+    return false;
   }
 
   const record = {
@@ -556,21 +734,20 @@ export async function upsertClubSyncDoc(params: {
     category: params.category.slice(0, 80),
     team: params.team.slice(0, 80),
     payload: safePayload,
-    updatedBy: (auth.currentUser.email || '').toLowerCase().slice(0, 254),
+    updatedBy: (currentUser.email || '').toLowerCase().slice(0, 254),
     updatedAt: serverTimestamp(),
   };
 
-  await setDoc(docRef, record);
+  await activeClubSyncDriver.writeClubSyncDoc(docId, record);
+  syncedClubDocHashCache.set(docId, nextHash);
+  persistHashCacheToStorage();
+  return true;
 }
 
-/**
- * Synchronizes Scouting, Campograma, Needs, Team Rosters/Sessions, and RFFM Competition configs
- * between local storage / local Supabase tables and Firestore (/club_sync) for Mac <-> iPad continuity.
- */
-export async function syncAllClubDataWithFirestore(options?: {
-  direction?: 'push' | 'pull' | 'bidirectional';
-}): Promise<{ pushed: number; pulled: number }> {
-  const currentUser = auth.currentUser;
+async function runSyncAllClubDataInternal(
+  options?: ClubSyncOptions
+): Promise<{ pushed: number; pulled: number }> {
+  const currentUser = activeClubSyncDriver.getCurrentUser();
   if (!currentUser || !currentUser.emailVerified) {
     return { pushed: 0, pulled: 0 };
   }
@@ -580,7 +757,7 @@ export async function syncAllClubDataWithFirestore(options?: {
   if (isAdmin) {
     allowedModules = CLUB_MODULES.map((m) => m.id);
   } else if (isStrictAlejandroEmail(currentUser.email)) {
-    const cfg = await getAlejandroAccessConfig();
+    const cfg = await activeClubSyncDriver.getAlejandroAccessConfig();
     if (!cfg.active || cfg.uid !== currentUser.uid) {
       return { pushed: 0, pulled: 0 };
     }
@@ -590,26 +767,42 @@ export async function syncAllClubDataWithFirestore(options?: {
   }
 
   const direction = options?.direction || 'bidirectional';
+  const scopesSet = options?.scopes && options.scopes.length > 0 ? new Set<ClubSyncScope>(options.scopes) : null;
+  const hasScope = (s: ClubSyncScope): boolean => !scopesSet || scopesSet.has(s);
+  const teamFilterSet =
+    options?.teams && options.teams.length > 0
+      ? new Set(options.teams.map((t) => String(t || '').trim()).filter(Boolean))
+      : null;
+
   let pushed = 0;
   let pulled = 0;
 
   // Guarantee non-destructive pre-sync backups before any cross-device merge
   ensurePreSyncMatchSafetyBackup();
   runTrainingSessionsIsolationAuditAndMigration();
+  ensureHashCacheSyncedWithStorage();
 
   // 1. PULL from Firestore /club_sync for permitted modules
   if (direction === 'pull' || direction === 'bidirectional') {
     try {
-      const snap = await getDocs(collection(db, 'club_sync'));
-      for (const docSnap of snap.docs) {
-        const data = docSnap.data();
+      const cloudDocs = await activeClubSyncDriver.fetchClubSyncDocs();
+      const seenDocIds = new Set<string>();
+
+      for (const docSnap of cloudDocs) {
+        const data = docSnap.data;
         const mod = data.module as ClubModuleId;
         if (!isAdmin && !allowedModules.includes(mod)) continue;
 
         const items = data.payload?.items;
         if (items === undefined) continue;
 
-        if (data.category === 'scouting_players' && Array.isArray(items)) {
+        const cleanDocId = sanitizeDocId(docSnap.id || data.id || '');
+        if (cleanDocId) {
+          seenDocIds.add(cleanDocId);
+          syncedClubDocHashCache.set(cleanDocId, computeSyncContentHash(items));
+        }
+
+        if (data.category === 'scouting_players' && Array.isArray(items) && hasScope('scouting')) {
           const existingRaw = localStorage.getItem('ud_lapoveda_table_players');
           const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
           const localScoutingRaw = localStorage.getItem('scouting_local_players');
@@ -649,7 +842,7 @@ export async function syncAllClubDataWithFirestore(options?: {
             localStorage.setItem('ud_lapoveda_table_players', JSON.stringify(mergedPlayers));
             pulled++;
           }
-        } else if (data.category === 'scouting_attributes' && Array.isArray(items)) {
+        } else if (data.category === 'scouting_attributes' && Array.isArray(items) && hasScope('scouting')) {
           const existingRaw = localStorage.getItem('ud_lapoveda_table_player_attributes');
           const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
           const attrByKey = new Map<string, any>();
@@ -680,15 +873,21 @@ export async function syncAllClubDataWithFirestore(options?: {
             localStorage.setItem('ud_lapoveda_table_player_attributes', JSON.stringify(mergedAttrs));
             pulled++;
           }
-        } else if (data.category === 'club_needs' && Array.isArray(items)) {
+        } else if (data.category === 'club_needs' && Array.isArray(items) && hasScope('needs')) {
           localStorage.setItem('ud_lapoveda_needs_backup', JSON.stringify(items));
           localStorage.setItem('ud_lapoveda_table_needs', JSON.stringify(items));
           pulled++;
-        } else if (data.category === 'club_coaches' && Array.isArray(items)) {
+        } else if (data.category === 'club_coaches' && Array.isArray(items) && hasScope('coaches')) {
           localStorage.setItem('ud_lapoveda_coaches_backup', JSON.stringify(items));
           localStorage.setItem('ud_lapoveda_table_coaches', JSON.stringify(items));
           pulled++;
-        } else if (data.category === 'team_roster' && data.team && Array.isArray(items)) {
+        } else if (
+          data.category === 'team_roster' &&
+          data.team &&
+          Array.isArray(items) &&
+          hasScope('rosters') &&
+          (!teamFilterSet || teamFilterSet.has(data.team))
+        ) {
           const key = `team_roster_${data.team}`;
           const localRaw = localStorage.getItem(key);
           const localArr: any[] = localRaw ? JSON.parse(localRaw) : [];
@@ -711,7 +910,13 @@ export async function syncAllClubDataWithFirestore(options?: {
             localStorage.setItem(key, JSON.stringify(mergedRoster));
             pulled++;
           }
-        } else if (data.category === 'team_sessions_deleted' && data.team && Array.isArray(items)) {
+        } else if (
+          data.category === 'team_sessions_deleted' &&
+          data.team &&
+          Array.isArray(items) &&
+          hasScope('sessions') &&
+          (!teamFilterSet || teamFilterSet.has(data.team))
+        ) {
           const delKey = `team_deleted_sessions_${data.team}`;
           const localDelRaw = localStorage.getItem(delKey);
           const localDelList: DeletedSessionTombstone[] = localDelRaw
@@ -731,7 +936,13 @@ export async function syncAllClubDataWithFirestore(options?: {
           });
           localStorage.setItem(delKey, JSON.stringify(mergedTombstones));
           pulled++;
-        } else if (data.category === 'team_sessions' && data.team && Array.isArray(items)) {
+        } else if (
+          data.category === 'team_sessions' &&
+          data.team &&
+          Array.isArray(items) &&
+          hasScope('sessions') &&
+          (!teamFilterSet || teamFilterSet.has(data.team))
+        ) {
           if (!findClubTeamRegistryItem(data.team)) {
             registerOrPersistCustomTeam(data.team);
           }
@@ -755,17 +966,35 @@ export async function syncAllClubDataWithFirestore(options?: {
             localStorage.setItem(key, JSON.stringify(mergedSessions));
             pulled++;
           }
-        } else if (data.category === 'team_matches_deleted' && data.team && Array.isArray(items)) {
+        } else if (
+          data.category === 'team_matches_deleted' &&
+          data.team &&
+          Array.isArray(items) &&
+          hasScope('matches') &&
+          (!teamFilterSet || teamFilterSet.has(data.team))
+        ) {
           for (const delId of items) {
             if (delId) addDeletedMatchTombstone(data.team, String(delId));
           }
           pulled++;
-        } else if (data.category === 'team_plans_deleted' && data.team && Array.isArray(items)) {
+        } else if (
+          data.category === 'team_plans_deleted' &&
+          data.team &&
+          Array.isArray(items) &&
+          hasScope('plans') &&
+          (!teamFilterSet || teamFilterSet.has(data.team))
+        ) {
           for (const delId of items) {
             if (delId) addDeletedPlanTombstone(data.team, String(delId));
           }
           pulled++;
-        } else if (data.category === 'team_matches' && data.team && Array.isArray(items)) {
+        } else if (
+          data.category === 'team_matches' &&
+          data.team &&
+          Array.isArray(items) &&
+          hasScope('matches') &&
+          (!teamFilterSet || teamFilterSet.has(data.team))
+        ) {
           const key = `team_matches_${data.team}`;
           const localRaw = localStorage.getItem(key);
           const localArr = localRaw ? JSON.parse(localRaw) : [];
@@ -779,7 +1008,13 @@ export async function syncAllClubDataWithFirestore(options?: {
             localStorage.setItem(key, JSON.stringify(merged));
             pulled++;
           }
-        } else if (data.category === 'team_gameplans' && data.team && Array.isArray(items)) {
+        } else if (
+          data.category === 'team_gameplans' &&
+          data.team &&
+          Array.isArray(items) &&
+          hasScope('plans') &&
+          (!teamFilterSet || teamFilterSet.has(data.team))
+        ) {
           const key = `team_gameplans_${data.team}`;
           const localRaw = localStorage.getItem(key);
           const localArr = localRaw ? JSON.parse(localRaw) : [];
@@ -793,7 +1028,12 @@ export async function syncAllClubDataWithFirestore(options?: {
             localStorage.setItem(key, JSON.stringify(merged));
             pulled++;
           }
-        } else if (data.category === 'competitions_config' && items && typeof items === 'object') {
+        } else if (
+          data.category === 'competitions_config' &&
+          items &&
+          typeof items === 'object' &&
+          hasScope('competitions')
+        ) {
           const key = 'club_teams_competition_configs_v2';
           const localRaw = localStorage.getItem(key);
           const localMap: Record<string, any> = localRaw ? JSON.parse(localRaw) : {};
@@ -801,6 +1041,18 @@ export async function syncAllClubDataWithFirestore(options?: {
 
           if (changed) {
             localStorage.setItem(key, JSON.stringify(mergedMap));
+            const needsMatchHydration = Object.values(mergedMap).some(
+              (cfg: any) =>
+                Boolean(cfg?.urlCalendario && cfg?.competicionId && cfg?.grupoId) &&
+                (!Array.isArray(cfg.matches) || cfg.matches.length === 0)
+            );
+            if (needsMatchHydration) {
+              try {
+                localStorage.removeItem(WEEKLY_CHECK_TS_KEY);
+              } catch {
+                // Ignore storage errors
+              }
+            }
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent('club_competition_config_updated', { detail: { all: true } }));
             }
@@ -808,6 +1060,14 @@ export async function syncAllClubDataWithFirestore(options?: {
           }
         }
       }
+
+      // Drop stale hash entries for docs no longer present in Firestore
+      Array.from(syncedClubDocHashCache.keys()).forEach((cachedId) => {
+        if (!seenDocIds.has(cachedId)) {
+          syncedClubDocHashCache.delete(cachedId);
+        }
+      });
+      persistHashCacheToStorage();
     } catch (err) {
       console.warn('Pull from /club_sync skipped or partial:', err);
     }
@@ -816,8 +1076,12 @@ export async function syncAllClubDataWithFirestore(options?: {
   // 2. PUSH & BIDIRECTIONAL RECONCILIATION with Firestore (/club_sync, /team_matches, /match_plans)
   if (direction === 'push' || direction === 'pull' || direction === 'bidirectional') {
     try {
-      if ((direction === 'push' || direction === 'bidirectional') && allowedModules.includes('scouting')) {
-        const { data: playersData } = await supabase.from('players').select('*');
+      if (
+        (direction === 'push' || direction === 'bidirectional') &&
+        allowedModules.includes('scouting') &&
+        hasScope('scouting')
+      ) {
+        const playersData = await activeClubSyncDriver.fetchSupabaseTable('players');
         const localTablePlayersRaw = localStorage.getItem('ud_lapoveda_table_players');
         const localTablePlayers: any[] = localTablePlayersRaw ? JSON.parse(localTablePlayersRaw) : [];
         const localScoutingRaw = localStorage.getItem('scouting_local_players');
@@ -843,17 +1107,20 @@ export async function syncAllClubDataWithFirestore(options?: {
               ? { ...rest, foto_url }
               : rest;
           });
-          await upsertClubSyncDoc({
-            id: 'scouting_players_master',
-            module: 'scouting',
-            category: 'scouting_players',
-            team: 'ALL',
-            items: lightPlayers,
-          });
-          pushed++;
+          if (
+            await upsertClubSyncDoc({
+              id: 'scouting_players_master',
+              module: 'scouting',
+              category: 'scouting_players',
+              team: 'ALL',
+              items: lightPlayers,
+            })
+          ) {
+            pushed++;
+          }
         }
 
-        const { data: attrData } = await supabase.from('player_attributes').select('*');
+        const attrData = await activeClubSyncDriver.fetchSupabaseTable('player_attributes');
         const localAttrsRaw = localStorage.getItem('ud_lapoveda_table_player_attributes');
         const localAttrs: any[] = localAttrsRaw ? JSON.parse(localAttrsRaw) : [];
         const attrMap = new Map<string, any>();
@@ -869,305 +1136,369 @@ export async function syncAllClubDataWithFirestore(options?: {
         });
         const combinedAttrs = Array.from(attrMap.values());
         if (combinedAttrs.length > 0) {
-          await upsertClubSyncDoc({
-            id: 'scouting_attributes_master',
-            module: 'scouting',
-            category: 'scouting_attributes',
-            team: 'ALL',
-            items: combinedAttrs,
-          });
-          pushed++;
-        }
-      }
-
-      if ((direction === 'push' || direction === 'bidirectional') && allowedModules.includes('needs')) {
-        const needsRaw = localStorage.getItem('ud_lapoveda_needs_backup');
-        if (needsRaw) {
-          await upsertClubSyncDoc({
-            id: 'club_needs_master',
-            module: 'needs',
-            category: 'club_needs',
-            team: 'ALL',
-            items: JSON.parse(needsRaw),
-          });
-          pushed++;
-        }
-      }
-
-      if (allowedModules.includes('gestion-equipo')) {
-        if (direction === 'push' || direction === 'bidirectional') {
-          const coachesRaw = localStorage.getItem('ud_lapoveda_coaches_backup');
-          if (coachesRaw) {
+          if (
             await upsertClubSyncDoc({
-              id: 'club_coaches_master',
-              module: 'gestion-equipo',
-              category: 'club_coaches',
+              id: 'scouting_attributes_master',
+              module: 'scouting',
+              category: 'scouting_attributes',
               team: 'ALL',
-              items: JSON.parse(coachesRaw),
-            });
+              items: combinedAttrs,
+            })
+          ) {
             pushed++;
           }
         }
+      }
 
-        // Gather all teams from CLUB_TEAMS plus any custom team_matches_* keys in localStorage
-        const allTeamsSet = new Set<string>(CLUB_TEAMS);
-        if (typeof localStorage !== 'undefined') {
-          for (let i = 0; i < localStorage.length; i++) {
-            const k = localStorage.key(i);
-            if (k && k.startsWith('team_matches_') && !k.startsWith('team_matches_deleted_')) {
-              const tName = k.replace('team_matches_', '').trim();
-              if (tName) allTeamsSet.add(tName);
-            }
-          }
-        }
-
-        // Also read local table store for any matches/plans stored there
-        let allDbMatches: any[] = [];
-        let allDbPlans: any[] = [];
-        try {
-          const { data: dbM } = await supabase.from('team_matches').select('*');
-          if (Array.isArray(dbM)) allDbMatches = dbM;
-        } catch {}
-        try {
-          const { data: dbP } = await supabase.from('match_plans').select('*');
-          if (Array.isArray(dbP)) allDbPlans = dbP;
-        } catch {}
-
-        for (const team of Array.from(allTeamsSet)) {
-          const slug = sanitizeDocId(team.toLowerCase());
-
-          if (direction === 'push' || direction === 'bidirectional') {
-            const rosterRaw = localStorage.getItem(`team_roster_${team}`);
-            if (rosterRaw) {
-              const parsed = JSON.parse(rosterRaw);
-              if (Array.isArray(parsed) && parsed.length > 0) {
-                const lightRoster = parsed.map((p: any) => {
-                  const { foto_url, ...rest } = p;
-                  return typeof foto_url === 'string' && !foto_url.startsWith('data:')
-                    ? { ...rest, foto_url }
-                    : rest;
-                });
-                await upsertClubSyncDoc({
-                  id: `roster_${slug}`,
-                  module: 'gestion-equipo',
-                  category: 'team_roster',
-                  team,
-                  items: lightRoster,
-                });
-                pushed++;
-              }
-            }
-
-            const sessionsRaw = localStorage.getItem(`team_sessions_${team}`);
-            const deletedRaw = localStorage.getItem(`team_deleted_sessions_${team}`);
-            const deletedList: DeletedSessionTombstone[] = deletedRaw
-              ? JSON.parse(deletedRaw)
-              : [];
-
-            if (deletedList.length > 0) {
-              await upsertClubSyncDoc({
-                id: `deleted_sessions_${slug}`,
-                module: 'gestion-equipo',
-                category: 'team_sessions_deleted',
-                team,
-                items: deletedList,
-              });
-              pushed++;
-            }
-
-            if (sessionsRaw) {
-              const parsed = JSON.parse(sessionsRaw);
-              if (Array.isArray(parsed)) {
-                const canonicalTeamId = resolveCanonicalTeamId(team);
-                const pushSeen = new Map<string, number>();
-                const verifiedForTeam = parsed.filter((sess: any) => {
-                  if (!sess || sess.tipo === 'CalendarioMensual' || sess.unverifiedOrigin) return false;
-                  if (typeof sess.descripcion === 'string' && sess.descripcion.trim().startsWith('{')) return false;
-                  const sTeamId = extractRecordCanonicalTeamId(sess);
-                  if (sTeamId && sTeamId !== canonicalTeamId) return false;
-                  if (!isSessionAllowedForActiveTeamView(sess, canonicalTeamId)) return false;
-                  const sessDedup = getStrictFullSessionDeduplicationKey(sess, pushSeen);
-                  if (isSessionDeletedByTombstones(sess, deletedList, canonicalTeamId, sessDedup)) {
-                    return false;
-                  }
-                  return hasUserModifiedSessionContent(sess);
-                });
-                if (verifiedForTeam.length > 0 || deletedList.length > 0) {
-                  const lightSessions = verifiedForTeam.map((sess: any) => ({
-                    ...sess,
-                    teamId: canonicalTeamId,
-                    team,
-                    records: Array.isArray(sess?.records)
-                      ? sess.records.map((rec: any) => {
-                          if (!rec || typeof rec !== 'object') return rec;
-                          const { foto_url, ...rest } = rec;
-                          return typeof foto_url === 'string' && !foto_url.startsWith('data:')
-                            ? { ...rest, foto_url }
-                            : rest;
-                        })
-                      : [],
-                    archivos: Array.isArray(sess?.archivos)
-                      ? sess.archivos.map((f: any) => {
-                          if (!f || typeof f !== 'object') return f;
-                          const { dataUrl, ...rest } = f;
-                          return rest;
-                        })
-                      : [],
-                  }));
-                  await upsertClubSyncDoc({
-                    id: `sessions_${slug}`,
-                    module: 'gestion-equipo',
-                    category: 'team_sessions',
-                    team,
-                    items: lightSessions,
-                  });
-                  pushed++;
-                }
-              }
-            }
-          }
-
-          // --- Bidirectional reconciliation of Matches (/team_matches + localStorage + club_sync) ---
-          try {
-            const deletedMatchIds = getDeletedMatchIdsForTeam(team);
-            const localMatchesRaw = localStorage.getItem(`team_matches_${team}`);
-            const localMatches: any[] = localMatchesRaw ? JSON.parse(localMatchesRaw) : [];
-            const teamDbMatches = allDbMatches.filter(
-              (m) => (m.team || m.team_id) === team
-            );
-
-            let cloudMatches: any[] = [];
-            if (direction === 'pull' || direction === 'bidirectional') {
-              const fetched = await fetchTeamMatchesFromFirestore(team);
-              if (Array.isArray(fetched)) {
-                cloudMatches = fetched;
-                if (cloudMatches.length > 0) pulled++;
-              }
-            }
-
-            const mergedMatches = mergeMatchRecords(
-              cloudMatches,
-              mergeMatchRecords(
-                Array.isArray(localMatches) ? localMatches : [],
-                teamDbMatches,
-                deletedMatchIds
-              ),
-              deletedMatchIds
-            );
-
-            if (mergedMatches.length > 0 || localMatchesRaw !== null) {
-              localStorage.setItem(`team_matches_${team}`, JSON.stringify(mergedMatches));
-            }
-
-            if (direction === 'push' || direction === 'bidirectional') {
-              const matchesToPush = findMatchesNeedingCloudSync(mergedMatches, cloudMatches);
-              if (matchesToPush.length > 0) {
-                await upsertTeamMatchesToFirestore(matchesToPush, team);
-                pushed += matchesToPush.length;
-              }
-
-              if (mergedMatches.length > 0) {
-                await upsertClubSyncDoc({
-                  id: `matches_${slug}`,
-                  module: 'gestion-equipo',
-                  category: 'team_matches',
-                  team,
-                  items: mergedMatches,
-                });
-              }
-
-              if (deletedMatchIds.size > 0) {
-                await upsertClubSyncDoc({
-                  id: `deleted_matches_${slug}`,
-                  module: 'gestion-equipo',
-                  category: 'team_matches_deleted',
-                  team,
-                  items: Array.from(deletedMatchIds),
-                });
-              }
-            }
-          } catch (matchSyncErr) {
-            console.warn(`Match sync skipped for ${team}:`, matchSyncErr);
-          }
-
-          // --- Bidirectional reconciliation of Match Plans (/match_plans + localStorage + club_sync) ---
-          try {
-            const deletedPlanIds = getDeletedPlanIdsForTeam(team);
-            const localPlansRaw = localStorage.getItem(`team_gameplans_${team}`);
-            const localPlans: any[] = localPlansRaw ? JSON.parse(localPlansRaw) : [];
-            const teamDbPlans = allDbPlans
-              .filter((p) => p.team === team)
-              .map((item) => ({
-                id: item.id,
-                matchId: '',
-                rivalName: item.rival_name || item.rivalName,
-                fechaPartido: item.fecha_partido || item.fechaPartido,
-                sistema: item.sistema,
-                sistemaRival: item.sistema_rival || item.sistemaRival,
-                convocatoria: item.convocatoria || [],
-                objetivos_tacticos: item.objetivos_tacticos || '',
-                alineacion_propuesta: item.alineacion_propuesta || '',
-                puntos_fuertes_rival: item.puntos_fuertes_rival || '',
-                balon_parado: item.balon_parado || '',
-              }));
-
-            let cloudPlans: any[] = [];
-            if (direction === 'pull' || direction === 'bidirectional') {
-              const fetchedPlans = await fetchMatchPlansFromFirestore(team);
-              if (Array.isArray(fetchedPlans)) {
-                cloudPlans = fetchedPlans;
-                if (cloudPlans.length > 0) pulled++;
-              }
-            }
-
-            const mergedPlans = mergeMatchPlanRecords(
-              cloudPlans,
-              mergeMatchPlanRecords(
-                Array.isArray(localPlans) ? localPlans : [],
-                teamDbPlans,
-                deletedPlanIds
-              ),
-              deletedPlanIds
-            );
-
-            if (mergedPlans.length > 0 || localPlansRaw !== null) {
-              localStorage.setItem(`team_gameplans_${team}`, JSON.stringify(mergedPlans));
-            }
-
-            if (direction === 'push' || direction === 'bidirectional') {
-              const plansToPush = findPlansNeedingCloudSync(mergedPlans, cloudPlans);
-              if (plansToPush.length > 0) {
-                await upsertMatchPlansToFirestore(plansToPush, team);
-                pushed += plansToPush.length;
-              }
-
-              if (mergedPlans.length > 0) {
-                await upsertClubSyncDoc({
-                  id: `gameplans_${slug}`,
-                  module: 'gestion-equipo',
-                  category: 'team_gameplans',
-                  team,
-                  items: mergedPlans,
-                });
-              }
-
-              if (deletedPlanIds.size > 0) {
-                await upsertClubSyncDoc({
-                  id: `deleted_plans_${slug}`,
-                  module: 'gestion-equipo',
-                  category: 'team_plans_deleted',
-                  team,
-                  items: Array.from(deletedPlanIds),
-                });
-              }
-            }
-          } catch (planSyncErr) {
-            console.warn(`Match plan sync skipped for ${team}:`, planSyncErr);
+      if (
+        (direction === 'push' || direction === 'bidirectional') &&
+        allowedModules.includes('needs') &&
+        hasScope('needs')
+      ) {
+        const needsRaw = localStorage.getItem('ud_lapoveda_needs_backup');
+        if (needsRaw) {
+          if (
+            await upsertClubSyncDoc({
+              id: 'club_needs_master',
+              module: 'needs',
+              category: 'club_needs',
+              team: 'ALL',
+              items: JSON.parse(needsRaw),
+            })
+          ) {
+            pushed++;
           }
         }
       }
 
-      if ((direction === 'push' || direction === 'bidirectional') && allowedModules.includes('estadisticas-rivales')) {
+      const needsTeamLoop =
+        hasScope('rosters') || hasScope('sessions') || hasScope('matches') || hasScope('plans');
+
+      if (allowedModules.includes('gestion-equipo') && (hasScope('coaches') || needsTeamLoop)) {
+        if ((direction === 'push' || direction === 'bidirectional') && hasScope('coaches')) {
+          const coachesRaw = localStorage.getItem('ud_lapoveda_coaches_backup');
+          if (coachesRaw) {
+            if (
+              await upsertClubSyncDoc({
+                id: 'club_coaches_master',
+                module: 'gestion-equipo',
+                category: 'club_coaches',
+                team: 'ALL',
+                items: JSON.parse(coachesRaw),
+              })
+            ) {
+              pushed++;
+            }
+          }
+        }
+
+        if (needsTeamLoop) {
+          // Gather all teams from CLUB_TEAMS plus any custom team_matches_* keys in localStorage
+          const allTeamsSet = new Set<string>(CLUB_TEAMS);
+          if (typeof localStorage !== 'undefined') {
+            for (let i = 0; i < localStorage.length; i++) {
+              const k = localStorage.key(i);
+              if (k && k.startsWith('team_matches_') && !k.startsWith('team_matches_deleted_')) {
+                const tName = k.replace('team_matches_', '').trim();
+                if (tName) allTeamsSet.add(tName);
+              }
+            }
+          }
+          if (teamFilterSet) {
+            teamFilterSet.forEach((t) => allTeamsSet.add(t));
+          }
+
+          const targetTeams = teamFilterSet
+            ? Array.from(allTeamsSet).filter((t) => teamFilterSet.has(t))
+            : Array.from(allTeamsSet);
+
+          // Also read local table store for any matches/plans stored there only when needed
+          let allDbMatches: any[] = [];
+          let allDbPlans: any[] = [];
+          if (hasScope('matches')) {
+            try {
+              allDbMatches = await activeClubSyncDriver.fetchSupabaseTable('team_matches');
+            } catch {}
+          }
+          if (hasScope('plans')) {
+            try {
+              allDbPlans = await activeClubSyncDriver.fetchSupabaseTable('match_plans');
+            } catch {}
+          }
+
+          for (const team of targetTeams) {
+            const slug = sanitizeDocId(team.toLowerCase());
+
+            if (direction === 'push' || direction === 'bidirectional') {
+              if (hasScope('rosters')) {
+                const rosterRaw = localStorage.getItem(`team_roster_${team}`);
+                if (rosterRaw) {
+                  const parsed = JSON.parse(rosterRaw);
+                  if (Array.isArray(parsed) && parsed.length > 0) {
+                    const lightRoster = parsed.map((p: any) => {
+                      const { foto_url, ...rest } = p;
+                      return typeof foto_url === 'string' && !foto_url.startsWith('data:')
+                        ? { ...rest, foto_url }
+                        : rest;
+                    });
+                    if (
+                      await upsertClubSyncDoc({
+                        id: `roster_${slug}`,
+                        module: 'gestion-equipo',
+                        category: 'team_roster',
+                        team,
+                        items: lightRoster,
+                      })
+                    ) {
+                      pushed++;
+                    }
+                  }
+                }
+              }
+
+              if (hasScope('sessions')) {
+                const sessionsRaw = localStorage.getItem(`team_sessions_${team}`);
+                const deletedRaw = localStorage.getItem(`team_deleted_sessions_${team}`);
+                const deletedList: DeletedSessionTombstone[] = deletedRaw
+                  ? JSON.parse(deletedRaw)
+                  : [];
+
+                if (deletedList.length > 0) {
+                  if (
+                    await upsertClubSyncDoc({
+                      id: `deleted_sessions_${slug}`,
+                      module: 'gestion-equipo',
+                      category: 'team_sessions_deleted',
+                      team,
+                      items: deletedList,
+                    })
+                  ) {
+                    pushed++;
+                  }
+                }
+
+                if (sessionsRaw) {
+                  const parsed = JSON.parse(sessionsRaw);
+                  if (Array.isArray(parsed)) {
+                    const canonicalTeamId = resolveCanonicalTeamId(team);
+                    const pushSeen = new Map<string, number>();
+                    const verifiedForTeam = parsed.filter((sess: any) => {
+                      if (!sess || sess.tipo === 'CalendarioMensual' || sess.unverifiedOrigin) return false;
+                      if (typeof sess.descripcion === 'string' && sess.descripcion.trim().startsWith('{')) return false;
+                      const sTeamId = extractRecordCanonicalTeamId(sess);
+                      if (sTeamId && sTeamId !== canonicalTeamId) return false;
+                      if (!isSessionAllowedForActiveTeamView(sess, canonicalTeamId)) return false;
+                      const sessDedup = getStrictFullSessionDeduplicationKey(sess, pushSeen);
+                      if (isSessionDeletedByTombstones(sess, deletedList, canonicalTeamId, sessDedup)) {
+                        return false;
+                      }
+                      return hasUserModifiedSessionContent(sess);
+                    });
+                    if (verifiedForTeam.length > 0 || deletedList.length > 0) {
+                      const lightSessions = verifiedForTeam.map((sess: any) => ({
+                        ...sess,
+                        teamId: canonicalTeamId,
+                        team,
+                        records: Array.isArray(sess?.records)
+                          ? sess.records.map((rec: any) => {
+                              if (!rec || typeof rec !== 'object') return rec;
+                              const { foto_url, ...rest } = rec;
+                              return typeof foto_url === 'string' && !foto_url.startsWith('data:')
+                                ? { ...rest, foto_url }
+                                : rest;
+                            })
+                          : [],
+                        archivos: Array.isArray(sess?.archivos)
+                          ? sess.archivos.map((f: any) => {
+                              if (!f || typeof f !== 'object') return f;
+                              const { dataUrl, ...rest } = f;
+                              return rest;
+                            })
+                          : [],
+                      }));
+                      if (
+                        await upsertClubSyncDoc({
+                          id: `sessions_${slug}`,
+                          module: 'gestion-equipo',
+                          category: 'team_sessions',
+                          team,
+                          items: lightSessions,
+                        })
+                      ) {
+                        pushed++;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+
+            // --- Bidirectional reconciliation of Matches (/team_matches + localStorage + club_sync) ---
+            if (hasScope('matches')) {
+              try {
+                const deletedMatchIds = getDeletedMatchIdsForTeam(team);
+                const localMatchesRaw = localStorage.getItem(`team_matches_${team}`);
+                const localMatches: any[] = localMatchesRaw ? JSON.parse(localMatchesRaw) : [];
+                const teamDbMatches = allDbMatches.filter(
+                  (m) => (m.team || m.team_id) === team
+                );
+
+                let cloudMatches: any[] = [];
+                if (direction === 'pull' || direction === 'bidirectional') {
+                  const fetched = await activeClubSyncDriver.fetchTeamMatchesFromFirestore(team);
+                  if (Array.isArray(fetched)) {
+                    cloudMatches = fetched;
+                    if (cloudMatches.length > 0) pulled++;
+                  }
+                }
+
+                const mergedMatches = mergeMatchRecords(
+                  cloudMatches,
+                  mergeMatchRecords(
+                    Array.isArray(localMatches) ? localMatches : [],
+                    teamDbMatches,
+                    deletedMatchIds
+                  ),
+                  deletedMatchIds
+                );
+
+                if (mergedMatches.length > 0 || localMatchesRaw !== null) {
+                  localStorage.setItem(`team_matches_${team}`, JSON.stringify(mergedMatches));
+                }
+
+                if (direction === 'push' || direction === 'bidirectional') {
+                  const matchesToPush = findMatchesNeedingCloudSync(mergedMatches, cloudMatches);
+                  if (matchesToPush.length > 0) {
+                    await activeClubSyncDriver.upsertTeamMatchesToFirestore(matchesToPush, team);
+                    pushed += matchesToPush.length;
+                  }
+
+                  if (mergedMatches.length > 0) {
+                    if (
+                      await upsertClubSyncDoc({
+                        id: `matches_${slug}`,
+                        module: 'gestion-equipo',
+                        category: 'team_matches',
+                        team,
+                        items: mergedMatches,
+                      })
+                    ) {
+                      pushed++;
+                    }
+                  }
+
+                  if (deletedMatchIds.size > 0) {
+                    if (
+                      await upsertClubSyncDoc({
+                        id: `deleted_matches_${slug}`,
+                        module: 'gestion-equipo',
+                        category: 'team_matches_deleted',
+                        team,
+                        items: Array.from(deletedMatchIds),
+                      })
+                    ) {
+                      pushed++;
+                    }
+                  }
+                }
+              } catch (matchSyncErr) {
+                console.warn(`Match sync skipped for ${team}:`, matchSyncErr);
+              }
+            }
+
+            // --- Bidirectional reconciliation of Match Plans (/match_plans + localStorage + club_sync) ---
+            if (hasScope('plans')) {
+              try {
+                const deletedPlanIds = getDeletedPlanIdsForTeam(team);
+                const localPlansRaw = localStorage.getItem(`team_gameplans_${team}`);
+                const localPlans: any[] = localPlansRaw ? JSON.parse(localPlansRaw) : [];
+                const teamDbPlans = allDbPlans
+                  .filter((p) => p.team === team)
+                  .map((item) => ({
+                    id: item.id,
+                    matchId: '',
+                    rivalName: item.rival_name || item.rivalName,
+                    fechaPartido: item.fecha_partido || item.fechaPartido,
+                    sistema: item.sistema,
+                    sistemaRival: item.sistema_rival || item.sistemaRival,
+                    convocatoria: item.convocatoria || [],
+                    objetivos_tacticos: item.objetivos_tacticos || '',
+                    alineacion_propuesta: item.alineacion_propuesta || '',
+                    puntos_fuertes_rival: item.puntos_fuertes_rival || '',
+                    balon_parado: item.balon_parado || '',
+                  }));
+
+                let cloudPlans: any[] = [];
+                if (direction === 'pull' || direction === 'bidirectional') {
+                  const fetchedPlans = await activeClubSyncDriver.fetchMatchPlansFromFirestore(team);
+                  if (Array.isArray(fetchedPlans)) {
+                    cloudPlans = fetchedPlans;
+                    if (cloudPlans.length > 0) pulled++;
+                  }
+                }
+
+                const mergedPlans = mergeMatchPlanRecords(
+                  cloudPlans,
+                  mergeMatchPlanRecords(
+                    Array.isArray(localPlans) ? localPlans : [],
+                    teamDbPlans,
+                    deletedPlanIds
+                  ),
+                  deletedPlanIds
+                );
+
+                if (mergedPlans.length > 0 || localPlansRaw !== null) {
+                  localStorage.setItem(`team_gameplans_${team}`, JSON.stringify(mergedPlans));
+                }
+
+                if (direction === 'push' || direction === 'bidirectional') {
+                  const plansToPush = findPlansNeedingCloudSync(mergedPlans, cloudPlans);
+                  if (plansToPush.length > 0) {
+                    await activeClubSyncDriver.upsertMatchPlansToFirestore(plansToPush, team);
+                    pushed += plansToPush.length;
+                  }
+
+                  if (mergedPlans.length > 0) {
+                    if (
+                      await upsertClubSyncDoc({
+                        id: `gameplans_${slug}`,
+                        module: 'gestion-equipo',
+                        category: 'team_gameplans',
+                        team,
+                        items: mergedPlans,
+                      })
+                    ) {
+                      pushed++;
+                    }
+                  }
+
+                  if (deletedPlanIds.size > 0) {
+                    if (
+                      await upsertClubSyncDoc({
+                        id: `deleted_plans_${slug}`,
+                        module: 'gestion-equipo',
+                        category: 'team_plans_deleted',
+                        team,
+                        items: Array.from(deletedPlanIds),
+                      })
+                    ) {
+                      pushed++;
+                    }
+                  }
+                }
+              } catch (planSyncErr) {
+                console.warn(`Match plan sync skipped for ${team}:`, planSyncErr);
+              }
+            }
+          }
+        }
+      }
+
+      if (
+        (direction === 'push' || direction === 'bidirectional') &&
+        allowedModules.includes('estadisticas-rivales') &&
+        hasScope('competitions')
+      ) {
         const pushedComp = await pushTeamCompetitionsToCloudBestEffort();
         if (pushedComp) pushed++;
       }
@@ -1177,11 +1508,57 @@ export async function syncAllClubDataWithFirestore(options?: {
   }
 
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('lapoveda_matches_updated', { detail: { team: 'ALL' } }));
-    window.dispatchEvent(new CustomEvent('lapoveda_plans_updated', { detail: { team: 'ALL' } }));
+    if (hasScope('matches')) {
+      window.dispatchEvent(new CustomEvent('lapoveda_matches_updated', { detail: { team: 'ALL' } }));
+    }
+    if (hasScope('plans')) {
+      window.dispatchEvent(new CustomEvent('lapoveda_plans_updated', { detail: { team: 'ALL' } }));
+    }
   }
 
   return { pushed, pulled };
+}
+
+/**
+ * Synchronizes Scouting, Campograma, Needs, Team Rosters/Sessions, and RFFM Competition configs
+ * between local storage / local Supabase tables and Firestore (/club_sync) for Mac <-> iPad continuity.
+ * Includes single-flight deduplication for identical full syncs and sequential queuing to avoid races.
+ */
+export async function syncAllClubDataWithFirestore(
+  options?: ClubSyncOptions
+): Promise<{ pushed: number; pulled: number }> {
+  const direction = options?.direction || 'bidirectional';
+  const isCoalesceableFullSync =
+    (direction === 'bidirectional' || direction === 'pull') &&
+    (!options?.scopes || options.scopes.length === 0) &&
+    (!options?.teams || options.teams.length === 0);
+
+  if (isCoalesceableFullSync && inFlightFullSyncDirection === direction && inFlightFullSyncPromise) {
+    return inFlightFullSyncPromise;
+  }
+
+  const queued = syncSerialQueue.then(
+    () => runSyncAllClubDataInternal(options),
+    () => runSyncAllClubDataInternal(options)
+  );
+  syncSerialQueue = queued.then(
+    () => undefined,
+    () => undefined
+  );
+
+  if (isCoalesceableFullSync) {
+    const tracked = queued.finally(() => {
+      if (inFlightFullSyncPromise === tracked) {
+        inFlightFullSyncPromise = null;
+        inFlightFullSyncDirection = null;
+      }
+    });
+    inFlightFullSyncDirection = direction;
+    inFlightFullSyncPromise = tracked;
+    return tracked;
+  }
+
+  return queued;
 }
 
 function isDummyCompTeamEntry(r: any): boolean {
@@ -1213,11 +1590,36 @@ export function isConfiguredCompConfigEntry(cfg: any): boolean {
   return hasComp || hasRivals;
 }
 
-function sanitizeCompConfigEntry(cfg: any): any {
-  return {
-    ...cfg,
-    rivals: Array.isArray(cfg.rivals) ? cfg.rivals.filter((r: any) => !isDummyCompTeamEntry(r)) : [],
+function sanitizeCompConfigEntry(cfg: any, options?: { stripMatches?: boolean }): any {
+  const { matches, ...rest } = cfg || {};
+  const base: Record<string, any> = {
+    ...rest,
+    rivals: Array.isArray(cfg?.rivals) ? cfg.rivals.filter((r: any) => !isDummyCompTeamEntry(r)) : [],
   };
+  if (!options?.stripMatches && Array.isArray(matches)) {
+    base.matches = matches;
+  }
+  return base;
+}
+
+function isSameCompetitionScope(a: any, b: any): boolean {
+  return (
+    String(a?.competicionId || '').trim() === String(b?.competicionId || '').trim() &&
+    String(a?.grupoId || '').trim() === String(b?.grupoId || '').trim() &&
+    String(a?.temporadaId || '22').trim() === String(b?.temporadaId || '22').trim()
+  );
+}
+
+function mergeWinningCloudConfigPreservingMatches(cloudCfg: any, localCfg: any): any {
+  const cloudHasMatches = Array.isArray(cloudCfg?.matches) && cloudCfg.matches.length > 0;
+  const localHasMatches = Array.isArray(localCfg?.matches) && localCfg.matches.length > 0;
+  if (!cloudHasMatches && localHasMatches && isSameCompetitionScope(cloudCfg, localCfg)) {
+    return {
+      ...cloudCfg,
+      matches: localCfg.matches,
+    };
+  }
+  return cloudCfg;
 }
 
 export function mergeCompetitionConfigsMap(
@@ -1251,7 +1653,7 @@ export function mergeCompetitionConfigsMap(
     const localConfigured = isConfiguredCompConfigEntry(localCfg);
 
     if (cloudConfigured && !localConfigured) {
-      mergedMap[teamKey] = cloudCfg;
+      mergedMap[teamKey] = mergeWinningCloudConfigPreservingMatches(cloudCfg, localCfg);
       changed = true;
       continue;
     }
@@ -1269,13 +1671,13 @@ export function mergeCompetitionConfigsMap(
     );
 
     if (cloudTs > localTs) {
-      mergedMap[teamKey] = cloudCfg;
+      mergedMap[teamKey] = mergeWinningCloudConfigPreservingMatches(cloudCfg, localCfg);
       changed = true;
     } else if (cloudTs === localTs) {
       const cloudRivalsLen = Array.isArray(cloudCfg.rivals) ? cloudCfg.rivals.length : 0;
       const localRivalsLen = Array.isArray(localCfg.rivals) ? localCfg.rivals.length : 0;
       if (cloudRivalsLen > localRivalsLen) {
-        mergedMap[teamKey] = cloudCfg;
+        mergedMap[teamKey] = mergeWinningCloudConfigPreservingMatches(cloudCfg, localCfg);
         changed = true;
       }
     }
@@ -1291,7 +1693,8 @@ export function prepareCompetitionConfigsCloudPayload(
   for (const [teamKey, cfg] of Object.entries(rawMap || {})) {
     if (!cfg || typeof cfg !== 'object') continue;
     if (isLegacyG50PlaceholderEntry(teamKey, cfg)) continue;
-    const sanitized = sanitizeCompConfigEntry(cfg);
+    // Exclude heavy matches[] from Firestore master doc; calendars reconstruct locally from RFFM
+    const sanitized = sanitizeCompConfigEntry(cfg, { stripMatches: true });
     if (!isConfiguredCompConfigEntry(sanitized) && !sanitized.lastSync) continue;
     cleanMap[teamKey] = sanitized;
   }
@@ -1301,28 +1704,11 @@ export function prepareCompetitionConfigsCloudPayload(
     return cleanMap;
   }
 
-  // Strip non-essential display URLs/referee fields from match lists if total payload approaches Firestore's 1MB limit
+  // Fallback compaction if non-match payload ever approaches Firestore's 1MB limit
   const compactMap: Record<string, any> = {};
   for (const [teamKey, cfg] of Object.entries(cleanMap)) {
-    compactMap[teamKey] = {
-      ...cfg,
-      matches: Array.isArray(cfg.matches)
-        ? cfg.matches.map((m: any) => ({
-            id: m.id,
-            jornada: m.jornada,
-            fecha: m.fecha,
-            hora: m.hora,
-            campo: m.campo,
-            local: m.local,
-            visitante: m.visitante,
-            golesLocal: m.golesLocal,
-            golesVisitante: m.golesVisitante,
-            codacta: m.codacta,
-            actaUrl: m.actaUrl,
-            disputado: m.disputado,
-          }))
-        : [],
-    };
+    const { notes: _notes, ...rest } = cfg;
+    compactMap[teamKey] = rest;
   }
   return compactMap;
 }
@@ -1330,14 +1716,14 @@ export function prepareCompetitionConfigsCloudPayload(
 export async function pushTeamCompetitionsToCloudBestEffort(
   configsMap?: Record<string, any>
 ): Promise<boolean> {
-  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
-  const currentUser = auth.currentUser;
+  if (typeof localStorage === 'undefined') return false;
+  const currentUser = activeClubSyncDriver.getCurrentUser();
   if (!currentUser || !currentUser.emailVerified) return false;
 
   try {
     let hasAccess = isStrictAdminEmail(currentUser.email);
     if (!hasAccess && isStrictAlejandroEmail(currentUser.email)) {
-      const cfg = await getAlejandroAccessConfig();
+      const cfg = await activeClubSyncDriver.getAlejandroAccessConfig();
       hasAccess = Boolean(cfg.active && cfg.uid === currentUser.uid && cfg.allowedModules.includes('estadisticas-rivales'));
     }
     if (!hasAccess) return false;
@@ -1353,14 +1739,13 @@ export async function pushTeamCompetitionsToCloudBestEffort(
     const cleanMap = prepareCompetitionConfigsCloudPayload(rawMap);
     if (Object.keys(cleanMap).length === 0) return false;
 
-    await upsertClubSyncDoc({
+    return await upsertClubSyncDoc({
       id: 'competitions_config_master',
       module: 'estadisticas-rivales',
       category: 'competitions_config',
       team: 'ALL',
       items: cleanMap,
     });
-    return true;
   } catch (err) {
     console.warn('pushTeamCompetitionsToCloudBestEffort skipped:', err);
     return false;

@@ -238,7 +238,10 @@ export function getTeamCompetitionConfig(teamName: string): TeamCompetitionConfi
   return createDefaultConfigForTeam(teamName);
 }
 
-export function saveTeamCompetitionConfig(config: TeamCompetitionConfig): void {
+export function saveTeamCompetitionConfig(
+  config: TeamCompetitionConfig,
+  options?: { skipCloudPush?: boolean }
+): void {
   const all = getAllTeamCompetitionConfigs();
   all[config.teamName] = {
     ...config,
@@ -252,14 +255,16 @@ export function saveTeamCompetitionConfig(config: TeamCompetitionConfig): void {
     console.error('Error saving team competition config:', err);
   }
 
-  // Notify active listeners and persist immediately to Firestore if signed in
+  // Notify active listeners and persist immediately to Firestore if signed in (unless batched)
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(COMPETITION_UPDATED_EVENT, { 
       detail: { teamName: config.teamName } 
     }));
-    import('./clubAccessAndSync')
-      .then((m) => m.pushTeamCompetitionsToCloudBestEffort(all))
-      .catch(() => {});
+    if (!options?.skipCloudPush) {
+      import('./clubAccessAndSync')
+        .then((m) => m.pushTeamCompetitionsToCloudBestEffort(all))
+        .catch(() => {});
+    }
   }
 }
 

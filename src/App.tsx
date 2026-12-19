@@ -16,6 +16,7 @@ import {
   CLUB_MODULES,
   ClubModuleId,
   bindAndVerifyAlejandroUid,
+  clearClubSyncHashCache,
   ensureAlejandroAccessInitializedByAdmin,
   isRouteAllowedForUser,
   isStrictAdminEmail,
@@ -159,6 +160,7 @@ export default function App() {
   useEffect(() => {
     if (!user) {
       clearAllRffmPlayerStatsLocalCache();
+      clearClubSyncHashCache();
       return;
     }
     if (!isStrictAdminEmail(user.email) && !isStrictAlejandroEmail(user.email)) return;

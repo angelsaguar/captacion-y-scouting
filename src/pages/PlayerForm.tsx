@@ -778,8 +778,12 @@ export default function PlayerForm() {
       window.dispatchEvent(new CustomEvent('player-updated', { detail: finalPlayerRecord }));
       window.dispatchEvent(new Event('storage'));
 
-      // Push updated player, attributes, and roster data to Firestore cloud sync
-      syncAllClubDataWithFirestore({ direction: 'push' }).catch((err) => {
+      // Push updated player, attributes, and affected roster data to Firestore cloud sync
+      syncAllClubDataWithFirestore({
+        direction: 'push',
+        scopes: ['scouting', 'rosters'],
+        teams: [targetTeam],
+      }).catch((err) => {
         console.warn('Background Firestore sync after player update:', err);
       });
 

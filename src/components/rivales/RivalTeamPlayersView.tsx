@@ -14,6 +14,7 @@ import {
   PLAYER_STATS_UPDATED_EVENT,
   SyncActaProgressState,
   aggregateTeamPlayerStats,
+  createAutoSyncLifecycle,
   findMissingTeamMatches,
   getScopeParamsForTeam,
   getTeamMatchesWithCodacta,
@@ -172,9 +173,10 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
   const [syncProgress, setSyncProgress] = useState<SyncActaProgressState | null>(null);
   const [wasCancelled, setWasCancelled] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [skippedActas, setSkippedActas] = useState<SkippedActaItem[]>([]);
   const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
-  const autoAttemptedScopesRef = useRef<Set<string>>(new Set());
+  const autoSyncLifecycleRef = useRef(createAutoSyncLifecycle());
   const syncAbortControllerRef = useRef<AbortController | null>(null);
   const isSyncingRef = useRef(false);
   const activeSyncIdRef = useRef(0);
@@ -196,12 +198,10 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
 
   // Reset selected player, compare list & abort active download cleanly when team or competition scope changes
   useEffect(() => {
+    const nextScopeKey = teamCache?.scopeKey || '';
     activeSyncIdRef.current += 1;
     if (syncAbortControllerRef.current) {
-      // If an auto-sync was interrupted by switching away to another team, allow auto-sync to resume if user switches back
-      if (syncingScopeKeyRef.current && syncingScopeKeyRef.current !== (teamCache?.scopeKey || '')) {
-        autoAttemptedScopesRef.current.delete(syncingScopeKeyRef.current);
-      }
+      autoSyncLifecycleRef.current.abortOnScopeChange(nextScopeKey);
       syncAbortControllerRef.current.abort();
       syncAbortControllerRef.current = null;
     }
@@ -212,6 +212,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
     setSelectedActaCodacta('');
     setComparePlayerKeys([]);
     setSyncError(null);
+    setStorageWarning(null);
     setSyncProgress(null);
     setWasCancelled(false);
     setSkippedActas([]);
@@ -220,6 +221,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
   useEffect(() => {
     return () => {
       activeSyncIdRef.current += 1;
+      autoSyncLifecycleRef.current.abortOnUnmount();
       if (syncAbortControllerRef.current) {
         syncAbortControllerRef.current.abort();
         syncAbortControllerRef.current = null;
@@ -247,6 +249,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
 
   const handleCancelSyncActas = () => {
     activeSyncIdRef.current += 1;
+    autoSyncLifecycleRef.current.clearActiveAutoScope();
     if (syncAbortControllerRef.current) {
       syncAbortControllerRef.current.abort();
       syncAbortControllerRef.current = null;
@@ -274,6 +277,9 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
     const targetScopeKey = teamCache?.scopeKey || '';
     const targetTeamMatches = teamMatches;
     const targetTeamShortName = activeTeam.shortName;
+    if (!silent && targetScopeKey) {
+      autoSyncLifecycleRef.current.markManualAttempt(targetScopeKey);
+    }
     const isStillActive = () =>
       activeSyncIdRef.current === syncToken && currentScopeKeyRef.current === targetScopeKey;
 
@@ -301,6 +307,14 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
 
       setCacheVersion((v) => v + 1);
       setWasCancelled(result.cancelled);
+      if (!result.persistedToLocalStorage) {
+        setStorageWarning(
+          result.storageWarning ||
+            'Almacenamiento local del navegador lleno: los datos siguen disponibles en memoria en esta sesión, pero no persistirán al recargar.'
+        );
+      } else if (result.fetchedCount > 0 || result.alreadyCachedCount > 0) {
+        setStorageWarning(null);
+      }
 
       const enrichedSkipped = enrichSkippedActasWithMatches(
         result.skippedCodactas || [],
@@ -319,15 +333,25 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
       if (result.cancelled) {
         if (!silent) {
           toast.info(
-            `Descarga cancelada: ${result.fetchedCount} acta(s) nuevas guardadas y ${result.pendingCount} pendiente(s).`
+            result.persistedToLocalStorage
+              ? `Descarga cancelada: ${result.fetchedCount} acta(s) nuevas guardadas y ${result.pendingCount} pendiente(s).`
+              : `Descarga cancelada: ${result.fetchedCount} acta(s) cargadas solo en memoria (sin persistencia local) y ${result.pendingCount} pendiente(s).`
           );
         }
       } else if (!silent) {
         if (result.fetchedCount > 0 && enrichedSkipped.length === 0 && result.pendingCount === 0) {
-          toast.success(`Actas actualizadas para ${targetTeamShortName}: ${result.fetchedCount} procesadas.`);
+          if (result.persistedToLocalStorage) {
+            toast.success(`Actas actualizadas para ${targetTeamShortName}: ${result.fetchedCount} procesadas.`);
+          } else {
+            toast.warning(
+              `${targetTeamShortName}: ${result.fetchedCount} acta(s) cargadas en memoria para esta sesión (almacenamiento local lleno; no persistirán al recargar).`
+            );
+          }
         } else if (result.fetchedCount > 0 && (enrichedSkipped.length > 0 || result.pendingCount > 0)) {
           toast.warning(
-            `${targetTeamShortName}: ${result.fetchedCount} acta(s) guardadas, ${enrichedSkipped.length} fallidas y ${result.pendingCount} pendientes.`
+            `${targetTeamShortName}: ${result.fetchedCount} acta(s) ${
+              result.persistedToLocalStorage ? 'guardadas' : 'cargadas en memoria (sin persistencia local)'
+            }, ${enrichedSkipped.length} fallidas y ${result.pendingCount} pendientes.`
           );
         } else if (enrichedSkipped.length > 0 || result.pendingCount > 0) {
           toast.warning(`${enrichedSkipped.length || result.pendingCount} acta(s) no pudieron descargarse. Revisa el detalle inferior.`);
@@ -348,6 +372,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
       }
       if (syncingScopeKeyRef.current === targetScopeKey && activeSyncIdRef.current === syncToken) {
         syncingScopeKeyRef.current = '';
+        autoSyncLifecycleRef.current.clearActiveAutoScope(targetScopeKey);
         isSyncingRef.current = false;
       }
       if (isStillActive()) {
@@ -367,15 +392,18 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
     void handleSyncTeamActas(false, false, retryIds);
   };
 
-  // Carga bajo demanda automática al abrir un equipo que tenga codactas pendientes en caché
+  // Carga bajo demanda automática al abrir un equipo que tenga codactas pendientes en caché (segura bajo React StrictMode)
   useEffect(() => {
     if (!teamCache || !activeTeam) return;
-    if (teamMatches.length === 0 || missingMatches.length === 0) return;
-    if (isSyncingRef.current) return;
-    if (autoAttemptedScopesRef.current.has(teamCache.scopeKey)) return;
-
-    autoAttemptedScopesRef.current.add(teamCache.scopeKey);
-    void handleSyncTeamActas(false, true);
+    return autoSyncLifecycleRef.current.schedule({
+      scopeKey: teamCache.scopeKey,
+      hasMissingMatches: teamMatches.length > 0 && missingMatches.length > 0,
+      isSyncing: () => isSyncingRef.current,
+      getCurrentScopeKey: () => currentScopeKeyRef.current,
+      onStartAutoSync: () => {
+        void handleSyncTeamActas(false, true);
+      },
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [teamCache?.scopeKey, teamMatches.length, missingMatches.length]);
 
@@ -935,7 +963,34 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
         </div>
       </div>
 
-      {/* Sync / Missing Codactas / Incomplete Minutes Notices */}
+      {/* Sync / Storage Warning / Missing Codactas / Incomplete Minutes Notices */}
+      {storageWarning && (
+        <div
+          role="status"
+          className="bg-amber-950/35 border border-amber-500/45 rounded-2xl p-4 flex items-start justify-between gap-3 text-xs text-amber-100"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
+            <div>
+              <strong className="block text-amber-300">
+                Datos cargados solo en memoria (almacenamiento local lleno)
+              </strong>
+              <span className="text-amber-100/90">{storageWarning}</span>
+            </div>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => setStorageWarning(null)}
+            className="text-amber-300 hover:text-amber-100 hover:bg-amber-900/30 h-7 px-2 cursor-pointer"
+            aria-label="Cerrar aviso de almacenamiento"
+          >
+            <X className="w-3.5 h-3.5" />
+          </Button>
+        </div>
+      )}
+
       {syncError && (
         <div className="bg-rose-950/30 border border-rose-500/40 rounded-2xl p-4 flex items-start justify-between gap-3 text-xs text-rose-200">
           <div className="flex items-start gap-2.5">
@@ -1018,7 +1073,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
         </div>
       )}
 
-      {!isSyncingActas && !syncError && skippedActas.length === 0 && missingMatches.length > 0 && teamCache && (autoAttemptedScopesRef.current.has(teamCache.scopeKey) || wasCancelled) && (
+      {!isSyncingActas && !syncError && skippedActas.length === 0 && missingMatches.length > 0 && teamCache && (autoSyncLifecycleRef.current.hasAttempted(teamCache.scopeKey) || wasCancelled) && (
         <div className="bg-amber-950/25 border border-amber-500/35 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-amber-200">
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="w-4 h-4 text-amber-400 flex-shrink-0 mt-0.5" />
