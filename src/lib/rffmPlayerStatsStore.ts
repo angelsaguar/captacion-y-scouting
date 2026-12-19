@@ -258,8 +258,29 @@ export function matchesPlayerSearchQuery(
   return false;
 }
 
+function extractNumericParamFromCalendarUrl(
+  calendarUrl: string | undefined,
+  param: 'temporada' | 'competicion' | 'grupo'
+): string {
+  const raw = String(calendarUrl || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = new URL(raw);
+    const val = String(parsed.searchParams.get(param) || '').trim();
+    return /^\d{1,12}$/.test(val) ? val : '';
+  } catch {
+    const match = raw.match(new RegExp(`[?&]${param}=(\\d{1,12})(?:&|$)`, 'i'));
+    return match?.[1] || '';
+  }
+}
+
+function toSafeOptionalNumericId(val: string | undefined): string {
+  const s = String(val || '').trim();
+  return /^\d{1,12}$/.test(s) ? s : '';
+}
+
 export function resolveCanonicalRivalTeamKey(team: Pick<RivalTeam, 'id' | 'codequipo' | 'name' | 'shortName'>): string {
-  const code = String(team.codequipo || '').trim();
+  const code = String(team.codequipo ?? '').trim();
   if (code) return `cod_${code.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
   const norm = normalizeCompareStr(team.name || team.shortName || team.id).replace(/\s+/g, '_');
   return `name_${norm.slice(0, 60) || team.id}`;
@@ -277,10 +298,24 @@ export function getScopeParamsForTeam(
   config: TeamCompetitionConfig,
   team: RivalTeam
 ): RffmPlayerScopeParams {
+  const tempId =
+    toSafeOptionalNumericId(config.temporadaId) ||
+    extractNumericParamFromCalendarUrl(config.urlCalendario, 'temporada') ||
+    toSafeOptionalNumericId(config.temporada) ||
+    String(config.temporada || '22').trim();
+  const compId =
+    toSafeOptionalNumericId(config.competicionId) ||
+    extractNumericParamFromCalendarUrl(config.urlCalendario, 'competicion') ||
+    String(config.competicionId || 'default').trim();
+  const grpId =
+    toSafeOptionalNumericId(config.grupoId) ||
+    extractNumericParamFromCalendarUrl(config.urlCalendario, 'grupo') ||
+    String(config.grupoId || 'default').trim();
+
   return {
-    temporadaId: String(config.temporadaId || config.temporada || '22').trim(),
-    competicionId: String(config.competicionId || 'default').trim(),
-    grupoId: String(config.grupoId || 'default').trim(),
+    temporadaId: tempId,
+    competicionId: compId,
+    grupoId: grpId,
     canonicalTeamKey: resolveCanonicalRivalTeamKey(team),
   };
 }
@@ -364,7 +399,21 @@ export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): void {
   }
 }
 
+function stripCommonTeamPrefixes(normName: string): string {
+  return normName
+    .replace(/^(?:C D E|C D B|C D|S A D|A D|E F|C F|U D|R C D|CLUB|ASOCIACION)\s+/i, '')
+    .trim();
+}
+
 export function doesMatchBelongToTeam(match: MatchActaRecord, team: RivalTeam): boolean {
+  const teamCode = String(team.codequipo ?? '').trim();
+  const localCode = String(match.codEquipoLocal ?? '').trim();
+  const visitCode = String(match.codEquipoVisitante ?? '').trim();
+
+  if (teamCode && (localCode || visitCode)) {
+    return localCode === teamCode || visitCode === teamCode;
+  }
+
   const tFull = normalizeCompareStr(team.name);
   const tShort = normalizeCompareStr(team.shortName);
   const local = normalizeCompareStr(match.local);
@@ -372,11 +421,19 @@ export function doesMatchBelongToTeam(match: MatchActaRecord, team: RivalTeam): 
 
   const isTarget = (sideName: string) => {
     if (!sideName) return false;
-    if (tFull && (sideName === tFull || (tFull.length >= 6 && (sideName.includes(tFull) || tFull.includes(sideName))))) {
-      return true;
+    if (tFull) {
+      if (sideName === tFull) return true;
+      if (tFull.length >= 6 && (sideName.includes(tFull) || tFull.includes(sideName))) {
+        return true;
+      }
     }
-    if (tShort && tShort.length >= 5 && (sideName === tShort || sideName.includes(tShort))) {
-      return true;
+    if (tShort && tShort.length >= 5) {
+      if (sideName === tShort || stripCommonTeamPrefixes(sideName) === tShort) {
+        return true;
+      }
+      if (!tFull && sideName.includes(tShort)) {
+        return true;
+      }
     }
     return false;
   };
@@ -669,11 +726,11 @@ export async function syncTeamPlayerStatsOnDemand(params: {
         headers,
         signal: actaController.signal,
         body: JSON.stringify({
-          teamName: team.name,
-          teamCodequipo: team.codequipo || '',
-          temporadaId: scopeParams.temporadaId,
-          competicionId: scopeParams.competicionId,
-          grupoId: scopeParams.grupoId,
+          teamName: String(team.name || '').trim(),
+          teamCodequipo: String(team.codequipo ?? '').trim(),
+          temporadaId: toSafeOptionalNumericId(scopeParams.temporadaId),
+          competicionId: toSafeOptionalNumericId(scopeParams.competicionId),
+          grupoId: toSafeOptionalNumericId(scopeParams.grupoId),
           matchDurationMinutes: duration.totalMinutes,
           matches: [
             {

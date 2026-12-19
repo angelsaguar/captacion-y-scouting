@@ -19,7 +19,10 @@ import {
 import {
   aggregateTeamPlayerStats,
   buildRffmPlayerScopeKey,
+  doesMatchBelongToTeam,
   formatOfficialPlayerName,
+  getScopeParamsForTeam,
+  getTeamMatchesWithCodacta,
   groupStaleCompetitionConfigs,
   isSeniorCompetitionCategory,
   isValidSelectableRivalTeam,
@@ -930,3 +933,134 @@ test("matchesPlayerSearchQuery and sortAggregatedPlayers support full names, acc
   const sortedByName = sortAggregatedPlayers([pA, pB], "nombre", { useFullNames: true });
   assert.equal(sortedByName[0].codjugador, "2"); // "Ana Zapata" before "Zoe Alonso"
 });
+
+test("doesMatchBelongToTeam prioritizes codEquipoLocal/Visitante, avoids truncated shortName collisions, and recovers numeric scope from urlCalendario", async () => {
+  const madridC = {
+    id: "rffm-team-10698749",
+    codequipo: "10698749",
+    name: "MADRID C.F. FEMENINO 'C'",
+    shortName: "MADRID C.F. FEMENINO '",
+    crestUrl: "",
+  };
+  const madridB = {
+    id: "rffm-team-10698748",
+    codequipo: "10698748",
+    name: "MADRID C.F. FEMENINO 'B'",
+    shortName: "MADRID C.F. FEMENINO '",
+    crestUrl: "",
+  };
+  const colmenar = {
+    id: "rffm-team-225",
+    codequipo: "225",
+    name: "A.D. COLMENAR VIEJO 'A'",
+    shortName: "COLMENAR VIEJO 'A'",
+    crestUrl: "",
+  };
+
+  // Match belonging to Madrid CFF B must NOT match Madrid CFF C even with identical 22-char truncated shortName
+  const matchMadridB = {
+    jornada: 1,
+    fecha: "2026-09-14",
+    hora: "12:00",
+    campo: "Matapiñonera",
+    local: "MADRID C.F. FEMENINO 'B'",
+    visitante: "OTRO CLUB",
+    golesLocal: "2",
+    golesVisitante: "1",
+    disputado: true,
+    codacta: "5688001",
+    actaUrl: "",
+    codEquipoLocal: "10698748",
+    codEquipoVisitante: "99901",
+  };
+  assert.equal(doesMatchBelongToTeam(matchMadridB, madridB), true);
+  assert.equal(doesMatchBelongToTeam(matchMadridB, madridC), false);
+
+  // Even without codEquipoLocal/Visitante, tFull exists so truncated tShort must NOT cause false substring match
+  const matchMadridBNoCodes = { ...matchMadridB, codEquipoLocal: undefined, codEquipoVisitante: undefined };
+  assert.equal(doesMatchBelongToTeam(matchMadridBNoCodes, madridB), true);
+  assert.equal(doesMatchBelongToTeam(matchMadridBNoCodes, madridC), false);
+
+  // Match for Colmenar Viejo A matches cleanly by code and by stripped prefix shortName
+  const matchColmenar = {
+    jornada: 1,
+    fecha: "2026-09-14",
+    hora: "11:00",
+    campo: "Alberto Ruiz",
+    local: "A.D. COLMENAR VIEJO 'A'",
+    visitante: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+    golesLocal: "1",
+    golesVisitante: "2",
+    disputado: true,
+    codacta: "5688002",
+    actaUrl: "",
+    codEquipoLocal: "225",
+    codEquipoVisitante: "24214439",
+  };
+  assert.equal(doesMatchBelongToTeam(matchColmenar, colmenar), true);
+
+  // Recover numeric temporadaId / competicionId / grupoId from urlCalendario when missing or non-numeric
+  const incompleteConfig: TeamCompetitionConfig = {
+    teamName: "SENIOR FEMENINO",
+    categoryName: "TERCERA FEDERACION FEMENINA - GRUPO 7",
+    temporada: "2026-2027",
+    temporadaId: "",
+    competicionId: "",
+    grupoId: "",
+    federationName: "RFFM",
+    urlCalendario: "https://www.rffm.es/competicion/calendario?temporada=22&competicion=27786100&grupo=27786685",
+    urlClasificacion: "",
+    urlActas: "",
+    rivals: [colmenar],
+    matches: [matchColmenar],
+    jornadasDisputadas: [1],
+    lastSync: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  };
+
+  const scope = getScopeParamsForTeam(incompleteConfig, colmenar);
+  assert.equal(scope.temporadaId, "22");
+  assert.equal(scope.competicionId, "27786100");
+  assert.equal(scope.grupoId, "27786685");
+  assert.equal(scope.canonicalTeamKey, "cod_225");
+
+  const matched = getTeamMatchesWithCodacta(incompleteConfig, colmenar);
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].codacta, "5688002");
+
+  // Also test when urlCalendario has no query params and temporada="2026-2027": payload must omit non-numeric IDs instead of sending "2026-2027"/"default"
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as any).localStorage;
+  (globalThis as any).localStorage = {
+    get length() { return store.size; },
+    key: (i: number) => Array.from(store.keys())[i] ?? null,
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => { store.set(k, v); },
+    removeItem: (k: string) => { store.delete(k); },
+    clear: () => { store.clear(); },
+  };
+  try {
+    const bareConfig: TeamCompetitionConfig = {
+      ...incompleteConfig,
+      urlCalendario: "",
+    };
+    let capturedPayload: any = null;
+    await syncTeamPlayerStatsOnDemand({
+      config: bareConfig,
+      team: colmenar,
+      interActaDelayMs: 0,
+      getHeadersFn: async () => ({ Authorization: "Bearer test", "Content-Type": "application/json" }),
+      fetchFn: (async (_url: any, init: any) => {
+        capturedPayload = JSON.parse(String(init?.body || "{}"));
+        return new Response(JSON.stringify({ ok: true, extractedActas: [], skippedCodactas: [] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    assert.equal(capturedPayload.temporadaId, "");
+    assert.equal(capturedPayload.competicionId, "");
+    assert.equal(capturedPayload.grupoId, "");
+    assert.equal(capturedPayload.teamCodequipo, "225");
+  } finally {
+    (globalThis as any).localStorage = prevStorage;
+  }
+});
+

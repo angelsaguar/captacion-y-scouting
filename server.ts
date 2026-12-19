@@ -487,7 +487,7 @@ async function startServer() {
   // On-demand individual player statistics per team from official RFFM actas
   app.post(
     "/api/rffm/team-player-stats",
-    createRateLimiter(90),
+    createRateLimiter(240),
     requireClubAuth(["estadisticas-rivales", "gestion-equipo"]),
     async (req, res) => {
       try {

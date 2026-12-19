@@ -176,6 +176,11 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
   const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
   const autoAttemptedScopesRef = useRef<Set<string>>(new Set());
   const syncAbortControllerRef = useRef<AbortController | null>(null);
+  const isSyncingRef = useRef(false);
+  const activeSyncIdRef = useRef(0);
+  const currentScopeKeyRef = useRef<string>(teamCache?.scopeKey || '');
+  const syncingScopeKeyRef = useRef<string>('');
+  currentScopeKeyRef.current = teamCache?.scopeKey || '';
 
   // Filters & view state
   const [searchQuery, setSearchQuery] = useState('');
@@ -191,10 +196,18 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
 
   // Reset selected player, compare list & abort active download cleanly when team or competition scope changes
   useEffect(() => {
+    activeSyncIdRef.current += 1;
     if (syncAbortControllerRef.current) {
+      // If an auto-sync was interrupted by switching away to another team, allow auto-sync to resume if user switches back
+      if (syncingScopeKeyRef.current && syncingScopeKeyRef.current !== (teamCache?.scopeKey || '')) {
+        autoAttemptedScopesRef.current.delete(syncingScopeKeyRef.current);
+      }
       syncAbortControllerRef.current.abort();
       syncAbortControllerRef.current = null;
     }
+    syncingScopeKeyRef.current = '';
+    isSyncingRef.current = false;
+    setIsSyncingActas(false);
     setSelectedPlayerKey(null);
     setSelectedActaCodacta('');
     setComparePlayerKeys([]);
@@ -206,16 +219,22 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
 
   useEffect(() => {
     return () => {
+      activeSyncIdRef.current += 1;
       if (syncAbortControllerRef.current) {
         syncAbortControllerRef.current.abort();
         syncAbortControllerRef.current = null;
       }
+      syncingScopeKeyRef.current = '';
+      isSyncingRef.current = false;
     };
   }, []);
 
-  const enrichSkippedActas = (rawSkipped: Array<{ codacta: string; reason: string }>): SkippedActaItem[] => {
+  const enrichSkippedActasWithMatches = (
+    rawSkipped: Array<{ codacta: string; reason: string }>,
+    matchesSnapshot: typeof teamMatches
+  ): SkippedActaItem[] => {
     return rawSkipped.map((item) => {
-      const m = teamMatches.find((tm) => tm.codacta === item.codacta);
+      const m = matchesSnapshot.find((tm) => tm.codacta === item.codacta);
       return {
         codacta: item.codacta,
         reason: item.reason,
@@ -227,9 +246,15 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
   };
 
   const handleCancelSyncActas = () => {
+    activeSyncIdRef.current += 1;
     if (syncAbortControllerRef.current) {
       syncAbortControllerRef.current.abort();
+      syncAbortControllerRef.current = null;
     }
+    syncingScopeKeyRef.current = '';
+    isSyncingRef.current = false;
+    setIsSyncingActas(false);
+    setWasCancelled(true);
   };
 
   const handleSyncTeamActas = async (
@@ -237,7 +262,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
     silent = false,
     codactasFilter?: string[]
   ) => {
-    if (!activeTeam || isSyncingActas) return;
+    if (!activeTeam || isSyncingRef.current) return;
     if (teamMatches.length === 0) {
       if (!silent) {
         toast.info('Este equipo no tiene actas oficiales vinculadas en el calendario sincronizado.');
@@ -245,8 +270,17 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
       return;
     }
 
+    const syncToken = ++activeSyncIdRef.current;
+    const targetScopeKey = teamCache?.scopeKey || '';
+    const targetTeamMatches = teamMatches;
+    const targetTeamShortName = activeTeam.shortName;
+    const isStillActive = () =>
+      activeSyncIdRef.current === syncToken && currentScopeKeyRef.current === targetScopeKey;
+
     const controller = new AbortController();
     syncAbortControllerRef.current = controller;
+    syncingScopeKeyRef.current = targetScopeKey;
+    isSyncingRef.current = true;
     setIsSyncingActas(true);
     setSyncError(null);
     setWasCancelled(false);
@@ -259,12 +293,19 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
         forceAll,
         codactasFilter,
         signal: controller.signal,
-        onProgress: (prog) => setSyncProgress(prog),
+        onProgress: (prog) => {
+          if (isStillActive()) setSyncProgress(prog);
+        },
       });
+      if (!isStillActive()) return;
+
       setCacheVersion((v) => v + 1);
       setWasCancelled(result.cancelled);
 
-      const enrichedSkipped = enrichSkippedActas(result.skippedCodactas || []);
+      const enrichedSkipped = enrichSkippedActasWithMatches(
+        result.skippedCodactas || [],
+        targetTeamMatches
+      );
       if (codactasFilter && codactasFilter.length > 0) {
         const retriedSet = new Set(codactasFilter);
         setSkippedActas((prev) => {
@@ -283,18 +324,21 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
         }
       } else if (!silent) {
         if (result.fetchedCount > 0 && enrichedSkipped.length === 0 && result.pendingCount === 0) {
-          toast.success(`Actas actualizadas para ${activeTeam.shortName}: ${result.fetchedCount} procesadas.`);
+          toast.success(`Actas actualizadas para ${targetTeamShortName}: ${result.fetchedCount} procesadas.`);
         } else if (result.fetchedCount > 0 && (enrichedSkipped.length > 0 || result.pendingCount > 0)) {
           toast.warning(
-            `${activeTeam.shortName}: ${result.fetchedCount} acta(s) guardadas, ${enrichedSkipped.length} fallidas y ${result.pendingCount} pendientes.`
+            `${targetTeamShortName}: ${result.fetchedCount} acta(s) guardadas, ${enrichedSkipped.length} fallidas y ${result.pendingCount} pendientes.`
           );
         } else if (enrichedSkipped.length > 0 || result.pendingCount > 0) {
           toast.warning(`${enrichedSkipped.length || result.pendingCount} acta(s) no pudieron descargarse. Revisa el detalle inferior.`);
         } else {
-          toast.info(`Las ${result.alreadyCachedCount} actas de ${activeTeam.shortName} ya estaban al día.`);
+          toast.info(`Las ${result.alreadyCachedCount} actas de ${targetTeamShortName} ya estaban al día.`);
         }
       }
     } catch (err: any) {
+      if (controller.signal.aborted || err?.name === 'AbortError' || !isStillActive()) {
+        return;
+      }
       const msg = err?.message || 'No se pudieron descargar las actas oficiales del equipo.';
       setSyncError(msg);
       if (!silent) toast.error(msg);
@@ -302,7 +346,13 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
       if (syncAbortControllerRef.current === controller) {
         syncAbortControllerRef.current = null;
       }
-      setIsSyncingActas(false);
+      if (syncingScopeKeyRef.current === targetScopeKey && activeSyncIdRef.current === syncToken) {
+        syncingScopeKeyRef.current = '';
+        isSyncingRef.current = false;
+      }
+      if (isStillActive()) {
+        setIsSyncingActas(false);
+      }
     }
   };
 
@@ -321,6 +371,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
   useEffect(() => {
     if (!teamCache || !activeTeam) return;
     if (teamMatches.length === 0 || missingMatches.length === 0) return;
+    if (isSyncingRef.current) return;
     if (autoAttemptedScopesRef.current.has(teamCache.scopeKey)) return;
 
     autoAttemptedScopesRef.current.add(teamCache.scopeKey);
@@ -578,9 +629,13 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
                 <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
               )}
               <span>
-                {missingMatches.length > 0
-                  ? `Cargar ${missingMatches.length} actas`
-                  : 'Actualizar actas'}
+                {isSyncingActas
+                  ? syncProgress?.totalCount
+                    ? `Descargando (${syncProgress.completedCount}/${syncProgress.totalCount})...`
+                    : 'Descargando actas...'
+                  : missingMatches.length > 0
+                    ? `Cargar ${missingMatches.length} actas`
+                    : 'Actualizar actas'}
               </span>
             </Button>
 

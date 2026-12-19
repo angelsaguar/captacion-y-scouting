@@ -693,7 +693,7 @@ export async function extractCalendarData(input: {
   }
 
   const cleanMatches = allMatches.map(
-    ({ codEquipoLocal: _a, codEquipoVisitante: _b, _include: _c, ...rest }) => rest
+    ({ _include: _c, ...rest }) => rest
   );
 
   const jornadasDisputadas = Array.from(disputedSet).sort((a, b) => a - b);

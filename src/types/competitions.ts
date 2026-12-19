@@ -10,6 +10,8 @@ export interface MatchActaRecord {
   arbitro?: string;
   local: string;
   visitante: string;
+  codEquipoLocal?: string;
+  codEquipoVisitante?: string;
   escudoLocal?: string;
   escudoVisitante?: string;
   golesLocal?: string;

@@ -945,6 +945,8 @@ async function fetchRffmGameSingleAttempt(
         if (nextGame) {
           return { game: nextGame, buildId, retriable: false, failureReason: null, traces };
         }
+        // Si _next/data devuelve game: null, invalidar buildId cacheado por si RFFM rotó despliegue
+        cachedRffmBuildId = null;
         lastReason = "RFFM devolvió game: null en _next/data.";
       } else {
         traces.push({
@@ -1145,6 +1147,29 @@ export async function fetchRffmGameWithBudget(
 
   if (second.game) {
     return { game: second.game, failureReason: null, traces: allTraces };
+  }
+
+  if (second.retriable && deadlineMs - Date.now() > 4_000) {
+    const pause2Ms = Math.min(850, Math.max(0, deadlineMs - Date.now() - 3_000));
+    if (pause2Ms > 0) {
+      await sleep(pause2Ms);
+    }
+    if (deadlineMs - Date.now() > 1_200) {
+      const third = await runAttempt(codacta, deadlineMs, 4_500, 4_500, context);
+      allTraces.push(...(third.traces || []));
+      if (third.game) {
+        return { game: third.game, failureReason: null, traces: allTraces };
+      }
+      const finalThirdReason =
+        third.failureReason && first.failureReason && third.failureReason.startsWith("Timeout") && first.failureReason.startsWith("Timeout")
+          ? "Timeout esperando respuesta de RFFM en _next/data y HTML tras reintentos (límite estricto de 22 s)."
+          : third.failureReason || second.failureReason || first.failureReason || "No se pudo descargar el acta desde RFFM tras reintentos.";
+      return {
+        game: null,
+        failureReason: finalThirdReason,
+        traces: allTraces,
+      };
+    }
   }
 
   const finalReason =
