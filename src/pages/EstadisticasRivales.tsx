@@ -23,7 +23,14 @@ import {
   UserCheck
 } from 'lucide-react';
 import { CLUB_TEAMS } from '@/types';
-import { getTeamCompetitionConfig, getTeamRivals, hasConfiguredCompetition, COMPETITION_UPDATED_EVENT } from '@/lib/teamCompetitions';
+import {
+  getTeamCompetitionConfig,
+  getTeamRivals,
+  hasConfiguredCompetition,
+  hydrateCompetitionMatchesFromIndexedDb,
+  COMPETITION_UPDATED_EVENT,
+} from '@/lib/teamCompetitions';
+import { ensureTeamCompetitionMatchesLoaded } from '@/lib/rffmPlayerStatsStore';
 import { ACTAS_DATA_UPDATED } from '@/lib/actasArbitrales';
 import { computeLiveTeamCollectiveStats, syncTeamWithFederationFull } from '@/lib/liveRivalStats';
 import TeamCompetitionManagerModal from '@/components/competitions/TeamCompetitionManagerModal';
@@ -81,6 +88,19 @@ export default function EstadisticasRivales() {
       window.removeEventListener(ACTAS_DATA_UPDATED, handleCompUpdated);
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateCompetitionMatchesFromIndexedDb()
+      .then(() => {
+        if (cancelled) return false;
+        return ensureTeamCompetitionMatchesLoaded(selectedClubTeam);
+      })
+      .catch(() => false);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedClubTeam]);
 
   const currentConfig = useMemo(() => getTeamCompetitionConfig(selectedClubTeam), [selectedClubTeam, compVersion]);
   const currentRivals = useMemo(() => getTeamRivals(selectedClubTeam), [selectedClubTeam, compVersion]);

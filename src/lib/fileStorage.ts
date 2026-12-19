@@ -1,9 +1,15 @@
-// Robust file storage utility using IndexedDB for large session files (PDFs, diagrams, images, documents)
-// This avoids localStorage quota limits (which fail on >1-2MB files) and provides seamless offline/cloud durability.
+// Robust file & RFFM data storage utility using IndexedDB:
+// 1. ClubGestionFilesDB (v1): session_files (kept at v1 for backward compatibility with encryptedBackup.ts)
+// 2. ClubRffmStorageDB (v1): rffm_player_stats + competition_matches (avoids 5 MiB localStorage quota exhaustion)
 
 const DB_NAME = 'ClubGestionFilesDB';
 const DB_VERSION = 1;
 const STORE_NAME = 'session_files';
+
+export const RFFM_IDB_NAME = 'ClubRffmStorageDB';
+export const RFFM_IDB_VERSION = 1;
+export const RFFM_PLAYER_STATS_STORE = 'rffm_player_stats';
+export const COMPETITION_MATCHES_STORE = 'competition_matches';
 
 export interface StoredSessionFile {
   id: string;
@@ -13,6 +19,246 @@ export interface StoredSessionFile {
   dataUrl: string;
   sessionId?: string;
   createdAt: number;
+}
+
+export interface RffmIndexedDbDriver {
+  isAvailable: () => boolean;
+  get: <T = any>(storeName: string, key: string) => Promise<T | null>;
+  getAll: <T = any>(storeName: string) => Promise<T[]>;
+  put: <T = any>(storeName: string, record: T) => Promise<void>;
+  delete: (storeName: string, key: string) => Promise<void>;
+}
+
+let rffmDbPromise: Promise<IDBDatabase> | null = null;
+let rffmDbForceDisabled = false;
+
+export function resetRffmIndexedDbConnectionForTests(): void {
+  if (rffmDbPromise) {
+    rffmDbPromise
+      .then((db) => {
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors
+        }
+      })
+      .catch(() => {});
+  }
+  rffmDbPromise = null;
+  rffmDbForceDisabled = false;
+  activeRffmIdbDriver = defaultRffmIdbDriver;
+}
+
+function getNativeIndexedDb(): IDBFactory | null {
+  if (typeof window !== 'undefined' && window.indexedDB) {
+    return window.indexedDB;
+  }
+  if (typeof globalThis !== 'undefined' && (globalThis as any).indexedDB) {
+    return (globalThis as any).indexedDB as IDBFactory;
+  }
+  return null;
+}
+
+function openRffmDB(): Promise<IDBDatabase> {
+  if (rffmDbForceDisabled) {
+    return Promise.reject(new Error('IndexedDB disabled after open failure'));
+  }
+  if (rffmDbPromise) return rffmDbPromise;
+
+  const idbFactory = getNativeIndexedDb();
+  if (!idbFactory) {
+    return Promise.reject(new Error('IndexedDB not supported in this environment'));
+  }
+
+  rffmDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    try {
+      const request = idbFactory.open(RFFM_IDB_NAME, RFFM_IDB_VERSION);
+
+      request.onupgradeneeded = (event: any) => {
+        const db = event.target.result as IDBDatabase;
+        if (!db.objectStoreNames.contains(RFFM_PLAYER_STATS_STORE)) {
+          db.createObjectStore(RFFM_PLAYER_STATS_STORE, { keyPath: 'scopeKey' });
+        }
+        if (!db.objectStoreNames.contains(COMPETITION_MATCHES_STORE)) {
+          db.createObjectStore(COMPETITION_MATCHES_STORE, { keyPath: 'calendarScopeKey' });
+        }
+      };
+
+      request.onsuccess = (event: any) => {
+        const db = event.target.result as IDBDatabase;
+        // Safari/iPadOS & multi-tab safety: close cleanly if another tab upgrades version
+        db.onversionchange = () => {
+          try {
+            db.close();
+          } catch {
+            // Ignore close errors
+          }
+          rffmDbPromise = null;
+        };
+        db.onclose = () => {
+          rffmDbPromise = null;
+        };
+        resolve(db);
+      };
+
+      request.onblocked = () => {
+        rffmDbPromise = null;
+        reject(new Error('IndexedDB upgrade blocked by another open tab'));
+      };
+
+      request.onerror = (event: any) => {
+        rffmDbPromise = null;
+        reject(event?.target?.error || new Error('Failed to open RFFM IndexedDB'));
+      };
+    } catch (err) {
+      rffmDbPromise = null;
+      reject(err);
+    }
+  });
+
+  return rffmDbPromise;
+}
+
+const defaultRffmIdbDriver: RffmIndexedDbDriver = {
+  isAvailable: () => !rffmDbForceDisabled && getNativeIndexedDb() !== null,
+  get: async <T = any>(storeName: string, key: string): Promise<T | null> => {
+    const db = await openRffmDB();
+    return new Promise<T | null>((resolve, reject) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const req = store.get(key);
+        req.onsuccess = () => resolve((req.result as T) ?? null);
+        req.onerror = () => reject(req.error || new Error(`IndexedDB get failed on ${storeName}`));
+        tx.onabort = () => reject(tx.error || new Error(`IndexedDB transaction aborted on ${storeName}`));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  },
+  getAll: async <T = any>(storeName: string): Promise<T[]> => {
+    const db = await openRffmDB();
+    return new Promise<T[]>((resolve, reject) => {
+      try {
+        const tx = db.transaction(storeName, 'readonly');
+        const store = tx.objectStore(storeName);
+        const req = store.getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as T[]) : []);
+        req.onerror = () => reject(req.error || new Error(`IndexedDB getAll failed on ${storeName}`));
+        tx.onabort = () => reject(tx.error || new Error(`IndexedDB transaction aborted on ${storeName}`));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  },
+  put: async <T = any>(storeName: string, record: T): Promise<void> => {
+    // Clone synchronously before opening IDB transaction (critical for Safari/iPadOS auto-commit rules)
+    const cleanRecord = JSON.parse(JSON.stringify(record));
+    const db = await openRffmDB();
+    return new Promise<void>((resolve, reject) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        const req = store.put(cleanRecord);
+        let settled = false;
+        const fail = (err: any) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        };
+        tx.oncomplete = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        req.onerror = () => fail(req.error || new Error(`IndexedDB put failed on ${storeName}`));
+        tx.onerror = () => fail(tx.error || new Error(`IndexedDB write error on ${storeName}`));
+        tx.onabort = () => fail(tx.error || new Error(`IndexedDB write aborted on ${storeName}`));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  },
+  delete: async (storeName: string, key: string): Promise<void> => {
+    const db = await openRffmDB();
+    return new Promise<void>((resolve, reject) => {
+      try {
+        const tx = db.transaction(storeName, 'readwrite');
+        const store = tx.objectStore(storeName);
+        const req = store.delete(key);
+        let settled = false;
+        tx.oncomplete = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        req.onerror = () => {
+          if (!settled) {
+            settled = true;
+            reject(req.error || new Error(`IndexedDB delete failed on ${storeName}`));
+          }
+        };
+        tx.onabort = () => {
+          if (!settled) {
+            settled = true;
+            reject(tx.error || new Error(`IndexedDB delete aborted on ${storeName}`));
+          }
+        };
+      } catch (err) {
+        reject(err);
+      }
+    });
+  },
+};
+
+let activeRffmIdbDriver: RffmIndexedDbDriver = defaultRffmIdbDriver;
+
+export function setRffmIndexedDbDriverForTests(overrides?: Partial<RffmIndexedDbDriver> | null): void {
+  activeRffmIdbDriver = overrides
+    ? { ...defaultRffmIdbDriver, ...overrides }
+    : defaultRffmIdbDriver;
+}
+
+export function isRffmIndexedDbAvailable(): boolean {
+  try {
+    return activeRffmIdbDriver.isAvailable();
+  } catch {
+    return false;
+  }
+}
+
+export async function rffmIdbGet<T = any>(storeName: string, key: string): Promise<T | null> {
+  return activeRffmIdbDriver.get<T>(storeName, key);
+}
+
+export async function rffmIdbGetAll<T = any>(storeName: string): Promise<T[]> {
+  return activeRffmIdbDriver.getAll<T>(storeName);
+}
+
+export async function rffmIdbPutAndVerify<T = any>(
+  storeName: string,
+  key: string,
+  record: T,
+  verifyFn: (stored: T | null) => boolean
+): Promise<boolean> {
+  await activeRffmIdbDriver.put<T>(storeName, record);
+  const readBack = await activeRffmIdbDriver.get<T>(storeName, key);
+  if (!verifyFn(readBack)) {
+    throw new Error(`IndexedDB integrity verification failed on ${storeName}/${key}`);
+  }
+  return true;
+}
+
+export async function rffmIdbDelete(storeName: string, key: string): Promise<void> {
+  return activeRffmIdbDriver.delete(storeName, key);
+}
+
+export function markRffmIndexedDbTemporarilyUnavailable(): void {
+  rffmDbForceDisabled = true;
+  rffmDbPromise = null;
 }
 
 function openDB(): Promise<IDBDatabase> {

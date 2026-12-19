@@ -81,7 +81,13 @@ import RivalBadge from '@/components/partidos/RivalBadge';
 import RivalCrestsManagerModal from '@/components/partidos/RivalCrestsManagerModal';
 import { Shield, Upload, Globe } from 'lucide-react';
 import { RIVAL_TEAMS } from '@/data/rivalStatsData';
-import { getTeamCompetitionConfig, getTeamRivals, COMPETITION_UPDATED_EVENT } from '@/lib/teamCompetitions';
+import {
+  getTeamCompetitionConfig,
+  getTeamRivals,
+  hydrateCompetitionMatchesFromIndexedDb,
+  COMPETITION_UPDATED_EVENT,
+} from '@/lib/teamCompetitions';
+import { ensureTeamCompetitionMatchesLoaded } from '@/lib/rffmPlayerStatsStore';
 import TeamCompetitionManagerModal from '@/components/competitions/TeamCompetitionManagerModal';
 import { 
   getPlayerActaStats, 
@@ -233,6 +239,19 @@ export default function Partidos() {
       window.removeEventListener('lapoveda_matches_updated', handleGlobalMatchesUpdated);
     };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateCompetitionMatchesFromIndexedDb()
+      .then(() => {
+        if (cancelled) return false;
+        return ensureTeamCompetitionMatchesLoaded(selectedTeam);
+      })
+      .catch(() => false);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTeam]);
 
   const currentConfig = useMemo(() => getTeamCompetitionConfig(selectedTeam), [selectedTeam, compVersion]);
   const currentRivals = useMemo(() => getTeamRivals(selectedTeam), [selectedTeam, compVersion]);

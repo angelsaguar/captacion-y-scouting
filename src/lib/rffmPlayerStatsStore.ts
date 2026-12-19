@@ -13,12 +13,21 @@ import {
 } from '@/types/rffmPlayerStats';
 import {
   getAllTeamCompetitionConfigs,
+  hydrateCompetitionMatchesFromIndexedDb,
   isDummyRivalTeam,
+  persistCalendarMatchesToIndexedDb,
   saveTeamCompetitionConfig,
   COMPETITION_UPDATED_EVENT,
 } from './teamCompetitions';
 import { resolveCompetitionMatchDuration } from './matchDuration';
 import { getAuthBearerHeaders, pushTeamCompetitionsToCloudBestEffort } from './clubAccessAndSync';
+import {
+  isRffmIndexedDbAvailable,
+  RFFM_PLAYER_STATS_STORE,
+  rffmIdbDelete,
+  rffmIdbGetAll,
+  rffmIdbPutAndVerify,
+} from './fileStorage';
 
 export function isValidSelectableRivalTeam(team: Partial<RivalTeam> | null | undefined): boolean {
   return !isDummyRivalTeam(team);
@@ -33,18 +42,39 @@ const AUTO_CHECK_THROTTLE_MS = 15 * 60 * 1000;
 export const PLAYER_STATS_UPDATED_EVENT = 'rffm_player_stats_updated';
 
 const memoryCacheByScope = new Map<string, TeamPlayerStatsCache>();
+const verifiedPlayerStatsInIdb = new Set<string>();
 let lastSeenStorageRef: unknown = undefined;
+let playerStatsHydrationPromise: Promise<{ hydratedCount: number; migratedCount: number }> | null = null;
+let playerStatsHydrationAttempted = false;
+let playerStatsHydrationCompleted = false;
+const inFlightCalendarOnDemand = new Map<string, Promise<boolean>>();
 
 function syncMemorySessionWithStorage(): void {
   const currentStorage = typeof localStorage !== 'undefined' ? localStorage : null;
   if (lastSeenStorageRef !== currentStorage) {
     memoryCacheByScope.clear();
+    verifiedPlayerStatsInIdb.clear();
+    playerStatsHydrationPromise = null;
+    playerStatsHydrationAttempted = false;
+    playerStatsHydrationCompleted = false;
+    inFlightCalendarOnDemand.clear();
     lastSeenStorageRef = currentStorage;
   }
 }
 
+export function isRffmPlayerStatsHydrated(): boolean {
+  syncMemorySessionWithStorage();
+  if (!isRffmIndexedDbAvailable()) return true;
+  return playerStatsHydrationCompleted;
+}
+
 export function resetRffmPlayerStatsMemoryCacheForTests(): void {
   memoryCacheByScope.clear();
+  verifiedPlayerStatsInIdb.clear();
+  playerStatsHydrationPromise = null;
+  playerStatsHydrationAttempted = false;
+  playerStatsHydrationCompleted = false;
+  inFlightCalendarOnDemand.clear();
   lastSeenStorageRef = typeof localStorage !== 'undefined' ? localStorage : null;
 }
 
@@ -502,8 +532,213 @@ function collectOtherPlayerStatsKeys(activeStorageKey: string): Array<{ key: str
   return entries.sort((a, b) => a.updatedAtMs - b.updatedAtMs || a.key.localeCompare(b.key));
 }
 
+export function computePlayerStatsCacheChecksum(cache: TeamPlayerStatsCache): string {
+  const actas = cache?.actasByCodacta || {};
+  const keys = Object.keys(actas).sort();
+  let h = 0x811c9dc5;
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const a = actas[k];
+    const sig = `${k}|${a?.jornada ?? ''}|${a?.players?.length ?? 0}|${a?.teamIntegrityStatus ?? ''}`;
+    for (let j = 0; j < sig.length; j++) {
+      h ^= sig.charCodeAt(j);
+      h = Math.imul(h, 0x01000193);
+    }
+  }
+  return `${keys.length}_${(h >>> 0).toString(16)}`;
+}
+
+function isCacheFresher(candidate: TeamPlayerStatsCache, existing: TeamPlayerStatsCache | undefined): boolean {
+  if (!existing || !existing.actasByCodacta) return true;
+  const candCount = Object.keys(candidate.actasByCodacta || {}).length;
+  const exCount = Object.keys(existing.actasByCodacta || {}).length;
+  if (candCount > exCount) return true;
+  if (candCount < exCount) return false;
+  return (candidate.updatedAt || '') > (existing.updatedAt || '');
+}
+
+type StoredRffmPlayerStatsRecord = TeamPlayerStatsCache & { checksum?: string };
+
+function stripStoredChecksum(rec: StoredRffmPlayerStatsRecord): TeamPlayerStatsCache {
+  const { checksum: _omitted, ...clean } = rec;
+  return clean;
+}
+
+async function writeVerifiedPlayerStatsToIdb(cache: TeamPlayerStatsCache): Promise<boolean> {
+  if (!isRffmIndexedDbAvailable()) return false;
+  const expectedCount = Object.keys(cache.actasByCodacta || {}).length;
+  const expectedChecksum = computePlayerStatsCacheChecksum(cache);
+  const recordToStore: StoredRffmPlayerStatsRecord = {
+    ...stripStoredChecksum(cache as StoredRffmPlayerStatsRecord),
+    checksum: expectedChecksum,
+  };
+  await rffmIdbPutAndVerify<StoredRffmPlayerStatsRecord>(
+    RFFM_PLAYER_STATS_STORE,
+    cache.scopeKey,
+    recordToStore,
+    (stored) => {
+      if (!stored || stored.scopeKey !== cache.scopeKey || !stored.actasByCodacta) return false;
+      const storedCount = Object.keys(stored.actasByCodacta).length;
+      if (storedCount !== expectedCount) return false;
+      if (stored.checksum !== expectedChecksum) return false;
+      return computePlayerStatsCacheChecksum(stored) === expectedChecksum;
+    }
+  );
+  verifiedPlayerStatsInIdb.add(cache.scopeKey);
+  return true;
+}
+
+export async function hydrateRffmPlayerStatsFromIndexedDb(): Promise<{
+  hydratedCount: number;
+  migratedCount: number;
+}> {
+  syncMemorySessionWithStorage();
+  if (playerStatsHydrationPromise) return playerStatsHydrationPromise;
+  if (playerStatsHydrationCompleted) {
+    return { hydratedCount: 0, migratedCount: 0 };
+  }
+  playerStatsHydrationAttempted = true;
+
+  playerStatsHydrationPromise = (async () => {
+    let hydratedCount = 0;
+    let migratedCount = 0;
+    const idbRecords = new Map<string, TeamPlayerStatsCache>();
+
+    try {
+      if (isRffmIndexedDbAvailable()) {
+        try {
+          const storedList = await rffmIdbGetAll<StoredRffmPlayerStatsRecord>(RFFM_PLAYER_STATS_STORE);
+          for (const rec of storedList) {
+            if (
+              !rec ||
+              !rec.scopeKey ||
+              !rec.actasByCodacta ||
+              typeof rec.actasByCodacta !== 'object' ||
+              Array.isArray(rec.actasByCodacta)
+            ) {
+              continue;
+            }
+            const computedChecksum = computePlayerStatsCacheChecksum(rec);
+            const storedChecksum = typeof rec.checksum === 'string' ? rec.checksum.trim() : '';
+            if (storedChecksum && storedChecksum !== computedChecksum) {
+              console.warn(
+                `IndexedDB rffm_player_stats checksum mismatch for ${rec.scopeKey}. Skipping corrupted record.`
+              );
+              continue;
+            }
+
+            const cleanRec = stripStoredChecksum(rec);
+            idbRecords.set(cleanRec.scopeKey, cleanRec);
+            const inMem = memoryCacheByScope.get(cleanRec.scopeKey);
+            if (isCacheFresher(cleanRec, inMem)) {
+              memoryCacheByScope.set(cleanRec.scopeKey, cleanRec);
+              hydratedCount += 1;
+            }
+
+            if (storedChecksum) {
+              verifiedPlayerStatsInIdb.add(cleanRec.scopeKey);
+            } else {
+              // Legacy IDB record without checksum: preserve data and backfill checksum non-destructively
+              try {
+                await writeVerifiedPlayerStatsToIdb(cleanRec);
+              } catch (backfillErr) {
+                console.warn(
+                  `Could not backfill checksum for legacy rffm_player_stats ${cleanRec.scopeKey}:`,
+                  backfillErr
+                );
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('IndexedDB rffm_player_stats hydration skipped:', err);
+        }
+      }
+
+      // Non-destructive migration of legacy localStorage entries without deleting old keys
+      if (typeof localStorage !== 'undefined') {
+        try {
+          const legacyKeys: string[] = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(CACHE_KEY_PREFIX)) {
+              legacyKeys.push(k);
+            }
+          }
+          for (const key of legacyKeys) {
+            try {
+              const raw = localStorage.getItem(key);
+              if (!raw) continue;
+              const parsed = JSON.parse(raw) as StoredRffmPlayerStatsRecord;
+              if (!parsed || !parsed.scopeKey || !parsed.actasByCodacta || typeof parsed.actasByCodacta !== 'object') {
+                continue;
+              }
+              const cleanParsed = stripStoredChecksum(parsed);
+
+              const inMem = memoryCacheByScope.get(cleanParsed.scopeKey);
+              if (isCacheFresher(cleanParsed, inMem)) {
+                memoryCacheByScope.set(cleanParsed.scopeKey, cleanParsed);
+                hydratedCount += 1;
+              }
+
+              if (isRffmIndexedDbAvailable()) {
+                const idbEntry = idbRecords.get(cleanParsed.scopeKey);
+                if (isCacheFresher(cleanParsed, idbEntry)) {
+                  try {
+                    const ok = await writeVerifiedPlayerStatsToIdb(cleanParsed);
+                    if (ok) {
+                      idbRecords.set(cleanParsed.scopeKey, cleanParsed);
+                      migratedCount += 1;
+                    }
+                  } catch (migErr) {
+                    console.warn(`Non-destructive RFFM stats migration skipped for ${cleanParsed.scopeKey}:`, migErr);
+                  }
+                }
+              }
+            } catch {
+              // Skip malformed legacy entry
+            }
+          }
+        } catch {
+          // Ignore storage enumeration errors
+        }
+      }
+
+      if (hydratedCount > 0 && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent(PLAYER_STATS_UPDATED_EVENT, {
+            detail: { hydrated: true, hydratedCount, migratedCount },
+          })
+        );
+      }
+
+      return { hydratedCount, migratedCount };
+    } finally {
+      playerStatsHydrationCompleted = true;
+    }
+  })();
+
+  try {
+    return await playerStatsHydrationPromise;
+  } finally {
+    playerStatsHydrationPromise = null;
+  }
+}
+
 export function clearAllRffmPlayerStatsLocalCache(): void {
+  const knownScopes = Array.from(memoryCacheByScope.keys());
   memoryCacheByScope.clear();
+  verifiedPlayerStatsInIdb.clear();
+  playerStatsHydrationPromise = null;
+  playerStatsHydrationAttempted = false;
+  playerStatsHydrationCompleted = false;
+  inFlightCalendarOnDemand.clear();
+
+  if (isRffmIndexedDbAvailable() && knownScopes.length > 0) {
+    knownScopes.forEach((scopeKey) => {
+      void rffmIdbDelete(RFFM_PLAYER_STATS_STORE, scopeKey).catch(() => {});
+    });
+  }
+
   if (typeof localStorage === 'undefined') return;
   try {
     const keysToRemove: string[] = [];
@@ -525,6 +760,10 @@ export function loadTeamPlayerStatsCache(
   matchDurationMinutes: number
 ): TeamPlayerStatsCache {
   syncMemorySessionWithStorage();
+  if (isRffmIndexedDbAvailable() && !playerStatsHydrationAttempted) {
+    void hydrateRffmPlayerStatsFromIndexedDb();
+  }
+
   const scopeKey = buildRffmPlayerScopeKey(scopeParams);
   const storageKey = `${CACHE_KEY_PREFIX}${scopeKey}`;
   const mem = memoryCacheByScope.get(scopeKey);
@@ -550,6 +789,9 @@ export function loadTeamPlayerStatsCache(
             teamDisplayName: teamDisplayName || parsed.teamDisplayName,
           };
           memoryCacheByScope.set(scopeKey, hydrated);
+          if (isRffmIndexedDbAvailable() && !verifiedPlayerStatsInIdb.has(scopeKey)) {
+            void writeVerifiedPlayerStatsToIdb(hydrated).catch(() => {});
+          }
           return hydrated;
         }
       }
@@ -575,23 +817,19 @@ export function loadTeamPlayerStatsCache(
   };
 }
 
-export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): SaveTeamPlayerStatsCacheResult {
-  syncMemorySessionWithStorage();
-  memoryCacheByScope.set(cache.scopeKey, cache);
+function emitPlayerStatsUpdated(scopeKey: string, persisted: boolean, evictedKeys: string[]): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent(PLAYER_STATS_UPDATED_EVENT, {
+        detail: { scopeKey, persisted, evictedKeys },
+      })
+    );
+  }
+}
 
+function savePlayerStatsToLocalStorageWithEviction(cache: TeamPlayerStatsCache): SaveTeamPlayerStatsCacheResult {
   const storageKey = `${CACHE_KEY_PREFIX}${cache.scopeKey}`;
-  const emitUpdate = (persisted: boolean, evictedKeys: string[]) => {
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(
-        new CustomEvent(PLAYER_STATS_UPDATED_EVENT, {
-          detail: { scopeKey: cache.scopeKey, persisted, evictedKeys },
-        })
-      );
-    }
-  };
-
   if (typeof localStorage === 'undefined') {
-    emitUpdate(false, []);
     return {
       persisted: false,
       evictedKeys: [],
@@ -605,7 +843,6 @@ export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): SaveTeamP
   try {
     localStorage.setItem(storageKey, serialized);
     registerCacheKeyInIndex(storageKey);
-    emitUpdate(true, evictedKeys);
     return { persisted: true, evictedKeys, error: null };
   } catch (err) {
     if (isQuotaExceededError(err)) {
@@ -617,7 +854,6 @@ export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): SaveTeamP
           unregisterCacheKeysFromIndex([candidate.key]);
           localStorage.setItem(storageKey, serialized);
           registerCacheKeyInIndex(storageKey);
-          emitUpdate(true, evictedKeys);
           return { persisted: true, evictedKeys, error: null };
         } catch (retryErr) {
           if (!isQuotaExceededError(retryErr)) {
@@ -629,12 +865,53 @@ export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): SaveTeamP
     }
 
     console.warn('Error saving RFFM player stats cache:', err);
-    emitUpdate(false, evictedKeys);
     const reason = isQuotaExceededError(err)
       ? 'El almacenamiento local del navegador está lleno: los datos se mantienen en memoria durante esta sesión, pero no pudieron guardarse en disco.'
       : (err as Error)?.message || 'No se pudo persistir la caché en el almacenamiento local.';
     return { persisted: false, evictedKeys, error: reason };
   }
+}
+
+export function saveTeamPlayerStatsCache(cache: TeamPlayerStatsCache): SaveTeamPlayerStatsCacheResult {
+  syncMemorySessionWithStorage();
+  memoryCacheByScope.set(cache.scopeKey, cache);
+
+  if (isRffmIndexedDbAvailable()) {
+    emitPlayerStatsUpdated(cache.scopeKey, true, []);
+    writeVerifiedPlayerStatsToIdb(cache).catch((idbErr) => {
+      console.warn('IndexedDB rffm_player_stats write failed, trying localStorage fallback:', idbErr);
+      const fallbackRes = savePlayerStatsToLocalStorageWithEviction(cache);
+      if (!fallbackRes.persisted) {
+        emitPlayerStatsUpdated(cache.scopeKey, false, fallbackRes.evictedKeys);
+      }
+    });
+    return { persisted: true, evictedKeys: [], error: null };
+  }
+
+  const res = savePlayerStatsToLocalStorageWithEviction(cache);
+  emitPlayerStatsUpdated(cache.scopeKey, res.persisted, res.evictedKeys);
+  return res;
+}
+
+export async function saveTeamPlayerStatsCacheAsync(
+  cache: TeamPlayerStatsCache
+): Promise<SaveTeamPlayerStatsCacheResult> {
+  syncMemorySessionWithStorage();
+  memoryCacheByScope.set(cache.scopeKey, cache);
+
+  if (isRffmIndexedDbAvailable()) {
+    try {
+      await writeVerifiedPlayerStatsToIdb(cache);
+      emitPlayerStatsUpdated(cache.scopeKey, true, []);
+      return { persisted: true, evictedKeys: [], error: null };
+    } catch (idbErr) {
+      console.warn('IndexedDB rffm_player_stats async write failed, falling back to localStorage:', idbErr);
+    }
+  }
+
+  const res = savePlayerStatsToLocalStorageWithEviction(cache);
+  emitPlayerStatsUpdated(cache.scopeKey, res.persisted, res.evictedKeys);
+  return res;
 }
 
 function stripCommonTeamPrefixes(normName: string): string {
@@ -844,6 +1121,7 @@ export async function syncTeamPlayerStatsOnDemand(params: {
   } = params;
 
   const startedAllAt = Date.now();
+  await hydrateRffmPlayerStatsFromIndexedDb().catch(() => ({ hydratedCount: 0, migratedCount: 0 }));
   const duration = resolveCompetitionMatchDuration(config);
   const scopeParams = getScopeParamsForTeam(config, team);
   let workingCache = loadTeamPlayerStatsCache(scopeParams, team.name, duration.totalMinutes);
@@ -1029,7 +1307,7 @@ export async function syncTeamPlayerStatsOnDemand(params: {
             itemExtracted,
             duration.totalMinutes
           );
-          const saveResult = saveTeamPlayerStatsCache(workingCache);
+          const saveResult = await saveTeamPlayerStatsCacheAsync(workingCache);
           if (!saveResult.persisted) {
             persistedToLocalStorage = false;
             storageWarning =
@@ -1533,18 +1811,48 @@ function hasCloudRelevantCompetitionChanges(
  */
 export async function runWeeklyCompetitionSyncIfNeeded(options?: {
   force?: boolean;
+  includeMissingMatches?: boolean;
+  teamNames?: string[];
+  maxMissingGroups?: number;
 }): Promise<{ syncedGroups: number; updatedTeams: number; errors: string[] }> {
   const force = Boolean(options?.force);
-  if (inFlightWeeklySync) return inFlightWeeklySync;
+  const explicitTeams = Array.isArray(options?.teamNames) && options!.teamNames.length > 0
+    ? new Set(options!.teamNames)
+    : null;
+  const includeMissingMatches = Boolean(options?.includeMissingMatches);
+  const maxMissingGroups =
+    typeof options?.maxMissingGroups === 'number' ? Math.max(0, options.maxMissingGroups) : Infinity;
+
+  if (inFlightWeeklySync && !explicitTeams) return inFlightWeeklySync;
+
+  // Hydrate IndexedDB calendars into RAM first so local calendars are never misclassified as missing
+  await hydrateCompetitionMatchesFromIndexedDb().catch(() => {});
 
   const preloadedConfigs = getAllTeamCompetitionConfigs();
-  const hasConfiguredUnpopulatedTeam = Object.values(preloadedConfigs).some(
+  const scopedConfigs: Record<string, TeamCompetitionConfig> = explicitTeams
+    ? Object.fromEntries(Object.entries(preloadedConfigs).filter(([t]) => explicitTeams.has(t)))
+    : preloadedConfigs;
+
+  const hasConfiguredUnpopulatedTeam = Object.values(scopedConfigs).some(
     (cfg) =>
       Boolean(cfg?.urlCalendario && cfg?.competicionId && cfg?.grupoId) &&
       (!Array.isArray(cfg.rivals) || cfg.rivals.length === 0)
   );
+  const hasExplicitMissingMatchTarget =
+    includeMissingMatches &&
+    Object.values(scopedConfigs).some(
+      (cfg) =>
+        Boolean(cfg?.urlCalendario && cfg?.competicionId && cfg?.grupoId) &&
+        (!Array.isArray(cfg.matches) || cfg.matches.length === 0)
+    );
 
-  if (!force && !hasConfiguredUnpopulatedTeam && typeof localStorage !== 'undefined') {
+  if (
+    !force &&
+    !explicitTeams &&
+    !hasConfiguredUnpopulatedTeam &&
+    !hasExplicitMissingMatchTarget &&
+    typeof localStorage !== 'undefined'
+  ) {
     const lastAttemptStr = localStorage.getItem(WEEKLY_CHECK_TS_KEY);
     const lastAttempt = lastAttemptStr ? Number(lastAttemptStr) : 0;
     if (lastAttempt && Date.now() - lastAttempt < AUTO_CHECK_THROTTLE_MS) {
@@ -1552,18 +1860,38 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
     }
   }
 
-  inFlightWeeklySync = (async () => {
-    if (typeof localStorage !== 'undefined') {
+  const runTask = async (): Promise<{ syncedGroups: number; updatedTeams: number; errors: string[] }> => {
+    if (!explicitTeams && typeof localStorage !== 'undefined') {
       localStorage.setItem(WEEKLY_CHECK_TS_KEY, String(Date.now()));
     }
 
     const nowMs = Date.now();
     const allConfigs = getAllTeamCompetitionConfigs();
-    const groups = force
-      ? groupStaleCompetitionConfigs(allConfigs, nowMs, -1)
-      : groupStaleCompetitionConfigs(allConfigs, nowMs, WEEKLY_SYNC_MAX_AGE_MS, {
-          includeMissingMatches: true,
+    const targetConfigs: Record<string, TeamCompetitionConfig> = explicitTeams
+      ? Object.fromEntries(Object.entries(allConfigs).filter(([t]) => explicitTeams.has(t)))
+      : allConfigs;
+
+    let groups = force
+      ? groupStaleCompetitionConfigs(targetConfigs, nowMs, -1)
+      : groupStaleCompetitionConfigs(targetConfigs, nowMs, WEEKLY_SYNC_MAX_AGE_MS, {
+          includeMissingMatches,
         });
+
+    if (!force && includeMissingMatches && Number.isFinite(maxMissingGroups)) {
+      let missingOnlyCount = 0;
+      groups = groups.filter((grp) => {
+        const isAgeStale =
+          !grp.lastSync ||
+          Number.isNaN(Date.parse(grp.lastSync)) ||
+          nowMs - Date.parse(grp.lastSync) >= WEEKLY_SYNC_MAX_AGE_MS;
+        if (isAgeStale) return true;
+        if (missingOnlyCount < maxMissingGroups) {
+          missingOnlyCount += 1;
+          return true;
+        }
+        return false;
+      });
+    }
 
     if (groups.length === 0) {
       return { syncedGroups: 0, updatedTeams: 0, errors: [] };
@@ -1668,6 +1996,12 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
             candidateConfig.updatedAt = nowIso;
           }
 
+          if (isRffmIndexedDbAvailable()) {
+            await persistCalendarMatchesToIndexedDb(
+              candidateConfig,
+              candidateConfig.matches || []
+            ).catch(() => {});
+          }
           saveTeamCompetitionConfig(candidateConfig, { skipCloudPush: true });
           updatedTeams += 1;
         }
@@ -1693,11 +2027,58 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
     }
 
     return { syncedGroups, updatedTeams, errors };
-  })();
+  };
 
+  if (explicitTeams) {
+    return runTask();
+  }
+
+  inFlightWeeklySync = runTask();
   try {
     return await inFlightWeeklySync;
   } finally {
     inFlightWeeklySync = null;
   }
+}
+
+/**
+ * Carga bajo demanda el calendario (matches[]) de un único equipo si está configurado
+ * pero aún no existe ni en RAM ni en IndexedDB ni en localStorage.
+ * Evita reconstruir masivamente los 17 equipos al iniciar sesión.
+ */
+export async function ensureTeamCompetitionMatchesLoaded(teamName: string): Promise<boolean> {
+  syncMemorySessionWithStorage();
+  if (!teamName) return false;
+
+  await hydrateCompetitionMatchesFromIndexedDb().catch(() => {});
+  const cfg = getAllTeamCompetitionConfigs()[teamName];
+  if (!cfg || !cfg.urlCalendario || !cfg.competicionId || !cfg.grupoId) {
+    return false;
+  }
+  if (Array.isArray(cfg.matches) && cfg.matches.length > 0) {
+    return true;
+  }
+
+  const scopeKey = `${cfg.temporadaId || '22'}::${cfg.competicionId}::${cfg.grupoId}`;
+  const existing = inFlightCalendarOnDemand.get(scopeKey);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      const res = await runWeeklyCompetitionSyncIfNeeded({
+        teamNames: [teamName],
+        includeMissingMatches: true,
+        maxMissingGroups: 1,
+      });
+      const refreshed = getAllTeamCompetitionConfigs()[teamName];
+      return Boolean(refreshed && Array.isArray(refreshed.matches) && refreshed.matches.length > 0) || res.updatedTeams > 0;
+    } catch {
+      return false;
+    } finally {
+      inFlightCalendarOnDemand.delete(scopeKey);
+    }
+  })();
+
+  inFlightCalendarOnDemand.set(scopeKey, task);
+  return task;
 }

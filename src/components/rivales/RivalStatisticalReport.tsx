@@ -39,6 +39,7 @@ import { Button } from '@/components/ui/button';
 import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import {
   getScopeParamsForTeam,
+  hydrateRffmPlayerStatsFromIndexedDb,
   isSeniorCompetitionCategory,
   isValidSelectableRivalTeam,
   loadTeamPlayerStatsCache,
@@ -189,6 +190,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
   useEffect(() => {
     const onUpdated = () => setPlayerCacheVersion((v) => v + 1);
     window.addEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+    void hydrateRffmPlayerStatsFromIndexedDb().catch(() => {});
     return () => window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
   }, []);
 

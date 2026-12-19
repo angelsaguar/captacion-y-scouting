@@ -40,6 +40,14 @@ import {
   resolveCanonicalTeamId,
   runTrainingSessionsIsolationAuditAndMigration,
 } from './trainingIsolation';
+import {
+  buildCompetitionCalendarKey,
+  clearCalendarMatchesFromMemoryCache,
+  isCalendarKeyVerifiedInIndexedDb,
+  persistCalendarMatchesToIndexedDb,
+  setCalendarMatchesInMemoryCache,
+} from './teamCompetitions';
+import { isRffmIndexedDbAvailable } from './fileStorage';
 
 /**
  * Pure session merge & isolation filter for a target team:
@@ -567,7 +575,6 @@ export function isRouteAllowedForUser(
 }
 
 const CLUB_SYNC_HASH_STORAGE_KEY = 'afe_club_sync_hashes_v1';
-const WEEKLY_CHECK_TS_KEY = 'rffm_weekly_sync_last_check_ms_v1';
 const VOLATILE_SYNC_KEYS = new Set(['syncedAtMs', 'updatedAt', 'updated_at']);
 
 const syncedClubDocHashCache = new Map<string, string>();
@@ -1040,19 +1047,38 @@ async function runSyncAllClubDataInternal(
           const { mergedMap, changed } = mergeCompetitionConfigsMap(items as Record<string, any>, localMap, !localRaw);
 
           if (changed) {
-            localStorage.setItem(key, JSON.stringify(mergedMap));
-            const needsMatchHydration = Object.values(mergedMap).some(
-              (cfg: any) =>
-                Boolean(cfg?.urlCalendario && cfg?.competicionId && cfg?.grupoId) &&
-                (!Array.isArray(cfg.matches) || cfg.matches.length === 0)
-            );
-            if (needsMatchHydration) {
-              try {
-                localStorage.removeItem(WEEKLY_CHECK_TS_KEY);
-              } catch {
-                // Ignore storage errors
+            const storageMap: Record<string, any> = {};
+            const activeCalKeys = new Set<string>();
+            Object.values(mergedMap).forEach((cfg: any) => {
+              const k = buildCompetitionCalendarKey(cfg);
+              if (k) activeCalKeys.add(k);
+            });
+
+            Object.entries(mergedMap).forEach(([teamKey, cfg]: [string, any]) => {
+              const prevLocal = localMap?.[teamKey];
+              if (prevLocal && !isSameCompetitionScope(prevLocal, cfg)) {
+                const prevCalKey = buildCompetitionCalendarKey(prevLocal);
+                if (prevCalKey && !activeCalKeys.has(prevCalKey)) {
+                  clearCalendarMatchesFromMemoryCache(prevLocal);
+                }
               }
-            }
+
+              if (Array.isArray(cfg?.matches) && cfg.matches.length > 0) {
+                setCalendarMatchesInMemoryCache(cfg, cfg.matches);
+                if (isRffmIndexedDbAvailable()) {
+                  void persistCalendarMatchesToIndexedDb(cfg, cfg.matches).catch(() => {});
+                }
+              }
+
+              const calKey = buildCompetitionCalendarKey(cfg);
+              const stripMatchesForStorage =
+                isRffmIndexedDbAvailable() && Boolean(calKey && isCalendarKeyVerifiedInIndexedDb(calKey));
+              storageMap[teamKey] = sanitizeCompConfigEntry(cfg, {
+                stripMatches: stripMatchesForStorage,
+              });
+            });
+
+            localStorage.setItem(key, JSON.stringify(storageMap));
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent('club_competition_config_updated', { detail: { all: true } }));
             }

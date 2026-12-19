@@ -1,11 +1,329 @@
 import { CLUB_TEAMS } from '@/types';
 import { RIVAL_TEAMS } from '@/data/rivalStatsData';
 import { RivalTeam } from '@/types/rivals';
-import { TeamCompetitionConfig } from '@/types/competitions';
+import { MatchActaRecord, TeamCompetitionConfig } from '@/types/competitions';
 import { resolveCompetitionMatchDuration } from './matchDuration';
+import {
+  COMPETITION_MATCHES_STORE,
+  isRffmIndexedDbAvailable,
+  rffmIdbGet,
+  rffmIdbGetAll,
+  rffmIdbPutAndVerify,
+} from './fileStorage';
 
 const STORAGE_KEY = 'club_teams_competition_configs_v2';
 export const COMPETITION_UPDATED_EVENT = 'club_competition_config_updated';
+
+export interface StoredCompetitionMatchesRecord {
+  calendarScopeKey: string;
+  temporadaId: string;
+  competicionId: string;
+  grupoId: string;
+  matchCount: number;
+  checksum: string;
+  updatedAt: string;
+  matches: MatchActaRecord[];
+}
+
+const calendarMatchesMemoryCache = new Map<string, MatchActaRecord[]>();
+const verifiedCalendarKeysInIdb = new Set<string>();
+const verifiedCalendarChecksumsInIdb = new Map<string, string>();
+const latestSaveTokenByTeam = new Map<string, number>();
+let lastSeenCompStorageRef: unknown = undefined;
+let compHydrationPromise: Promise<{ hydratedCount: number; migratedCount: number }> | null = null;
+let compHydrationAttemptedForStorage = false;
+
+function syncCompMemoryWithStorage(): void {
+  const currentStorage = typeof localStorage !== 'undefined' ? localStorage : null;
+  if (lastSeenCompStorageRef !== currentStorage) {
+    calendarMatchesMemoryCache.clear();
+    verifiedCalendarKeysInIdb.clear();
+    verifiedCalendarChecksumsInIdb.clear();
+    latestSaveTokenByTeam.clear();
+    compHydrationPromise = null;
+    compHydrationAttemptedForStorage = false;
+    lastSeenCompStorageRef = currentStorage;
+  }
+}
+
+export function resetCompetitionMatchesMemoryCacheForTests(): void {
+  calendarMatchesMemoryCache.clear();
+  verifiedCalendarKeysInIdb.clear();
+  verifiedCalendarChecksumsInIdb.clear();
+  latestSaveTokenByTeam.clear();
+  compHydrationPromise = null;
+  compHydrationAttemptedForStorage = false;
+  lastSeenCompStorageRef = typeof localStorage !== 'undefined' ? localStorage : null;
+}
+
+export function buildCompetitionCalendarKey(
+  cfg?: Partial<Pick<TeamCompetitionConfig, 'temporadaId' | 'competicionId' | 'grupoId' | 'urlCalendario'>> | null
+): string {
+  if (!cfg) return '';
+  const compId = String(cfg.competicionId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+  const grupoId = String(cfg.grupoId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (!compId || !grupoId) return '';
+  const tempId = (String(cfg.temporadaId || '22').trim() || '22').replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `t${tempId}::c${compId}::g${grupoId}`;
+}
+
+export function computeCalendarMatchesChecksum(matches: MatchActaRecord[]): string {
+  const list = Array.isArray(matches) ? matches : [];
+  let h = 0x811c9dc5;
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i];
+    const sig = `${m?.jornada ?? ''}|${m?.codacta ?? ''}|${m?.local ?? ''}|${m?.visitante ?? ''}|${m?.golesLocal ?? ''}|${m?.golesVisitante ?? ''}|${m?.disputado ? 1 : 0}`;
+    for (let j = 0; j < sig.length; j++) {
+      h ^= sig.charCodeAt(j);
+      h = Math.imul(h, 0x01000193);
+    }
+  }
+  return `${list.length}_${(h >>> 0).toString(16)}`;
+}
+
+function dispatchCompetitionUpdatedEvent(detail: Record<string, any>): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(COMPETITION_UPDATED_EVENT, { detail }));
+  }
+}
+
+export async function persistCalendarMatchesToIndexedDb(
+  cfg: Pick<TeamCompetitionConfig, 'temporadaId' | 'competicionId' | 'grupoId' | 'urlCalendario' | 'updatedAt' | 'lastSync'>,
+  matches: MatchActaRecord[]
+): Promise<boolean> {
+  syncCompMemoryWithStorage();
+  const calendarKey = buildCompetitionCalendarKey(cfg);
+  if (!calendarKey) return false;
+
+  const cleanMatches = Array.isArray(matches) ? matches : [];
+  calendarMatchesMemoryCache.set(calendarKey, cleanMatches);
+
+  if (!isRffmIndexedDbAvailable()) {
+    return false;
+  }
+
+  const record: StoredCompetitionMatchesRecord = {
+    calendarScopeKey: calendarKey,
+    temporadaId: String(cfg.temporadaId || '22').trim() || '22',
+    competicionId: String(cfg.competicionId || '').trim(),
+    grupoId: String(cfg.grupoId || '').trim(),
+    matchCount: cleanMatches.length,
+    checksum: computeCalendarMatchesChecksum(cleanMatches),
+    updatedAt: cfg.updatedAt || cfg.lastSync || new Date().toISOString(),
+    matches: cleanMatches,
+  };
+
+  await rffmIdbPutAndVerify<StoredCompetitionMatchesRecord>(
+    COMPETITION_MATCHES_STORE,
+    calendarKey,
+    record,
+    (stored) =>
+      Boolean(
+        stored &&
+          stored.calendarScopeKey === calendarKey &&
+          stored.matchCount === record.matchCount &&
+          stored.checksum === record.checksum &&
+          Array.isArray(stored.matches) &&
+          stored.matches.length === record.matches.length
+      )
+  );
+
+  verifiedCalendarKeysInIdb.add(calendarKey);
+  verifiedCalendarChecksumsInIdb.set(calendarKey, record.checksum);
+  return true;
+}
+
+function compactVerifiedTeamMatchesInLocalStorage(
+  teamName: string,
+  expectedCalKey: string,
+  expectedChecksum: string
+): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const parsed: Record<string, any> = JSON.parse(raw);
+    const entry = parsed?.[teamName];
+    if (!entry || typeof entry !== 'object') return;
+    if (buildCompetitionCalendarKey(entry) !== expectedCalKey) return;
+    const currentMem = calendarMatchesMemoryCache.get(expectedCalKey);
+    if (currentMem && computeCalendarMatchesChecksum(currentMem) !== expectedChecksum) return;
+    if (Array.isArray(entry.matches) && computeCalendarMatchesChecksum(entry.matches) !== expectedChecksum) {
+      return;
+    }
+    parsed[teamName] = buildLightweightConfigForLocalStorage(entry as TeamCompetitionConfig, true);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+  } catch (err) {
+    console.warn('Could not compact verified calendar matches in localStorage:', err);
+  }
+}
+
+function writeMatchesFallbackToLocalStorage(teamName: string, matches: MatchActaRecord[]): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const parsed: Record<string, any> = raw ? JSON.parse(raw) : {};
+    if (parsed[teamName]) {
+      parsed[teamName] = {
+        ...parsed[teamName],
+        matches,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(parsed));
+    }
+  } catch (err) {
+    console.warn('Could not persist fallback calendar matches in localStorage:', err);
+  }
+}
+
+export function setCalendarMatchesInMemoryCache(
+  cfg: Pick<TeamCompetitionConfig, 'temporadaId' | 'competicionId' | 'grupoId' | 'urlCalendario'>,
+  matches: MatchActaRecord[]
+): void {
+  syncCompMemoryWithStorage();
+  const key = buildCompetitionCalendarKey(cfg);
+  if (!key) return;
+  calendarMatchesMemoryCache.set(key, Array.isArray(matches) ? matches : []);
+}
+
+export function clearCalendarMatchesFromMemoryCache(
+  cfg: Pick<TeamCompetitionConfig, 'temporadaId' | 'competicionId' | 'grupoId' | 'urlCalendario'>
+): void {
+  syncCompMemoryWithStorage();
+  const key = buildCompetitionCalendarKey(cfg);
+  if (!key) return;
+  calendarMatchesMemoryCache.delete(key);
+}
+
+export function hasLocalCalendarMatches(
+  cfg?: Partial<Pick<TeamCompetitionConfig, 'temporadaId' | 'competicionId' | 'grupoId' | 'urlCalendario' | 'matches'>> | null
+): boolean {
+  syncCompMemoryWithStorage();
+  if (!cfg) return false;
+  if (Array.isArray(cfg.matches) && cfg.matches.length > 0) return true;
+  const key = buildCompetitionCalendarKey(cfg);
+  if (!key) return false;
+  const cached = calendarMatchesMemoryCache.get(key);
+  return Array.isArray(cached) && cached.length > 0;
+}
+
+export async function hasLocalCalendarMatchesAsync(
+  cfg?: Partial<Pick<TeamCompetitionConfig, 'temporadaId' | 'competicionId' | 'grupoId' | 'urlCalendario' | 'matches'>> | null
+): Promise<boolean> {
+  if (hasLocalCalendarMatches(cfg)) return true;
+  const key = buildCompetitionCalendarKey(cfg);
+  if (!key || !isRffmIndexedDbAvailable()) return false;
+  try {
+    const rec = await rffmIdbGet<StoredCompetitionMatchesRecord>(COMPETITION_MATCHES_STORE, key);
+    if (rec && Array.isArray(rec.matches) && rec.matches.length > 0) {
+      calendarMatchesMemoryCache.set(key, rec.matches);
+      verifiedCalendarKeysInIdb.add(key);
+      verifiedCalendarChecksumsInIdb.set(key, rec.checksum || computeCalendarMatchesChecksum(rec.matches));
+      return true;
+    }
+  } catch {
+    // Ignore IDB read errors
+  }
+  return false;
+}
+
+export function isCalendarKeyVerifiedInIndexedDb(calendarKey: string): boolean {
+  syncCompMemoryWithStorage();
+  return Boolean(calendarKey && verifiedCalendarKeysInIdb.has(calendarKey));
+}
+
+export async function hydrateCompetitionMatchesFromIndexedDb(): Promise<{
+  hydratedCount: number;
+  migratedCount: number;
+}> {
+  syncCompMemoryWithStorage();
+  if (compHydrationPromise) return compHydrationPromise;
+  compHydrationAttemptedForStorage = true;
+
+  compHydrationPromise = (async () => {
+    let hydratedCount = 0;
+    let migratedCount = 0;
+
+    const idbByKey = new Map<string, StoredCompetitionMatchesRecord>();
+    if (isRffmIndexedDbAvailable()) {
+      try {
+        const allStored = await rffmIdbGetAll<StoredCompetitionMatchesRecord>(COMPETITION_MATCHES_STORE);
+        for (const rec of allStored) {
+          if (!rec || !rec.calendarScopeKey || !Array.isArray(rec.matches)) continue;
+          const expectedChecksum = computeCalendarMatchesChecksum(rec.matches);
+          if (rec.checksum && rec.checksum !== expectedChecksum) continue;
+          idbByKey.set(rec.calendarScopeKey, rec);
+          verifiedCalendarKeysInIdb.add(rec.calendarScopeKey);
+          verifiedCalendarChecksumsInIdb.set(rec.calendarScopeKey, expectedChecksum);
+          const inMem = calendarMatchesMemoryCache.get(rec.calendarScopeKey);
+          if (!inMem || rec.matches.length > inMem.length) {
+            calendarMatchesMemoryCache.set(rec.calendarScopeKey, rec.matches);
+            hydratedCount += 1;
+          }
+        }
+      } catch (err) {
+        console.warn('IndexedDB competition_matches hydration skipped:', err);
+      }
+    }
+
+    // Non-destructive migration of any legacy matches[] still residing inside localStorage
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Record<string, any>;
+          if (parsed && typeof parsed === 'object') {
+            for (const cfg of Object.values(parsed)) {
+              if (!cfg || typeof cfg !== 'object') continue;
+              const legacyMatches = Array.isArray(cfg.matches) ? (cfg.matches as MatchActaRecord[]) : [];
+              if (legacyMatches.length === 0) continue;
+              const calendarKey = buildCompetitionCalendarKey(cfg);
+              if (!calendarKey) continue;
+
+              const currentMem = calendarMatchesMemoryCache.get(calendarKey);
+              if (!currentMem || legacyMatches.length > currentMem.length) {
+                calendarMatchesMemoryCache.set(calendarKey, legacyMatches);
+                hydratedCount += 1;
+              }
+
+              const existingIdb = idbByKey.get(calendarKey);
+              const legacyChecksum = computeCalendarMatchesChecksum(legacyMatches);
+              const needsMigration =
+                !existingIdb ||
+                legacyMatches.length > existingIdb.matches.length ||
+                (legacyMatches.length === existingIdb.matches.length &&
+                  existingIdb.checksum !== legacyChecksum);
+
+              if (needsMigration && isRffmIndexedDbAvailable()) {
+                try {
+                  const ok = await persistCalendarMatchesToIndexedDb(cfg, legacyMatches);
+                  if (ok) {
+                    migratedCount += 1;
+                  }
+                } catch (migErr) {
+                  console.warn(`Non-destructive calendar migration skipped for ${calendarKey}:`, migErr);
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed legacy storage
+      }
+    }
+
+    if (hydratedCount > 0) {
+      dispatchCompetitionUpdatedEvent({ hydrated: true, all: true });
+    }
+
+    return { hydratedCount, migratedCount };
+  })();
+
+  try {
+    return await compHydrationPromise;
+  } finally {
+    compHydrationPromise = null;
+  }
+}
 
 export function isDummyRivalTeam(team: Partial<RivalTeam> | null | undefined): boolean {
   if (!team) return true;
@@ -172,6 +490,11 @@ export function createDefaultConfigForTeam(teamName: string): TeamCompetitionCon
 }
 
 export function getAllTeamCompetitionConfigs(): Record<string, TeamCompetitionConfig> {
+  syncCompMemoryWithStorage();
+  if (isRffmIndexedDbAvailable() && !compHydrationAttemptedForStorage) {
+    void hydrateCompetitionMatchesFromIndexedDb();
+  }
+
   const result: Record<string, TeamCompetitionConfig> = {};
   
   // Initialize clean isolated defaults for every team in CLUB_TEAMS
@@ -180,7 +503,7 @@ export function getAllTeamCompetitionConfigs(): Record<string, TeamCompetitionCo
   });
 
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
     if (raw) {
       const parsed = JSON.parse(raw);
       Object.keys(parsed).forEach(team => {
@@ -227,6 +550,25 @@ export function getAllTeamCompetitionConfigs(): Record<string, TeamCompetitionCo
     console.error('Error reading team competition configs:', err);
   }
 
+  // Hydrate matches[] synchronously from RAM cache (populated by IndexedDB) or legacy localStorage fallback
+  Object.keys(result).forEach((team) => {
+    const cfg = result[team];
+    const calKey = buildCompetitionCalendarKey(cfg);
+    if (calKey && calendarMatchesMemoryCache.has(calKey)) {
+      result[team] = {
+        ...cfg,
+        matches: calendarMatchesMemoryCache.get(calKey)!,
+      };
+    } else if (Array.isArray(cfg.matches) && cfg.matches.length > 0 && calKey) {
+      calendarMatchesMemoryCache.set(calKey, cfg.matches);
+    } else if (!Array.isArray(cfg.matches)) {
+      result[team] = {
+        ...cfg,
+        matches: [],
+      };
+    }
+  });
+
   return result;
 }
 
@@ -238,31 +580,137 @@ export function getTeamCompetitionConfig(teamName: string): TeamCompetitionConfi
   return createDefaultConfigForTeam(teamName);
 }
 
+function buildLightweightConfigForLocalStorage(
+  cfg: TeamCompetitionConfig,
+  stripMatches: boolean
+): TeamCompetitionConfig {
+  const cleanedRivals = (cfg.rivals || []).filter((r) => !isDummyRivalTeam(r));
+  if (stripMatches) {
+    const { matches: _omitted, ...rest } = cfg;
+    return {
+      ...rest,
+      rivals: cleanedRivals,
+    };
+  }
+  return {
+    ...cfg,
+    rivals: cleanedRivals,
+  };
+}
+
 export function saveTeamCompetitionConfig(
   config: TeamCompetitionConfig,
   options?: { skipCloudPush?: boolean }
 ): void {
-  const all = getAllTeamCompetitionConfigs();
-  all[config.teamName] = {
+  syncCompMemoryWithStorage();
+  const prevAll = getAllTeamCompetitionConfigs();
+  const prevTeam = prevAll[config.teamName];
+  const prevCalKey = prevTeam ? buildCompetitionCalendarKey(prevTeam) : '';
+  const nextMatches = Array.isArray(config.matches) ? config.matches : [];
+  const updatedIso = new Date().toISOString();
+
+  const updatedTeamFull: TeamCompetitionConfig = {
     ...config,
     rivals: (config.rivals || []).filter((r) => !isDummyRivalTeam(r)),
-    updatedAt: new Date().toISOString()
+    matches: nextMatches,
+    updatedAt: updatedIso,
   };
 
+  const nextCalKey = buildCompetitionCalendarKey(updatedTeamFull);
+  const nextChecksum = computeCalendarMatchesChecksum(nextMatches);
+  const saveToken = (latestSaveTokenByTeam.get(config.teamName) || 0) + 1;
+  latestSaveTokenByTeam.set(config.teamName, saveToken);
+
+  if (prevCalKey && prevCalKey !== nextCalKey) {
+    // Scope changed for this team; avoid stale cache if no other team uses prevCalKey
+    const usedByOther = Object.entries(prevAll).some(
+      ([t, c]) => t !== config.teamName && buildCompetitionCalendarKey(c) === prevCalKey
+    );
+    if (!usedByOther) {
+      calendarMatchesMemoryCache.delete(prevCalKey);
+      verifiedCalendarKeysInIdb.delete(prevCalKey);
+      verifiedCalendarChecksumsInIdb.delete(prevCalKey);
+    }
+  }
+  if (nextCalKey) {
+    calendarMatchesMemoryCache.set(nextCalKey, nextMatches);
+  }
+
+  const useIndexedDb = isRffmIndexedDbAvailable() && Boolean(nextCalKey);
+  const alreadyVerifiedSameChecksum = Boolean(
+    useIndexedDb && verifiedCalendarChecksumsInIdb.get(nextCalKey) === nextChecksum
+  );
+  const fullMemorySnapshot: Record<string, TeamCompetitionConfig> = {
+    ...prevAll,
+    [config.teamName]: updatedTeamFull,
+  };
+
+  // Build localStorage payload: only strip matches[] after IndexedDB readback verification has confirmed
+  // the exact checksum of these matches, preventing any data-loss race window while IDB write is in flight.
+  const storagePayload: Record<string, TeamCompetitionConfig> = {};
+  let rawExisting: Record<string, any> = {};
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
-  } catch (err) {
-    console.error('Error saving team competition config:', err);
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
+    rawExisting = raw ? JSON.parse(raw) : {};
+  } catch {
+    rawExisting = {};
+  }
+
+  Object.entries(fullMemorySnapshot).forEach(([team, cfg]) => {
+    const k = buildCompetitionCalendarKey(cfg);
+    if (team === config.teamName) {
+      storagePayload[team] = buildLightweightConfigForLocalStorage(cfg, alreadyVerifiedSameChecksum);
+    } else if (rawExisting[team] || hasConfiguredCompetition(cfg) || cfg.lastSync) {
+      const cfgChecksum = computeCalendarMatchesChecksum(cfg.matches || []);
+      const stripThisTeam =
+        isRffmIndexedDbAvailable() && Boolean(k && verifiedCalendarChecksumsInIdb.get(k) === cfgChecksum);
+      storagePayload[team] = buildLightweightConfigForLocalStorage(cfg, stripThisTeam);
+    }
+  });
+
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(storagePayload));
+    } catch (err) {
+      if (useIndexedDb && !alreadyVerifiedSameChecksum) {
+        try {
+          const fallbackPayload: Record<string, TeamCompetitionConfig> = {
+            ...storagePayload,
+            [config.teamName]: buildLightweightConfigForLocalStorage(updatedTeamFull, true),
+          };
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(fallbackPayload));
+        } catch (fallbackErr) {
+          console.error('Error saving team competition config:', fallbackErr);
+        }
+      } else {
+        console.error('Error saving team competition config:', err);
+      }
+    }
+  }
+
+  if (useIndexedDb && !alreadyVerifiedSameChecksum) {
+    persistCalendarMatchesToIndexedDb(updatedTeamFull, nextMatches)
+      .then((ok) => {
+        if (ok) {
+          if (latestSaveTokenByTeam.get(config.teamName) === saveToken) {
+            compactVerifiedTeamMatchesInLocalStorage(config.teamName, nextCalKey, nextChecksum);
+          }
+        } else {
+          writeMatchesFallbackToLocalStorage(config.teamName, nextMatches);
+        }
+      })
+      .catch((idbErr) => {
+        console.warn('IndexedDB competition_matches write failed, falling back to localStorage:', idbErr);
+        writeMatchesFallbackToLocalStorage(config.teamName, nextMatches);
+      });
   }
 
   // Notify active listeners and persist immediately to Firestore if signed in (unless batched)
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(COMPETITION_UPDATED_EVENT, { 
-      detail: { teamName: config.teamName } 
-    }));
+    dispatchCompetitionUpdatedEvent({ teamName: config.teamName });
     if (!options?.skipCloudPush) {
       import('./clubAccessAndSync')
-        .then((m) => m.pushTeamCompetitionsToCloudBestEffort(all))
+        .then((m) => m.pushTeamCompetitionsToCloudBestEffort(fullMemorySnapshot))
         .catch(() => {});
     }
   }
@@ -385,6 +833,9 @@ export async function extractAndSyncFromCalendarUrl(
     updatedAt: new Date().toISOString()
   };
 
+  if (isRffmIndexedDbAvailable()) {
+    await persistCalendarMatchesToIndexedDb(updated, updated.matches || []).catch(() => false);
+  }
   saveTeamCompetitionConfig(updated);
   return updated;
 }

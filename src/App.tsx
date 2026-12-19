@@ -26,8 +26,10 @@ import {
 } from '@/lib/clubAccessAndSync';
 import {
   clearAllRffmPlayerStatsLocalCache,
+  hydrateRffmPlayerStatsFromIndexedDb,
   runWeeklyCompetitionSyncIfNeeded,
 } from '@/lib/rffmPlayerStatsStore';
+import { hydrateCompetitionMatchesFromIndexedDb } from '@/lib/teamCompetitions';
 import Layout from '@/components/layout/Layout';
 import Login from '@/pages/Login';
 import Register from '@/pages/Register';
@@ -158,6 +160,7 @@ export default function App() {
 
   // PII Protection & Cross-Device Sync: Only load player rosters and sync after verified login
   useEffect(() => {
+    if (loading) return;
     if (!user) {
       clearAllRffmPlayerStatsLocalCache();
       clearClubSyncHashCache();
@@ -165,14 +168,24 @@ export default function App() {
     }
     if (!isStrictAdminEmail(user.email) && !isStrictAlejandroEmail(user.email)) return;
 
+    let cancelled = false;
     syncJugadorasToDatabaseAndLocalStorage();
     migrateAllStoredMatches();
-    syncAllClubDataWithFirestore({ direction: 'bidirectional' })
+
+    Promise.all([
+      hydrateCompetitionMatchesFromIndexedDb().catch(() => ({ hydratedCount: 0, migratedCount: 0 })),
+      hydrateRffmPlayerStatsFromIndexedDb().catch(() => ({ hydratedCount: 0, migratedCount: 0 })),
+    ])
       .then(() => {
+        if (cancelled) return;
+        return syncAllClubDataWithFirestore({ direction: 'bidirectional' });
+      })
+      .then(() => {
+        if (cancelled) return;
         const canAccessRivals =
           user.role === 'admin' || (user.allowedModules || []).includes('estadisticas-rivales');
         if (canAccessRivals) {
-          runWeeklyCompetitionSyncIfNeeded().catch((err) => {
+          runWeeklyCompetitionSyncIfNeeded({ includeMissingMatches: false }).catch((err) => {
             console.warn('Weekly RFFM competition sync notice:', err);
           });
         }
@@ -180,7 +193,11 @@ export default function App() {
       .catch((err) => {
         console.warn('Background Firestore club sync notice:', err);
       });
-  }, [user?.id, user?.email, user?.role, (user?.allowedModules || []).join(',')]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, user?.id, user?.email, user?.role, (user?.allowedModules || []).join(',')]);
 
   if (loading) {
     return (

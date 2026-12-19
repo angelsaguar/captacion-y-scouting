@@ -45,10 +45,12 @@ import { RIVAL_TEAMS } from '@/data/rivalStatsData';
 import {
   getTeamCompetitionConfig,
   getTeamRivals,
+  hydrateCompetitionMatchesFromIndexedDb,
   isInfantilGrupo50Team,
   readScopedTechnicalReport,
   COMPETITION_UPDATED_EVENT,
 } from '@/lib/teamCompetitions';
+import { ensureTeamCompetitionMatchesLoaded } from '@/lib/rffmPlayerStatsStore';
 import TeamCompetitionManagerModal from '@/components/competitions/TeamCompetitionManagerModal';
 import { 
   getPlayerActaStats, 
@@ -124,6 +126,19 @@ export default function PlanPartido() {
     window.addEventListener(COMPETITION_UPDATED_EVENT, handleCompUpdated);
     return () => window.removeEventListener(COMPETITION_UPDATED_EVENT, handleCompUpdated);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void hydrateCompetitionMatchesFromIndexedDb()
+      .then(() => {
+        if (cancelled) return false;
+        return ensureTeamCompetitionMatchesLoaded(selectedTeam);
+      })
+      .catch(() => false);
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTeam]);
 
   const currentConfig = useMemo(() => getTeamCompetitionConfig(selectedTeam), [selectedTeam, compVersion]);
   const currentRivals = useMemo(() => getTeamRivals(selectedTeam), [selectedTeam, compVersion]);

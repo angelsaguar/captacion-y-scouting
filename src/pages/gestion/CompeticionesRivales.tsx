@@ -35,8 +35,10 @@ import {
   getAllTeamCompetitionConfigs,
   createDefaultConfigForTeam,
   extractAndSyncFromCalendarUrl,
+  hydrateCompetitionMatchesFromIndexedDb,
   COMPETITION_UPDATED_EVENT
 } from '@/lib/teamCompetitions';
+import { ensureTeamCompetitionMatchesLoaded } from '@/lib/rffmPlayerStatsStore';
 import { syncTeamActasFromFederation } from '@/lib/actasArbitrales';
 import {
   OFFICIAL_MATCH_DURATION_OPTIONS,
@@ -79,6 +81,17 @@ export default function CompeticionesRivales() {
     setCalendarInput(currentCfg.urlCalendario || '');
     setShowAddRival(false);
     setShowBulkPaste(false);
+
+    let cancelled = false;
+    void hydrateCompetitionMatchesFromIndexedDb()
+      .then(() => {
+        if (cancelled) return false;
+        return ensureTeamCompetitionMatchesLoaded(selectedTeam);
+      })
+      .catch(() => false);
+    return () => {
+      cancelled = true;
+    };
   }, [selectedTeam]);
 
   useEffect(() => {
@@ -112,7 +125,9 @@ export default function CompeticionesRivales() {
       setConfig(updated);
       setAllConfigs(getAllTeamCompetitionConfigs());
       // Best-effort sync of detailed actas (cards, goals, sanctions, minutes) for Estadísticas/Partidos/Rivales
-      await syncTeamActasFromFederation(selectedTeam, calendarInput.trim()).catch((e) => {
+      await syncTeamActasFromFederation(selectedTeam, calendarInput.trim(), {
+        competitionConfig: updated,
+      }).catch((e) => {
         console.warn('Actas detailed sync skipped/partial:', e);
       });
       toast.success(

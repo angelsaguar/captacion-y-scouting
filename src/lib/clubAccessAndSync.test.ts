@@ -43,11 +43,13 @@ import {
 import {
   getAllTeamCompetitionConfigs,
   getTeamCompetitionConfig,
+  resetCompetitionMatchesMemoryCacheForTests,
   saveTeamCompetitionConfig,
   SENIOR_FEMENINO_DEFAULT_URL,
 } from './teamCompetitions';
 import {
   groupStaleCompetitionConfigs,
+  resetRffmPlayerStatsMemoryCacheForTests,
   runWeeklyCompetitionSyncIfNeeded,
 } from './rffmPlayerStatsStore';
 import { TeamCompetitionConfig } from '@/types/competitions';
@@ -104,11 +106,15 @@ function createInMemoryFirestoreDriver(initialDocs: Record<string, any> = {}) {
 
 beforeEach(() => {
   memoryStore.clear();
+  resetCompetitionMatchesMemoryCacheForTests();
+  resetRffmPlayerStatsMemoryCacheForTests();
   resetClubSyncRuntimeStateForTests();
   globalThis.fetch = originalFetch;
 });
 
 afterEach(() => {
+  resetCompetitionMatchesMemoryCacheForTests();
+  resetRffmPlayerStatsMemoryCacheForTests();
   resetClubSyncRuntimeStateForTests();
   globalThis.fetch = originalFetch;
 });
@@ -471,6 +477,8 @@ test('runWeeklyCompetitionSyncIfNeeded uploads competitions_config_master at mos
   // Now simulate a fresh device pulling competitions_config_master (fresh lastSync, NO matches[])
   const cloudSnapshot = new Map(tracker.cloudDocs.entries());
   memoryStore.clear();
+  resetCompetitionMatchesMemoryCacheForTests();
+  resetRffmPlayerStatsMemoryCacheForTests();
   clearClubSyncHashCache();
   tracker.writes.length = 0;
 
@@ -519,8 +527,13 @@ test('runWeeklyCompetitionSyncIfNeeded uploads competitions_config_master at mos
     3
   );
 
-  // Hydration runs RFFM fetch to rebuild matches[] locally, and writes 0 Firestore docs!
-  const hydrateRes = await runWeeklyCompetitionSyncIfNeeded();
+  // Default login check (includeMissingMatches: false) performs 0 RFFM fetches and 0 Firestore writes!
+  const defaultLoginRes = await runWeeklyCompetitionSyncIfNeeded();
+  assert.equal(defaultLoginRes.updatedTeams, 0);
+  assert.equal(tracker.writes.length, 0);
+
+  // Explicit on-demand hydration runs RFFM fetch to rebuild matches[] locally, and writes 0 Firestore docs!
+  const hydrateRes = await runWeeklyCompetitionSyncIfNeeded({ includeMissingMatches: true });
   assert.equal(hydrateRes.updatedTeams, 3);
   assert.equal(
     tracker.writes.length,

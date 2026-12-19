@@ -6,6 +6,10 @@ import {
   ActaCardRecord, 
   ActaGoalRecord 
 } from '@/types/actas';
+import {
+  getTeamCompetitionConfig,
+  hydrateCompetitionMatchesFromIndexedDb,
+} from './teamCompetitions';
 
 export const ACTAS_DATA_UPDATED = 'team_actas_data_updated';
 const STORAGE_PREFIX = 'team_actas_database_v1_';
@@ -657,9 +661,7 @@ export function getTeamActasData(
   let cfg: TeamActasScopeHint | null = expectedScope || null;
   if (!cfg) {
     try {
-      const compRaw = localStorage.getItem('club_teams_competition_configs_v2');
-      const compAll = compRaw ? JSON.parse(compRaw) : null;
-      cfg = compAll?.[teamName] || null;
+      cfg = getTeamCompetitionConfig(teamName);
     } catch {
       cfg = null;
     }
@@ -822,9 +824,8 @@ export async function syncTeamActasFromFederation(
   let cfg: TeamActasScopeHint | null = options?.competitionConfig || null;
   if (!cfg) {
     try {
-      const compRaw = localStorage.getItem('club_teams_competition_configs_v2');
-      const compAll = compRaw ? JSON.parse(compRaw) : null;
-      cfg = compAll?.[teamName] || null;
+      await hydrateCompetitionMatchesFromIndexedDb().catch(() => {});
+      cfg = getTeamCompetitionConfig(teamName);
     } catch {
       cfg = null;
     }

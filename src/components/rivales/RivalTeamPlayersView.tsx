@@ -18,6 +18,8 @@ import {
   findMissingTeamMatches,
   getScopeParamsForTeam,
   getTeamMatchesWithCodacta,
+  hydrateRffmPlayerStatsFromIndexedDb,
+  isRffmPlayerStatsHydrated,
   isSeniorCompetitionCategory,
   isValidSelectableRivalTeam,
   loadTeamPlayerStatsCache,
@@ -145,10 +147,23 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
   );
 
   const [cacheVersion, setCacheVersion] = useState(0);
+  const [isStatsHydrated, setIsStatsHydrated] = useState<boolean>(() => isRffmPlayerStatsHydrated());
   useEffect(() => {
+    let cancelled = false;
     const onUpdated = () => setCacheVersion((v) => v + 1);
     window.addEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
-    return () => window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+    void hydrateRffmPlayerStatsFromIndexedDb()
+      .catch(() => ({ hydratedCount: 0, migratedCount: 0 }))
+      .finally(() => {
+        if (!cancelled) {
+          setIsStatsHydrated(true);
+          setCacheVersion((v) => v + 1);
+        }
+      });
+    return () => {
+      cancelled = true;
+      window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+    };
   }, []);
 
   const teamCache: TeamPlayerStatsCache | null = useMemo(() => {
@@ -394,7 +409,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
 
   // Carga bajo demanda automática al abrir un equipo que tenga codactas pendientes en caché (segura bajo React StrictMode)
   useEffect(() => {
-    if (!teamCache || !activeTeam) return;
+    if (!isStatsHydrated || !teamCache || !activeTeam) return;
     return autoSyncLifecycleRef.current.schedule({
       scopeKey: teamCache.scopeKey,
       hasMissingMatches: teamMatches.length > 0 && missingMatches.length > 0,
@@ -405,7 +420,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
       },
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [teamCache?.scopeKey, teamMatches.length, missingMatches.length]);
+  }, [isStatsHydrated, teamCache?.scopeKey, teamMatches.length, missingMatches.length]);
 
   const handleForceCalendarSync = async () => {
     setIsSyncingCalendar(true);
