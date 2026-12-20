@@ -132,7 +132,8 @@ export const REPORT_SECTIONS_INDEX = [
   { id: 'sec-e', code: 'E', title: 'Disciplina y juego limpio' },
   { id: 'sec-f', code: 'F', title: 'Rendimiento individual' },
   { id: 'sec-g', code: 'G', title: 'Alineaciones y sustituciones' },
-  { id: 'sec-h', code: 'H', title: 'Conclusiones y diagnóstico deportivo' },
+  { id: 'sec-h', code: 'H', title: 'Posible alineación titular del próximo partido' },
+  { id: 'sec-i', code: 'I', title: 'Conclusiones y diagnóstico deportivo' },
 ] as const;
 
 export function DataQualityBadge({
@@ -425,7 +426,7 @@ export function PrintCoverPage({
           <span className="text-[10px] font-black uppercase tracking-widest text-slate-400 print:text-slate-700 block mb-3">
             Índice de Contenidos del Informe
           </span>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
             {REPORT_SECTIONS_INDEX.map((sec) => (
               <button
                 key={sec.id}

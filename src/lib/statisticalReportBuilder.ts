@@ -12,6 +12,10 @@ import {
 } from '@/lib/liveRivalStats';
 import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import {
+  predictProbableStartingLineup,
+  ProbableLineupPrediction,
+} from '@/lib/probableLineupPredictor';
+import {
   aggregateTeamPlayerStats,
   doesMatchBelongToTeam,
   getScopeParamsForTeam,
@@ -339,6 +343,7 @@ export interface StatisticalReportData {
     matchSubstitutionsLog: ReportMatchSubDetail[];
     narrative: string[];
   };
+  probableLineup: ProbableLineupPrediction;
   conclusions: {
     strengths: ReportConclusionItem[];
     weaknesses: ReportConclusionItem[];
@@ -1971,6 +1976,12 @@ export function buildStatisticalReport(input: BuildStatisticalReportInput): Stat
       matchSubstitutionsLog,
       narrative: lineupsNarrative,
     },
+    probableLineup: predictProbableStartingLineup({
+      targetTeam,
+      competitionConfig,
+      playerCache,
+      matchDurationMinutes: duration.totalMinutes,
+    }),
     conclusions: {
       strengths,
       weaknesses,

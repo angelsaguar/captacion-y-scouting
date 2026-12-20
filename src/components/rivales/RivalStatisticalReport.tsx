@@ -56,6 +56,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { TeamCompetitionConfig } from '@/types/competitions';
 import { JornadaStretchFilter, JornadaStretchMode } from '@/types/rffmPlayerStats';
 import { TeamCollectiveStats } from '@/types/rivals';
+import { ProbableLineupPitchSection } from './ProbableLineupPitchSection';
 import {
   DataQualityBadge,
   executeStatisticalReportPrint,
@@ -351,8 +352,18 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
     );
   }
 
-  const { scope, cover, executive, collective, temporal, discipline, individual, lineups, conclusions } =
-    report;
+  const {
+    scope,
+    cover,
+    executive,
+    collective,
+    temporal,
+    discipline,
+    individual,
+    lineups,
+    probableLineup,
+    conclusions,
+  } = report;
 
   const privacyNoticeText = isSeniorDefaultCategory
     ? showFullNamesActive
@@ -1762,12 +1773,20 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
       </section>
 
       {/* =====================================================================
-          H. CONCLUSIONES Y DIAGNÓSTICO DEPORTIVO
+          H. POSIBLE ALINEACIÓN TITULAR DEL PRÓXIMO PARTIDO
+         ===================================================================== */}
+      <ProbableLineupPitchSection
+        prediction={probableLineup}
+        showFullNamesActive={showFullNamesActive}
+      />
+
+      {/* =====================================================================
+          I. CONCLUSIONES Y DIAGNÓSTICO DEPORTIVO
          ===================================================================== */}
       <section className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-7 shadow-xl space-y-6 print:bg-white print:text-slate-950 print:border-none print:shadow-none print:p-0 print:break-before-page">
         <PrintSectionHeader
-          id="sec-h"
-          code="H"
+          id="sec-i"
+          code="I"
           title="Conclusiones y Diagnóstico Deportivo"
           subtitle="Síntesis estadística automática respaldada por cifras oficiales sin inferencias tácticas no observables"
           quality={cover.overallQuality}
