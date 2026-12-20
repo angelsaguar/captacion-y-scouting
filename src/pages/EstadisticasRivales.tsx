@@ -20,7 +20,8 @@ import {
   BrainCircuit,
   LayoutDashboard,
   Globe,
-  UserCheck
+  UserCheck,
+  CalendarDays
 } from 'lucide-react';
 import { CLUB_TEAMS } from '@/types';
 import {
@@ -50,12 +51,14 @@ import { RivalTacticalSimulator } from '@/components/rivales/RivalTacticalSimula
 import { RivalComprehensiveDashboard } from '@/components/rivales/RivalComprehensiveDashboard';
 import { RivalTeamPlayersView } from '@/components/rivales/RivalTeamPlayersView';
 import { RivalStatisticalReport } from '@/components/rivales/RivalStatisticalReport';
+import { RivalCompetitionCalendar } from '@/components/rivales/RivalCompetitionCalendar';
 import { RivalSyncModal } from '@/components/rivales/RivalSyncModal';
 import { ActasCoverageAlert } from '@/components/rivales/ActasCoverageAlert';
 import { toast } from 'sonner';
 
 type ActiveTab = 
-  | 'general' 
+  | 'general'
+  | 'calendario'
   | 'dashboard'
   | 'simulador'
   | 'informe'
@@ -216,6 +219,7 @@ export default function EstadisticasRivales() {
 
   const tabsConfig = [
     { id: 'general', label: 'Tabla Colectiva', icon: Layers },
+    { id: 'calendario', label: 'Calendario', icon: CalendarDays },
     { id: 'dashboard', label: 'Dashboard Rival', icon: LayoutDashboard },
     { id: 'simulador', label: 'Simulador Táctico', icon: BrainCircuit },
     { id: 'informe', label: 'Informe Técnico', icon: FileText },
@@ -357,7 +361,7 @@ export default function EstadisticasRivales() {
 
       {/* 3. Navigation Sub-Tabs: 100% visible on screen without scroll */}
       <div className="estadisticas-rivales-print-hide bg-slate-900/90 border border-slate-800 p-1.5 rounded-2xl shadow-xl">
-        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7 gap-1.5">
+        <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-8 gap-1.5">
           {tabsConfig.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
@@ -382,7 +386,7 @@ export default function EstadisticasRivales() {
 
       {/* 4. Active Tab Content */}
       <div className="space-y-6">
-        {stats.length === 0 && activeTab !== 'jugadoras' ? (
+        {stats.length === 0 && activeTab !== 'jugadoras' && activeTab !== 'calendario' ? (
           <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-8 text-center space-y-4 shadow-xl">
             <div className="w-14 h-14 mx-auto rounded-2xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
               <Globe className="w-7 h-7" />
@@ -459,7 +463,7 @@ export default function EstadisticasRivales() {
           </div>
         ) : (
           <>
-            {activeTab !== 'jugadoras' && activeTab !== 'informe-estadistico' && (
+            {activeTab !== 'jugadoras' && activeTab !== 'informe-estadistico' && activeTab !== 'calendario' && (
               <div className="estadisticas-rivales-print-hide">
                 <ActasCoverageAlert
                   selectedClubTeam={selectedClubTeam}
@@ -486,6 +490,14 @@ export default function EstadisticasRivales() {
                 selectedClubTeam={selectedClubTeam}
                 competitionConfig={currentConfig}
                 onDataUpdated={() => setDataVersion(v => v + 1)}
+              />
+            )}
+
+            {activeTab === 'calendario' && (
+              <RivalCompetitionCalendar
+                selectedClubTeam={selectedClubTeam}
+                competitionConfig={currentConfig}
+                onOpenCompetitionManager={() => setShowCompModal(true)}
               />
             )}
 
