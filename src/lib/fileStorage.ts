@@ -1,15 +1,16 @@
 // Robust file & RFFM data storage utility using IndexedDB:
 // 1. ClubGestionFilesDB (v1): session_files (kept at v1 for backward compatibility with encryptedBackup.ts)
-// 2. ClubRffmStorageDB (v1): rffm_player_stats + competition_matches (avoids 5 MiB localStorage quota exhaustion)
+// 2. ClubRffmStorageDB (v2): rffm_player_stats + competition_matches + player_positions
 
 const DB_NAME = 'ClubGestionFilesDB';
 const DB_VERSION = 1;
 const STORE_NAME = 'session_files';
 
 export const RFFM_IDB_NAME = 'ClubRffmStorageDB';
-export const RFFM_IDB_VERSION = 1;
+export const RFFM_IDB_VERSION = 2;
 export const RFFM_PLAYER_STATS_STORE = 'rffm_player_stats';
 export const COMPETITION_MATCHES_STORE = 'competition_matches';
+export const PLAYER_POSITIONS_STORE = 'player_positions';
 
 export interface StoredSessionFile {
   id: string;
@@ -81,6 +82,9 @@ function openRffmDB(): Promise<IDBDatabase> {
         }
         if (!db.objectStoreNames.contains(COMPETITION_MATCHES_STORE)) {
           db.createObjectStore(COMPETITION_MATCHES_STORE, { keyPath: 'calendarScopeKey' });
+        }
+        if (!db.objectStoreNames.contains(PLAYER_POSITIONS_STORE)) {
+          db.createObjectStore(PLAYER_POSITIONS_STORE, { keyPath: 'positionScopeKey' });
         }
       };
 

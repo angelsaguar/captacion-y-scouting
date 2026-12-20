@@ -12,6 +12,10 @@ import {
 } from '@/lib/liveRivalStats';
 import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import {
+  loadScopedPlayerPositions,
+  PlayerPositionCode,
+} from '@/lib/playerPositionsStore';
+import {
   predictProbableStartingLineup,
   ProbableLineupPrediction,
 } from '@/lib/probableLineupPredictor';
@@ -362,6 +366,7 @@ export interface BuildStatisticalReportInput {
   liveMatches?: RivalMatchCollective[];
   actasDb?: TeamActasDatabase;
   playerCache?: TeamPlayerStatsCache | null;
+  manualPositionsByCodjugador?: Record<string, PlayerPositionCode>;
   stretch?: JornadaStretchFilter;
   showFullNames?: boolean;
   referenceDate?: Date;
@@ -1981,6 +1986,8 @@ export function buildStatisticalReport(input: BuildStatisticalReportInput): Stat
       competitionConfig,
       playerCache,
       matchDurationMinutes: duration.totalMinutes,
+      manualPositionsByCodjugador:
+        input.manualPositionsByCodjugador ?? loadScopedPlayerPositions(scopeParams),
     }),
     conclusions: {
       strengths,

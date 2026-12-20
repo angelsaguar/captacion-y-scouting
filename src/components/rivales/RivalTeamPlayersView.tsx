@@ -29,7 +29,16 @@ import {
   sortAggregatedPlayers,
   syncTeamPlayerStatsOnDemand,
 } from '@/lib/rffmPlayerStatsStore';
+import {
+  getPlayerAssignedPosition,
+  hydratePlayerPositionsFromIndexedDb,
+  loadScopedPlayerPositions,
+  PLAYER_POSITIONS_UPDATED_EVENT,
+  PlayerPositionCode,
+  savePlayerPositionAsync,
+} from '@/lib/playerPositionsStore';
 import { Button } from '@/components/ui/button';
+import { PlayerPositionSelect } from './PlayerPositionSelect';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -147,11 +156,15 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
   );
 
   const [cacheVersion, setCacheVersion] = useState(0);
+  const [positionsVersion, setPositionsVersion] = useState(0);
   const [isStatsHydrated, setIsStatsHydrated] = useState<boolean>(() => isRffmPlayerStatsHydrated());
   useEffect(() => {
     let cancelled = false;
     const onUpdated = () => setCacheVersion((v) => v + 1);
+    const onPositionsUpdated = () => setPositionsVersion((v) => v + 1);
     window.addEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+    window.addEventListener(PLAYER_POSITIONS_UPDATED_EVENT, onPositionsUpdated);
+    void hydratePlayerPositionsFromIndexedDb().catch(() => {});
     void hydrateRffmPlayerStatsFromIndexedDb()
       .catch(() => ({ hydratedCount: 0, migratedCount: 0 }))
       .finally(() => {
@@ -163,8 +176,31 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
     return () => {
       cancelled = true;
       window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(PLAYER_POSITIONS_UPDATED_EVENT, onPositionsUpdated);
     };
   }, []);
+
+  const manualPositionsMap = useMemo(() => {
+    if (!scopeParams) return {};
+    return loadScopedPlayerPositions(scopeParams);
+  }, [scopeParams, positionsVersion]);
+
+  const handleAssignPlayerPosition = async (
+    player: { codjugador?: string | null; playerKey?: string | null },
+    nextPosition: PlayerPositionCode | null
+  ): Promise<boolean> => {
+    if (!scopeParams || !activeTeam) return false;
+    const res = await savePlayerPositionAsync({
+      scope: scopeParams,
+      teamDisplayName: activeTeam.name,
+      player,
+      position: nextPosition,
+    });
+    if (res.saved) {
+      setPositionsVersion((v) => v + 1);
+    }
+    return res.saved;
+  };
 
   const teamCache: TeamPlayerStatsCache | null = useMemo(() => {
     if (!scopeParams || !activeTeam) return null;
@@ -1550,6 +1586,7 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
                       <th className="py-3 px-3 text-center w-10">Comp.</th>
                       <th className="py-3 px-3 w-16">Dorsal</th>
                       <th className="py-3 px-3">Jugadora</th>
+                      <th className="py-3 px-3">POSICIÓN</th>
                       <th className="py-3 px-3 text-center" title="Partidos convocada">Conv.</th>
                       <th className="py-3 px-3 text-center" title="Partidos disputados">PJ</th>
                       <th className="py-3 px-3 text-center" title="Titularidades">Tit.</th>
@@ -1567,6 +1604,11 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
                     {sortedAndFilteredPlayers.map((player) => {
                       const isSelected = selectedPlayerKey === player.playerKey;
                       const isInCompare = comparePlayerKeys.includes(player.playerKey);
+                      const assignedPos = getPlayerAssignedPosition(manualPositionsMap, {
+                        codjugador: player.codjugador,
+                        playerKey: player.playerKey,
+                      });
+                      const identity = getPlayerIdentity(player);
                       return (
                         <tr
                           key={player.playerKey}
@@ -1596,33 +1638,44 @@ export const RivalTeamPlayersView: React.FC<RivalTeamPlayersViewProps> = ({
                             #{player.dorsalMostFrequent}
                           </td>
                           <td className="py-3 px-3">
-                            {(() => {
-                              const identity = getPlayerIdentity(player);
-                              return (
-                                <>
-                                  <div className="flex items-center gap-2 flex-wrap">
-                                    <span className="font-bold text-white">
-                                      {identity.displayName}
-                                    </span>
-                                    {player.esPortera && (
-                                      <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                                        POR
-                                      </span>
-                                    )}
-                                    {identity.fallbackNotice && (
-                                      <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25">
-                                        {identity.fallbackNotice}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <span className="text-[10px] text-slate-500 font-mono block">
-                                    {player.identitySource === 'codjugador'
-                                      ? `RFFM ${player.codjugador}`
-                                      : 'Identificación auxiliar (sin codjugador)'}
+                            <>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold text-white">
+                                  {identity.displayName}
+                                </span>
+                                {player.esPortera && (
+                                  <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                    POR
                                   </span>
-                                </>
-                              );
-                            })()}
+                                )}
+                                {identity.fallbackNotice && (
+                                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25">
+                                    {identity.fallbackNotice}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="text-[10px] text-slate-500 font-mono block">
+                                {player.identitySource === 'codjugador'
+                                  ? `RFFM ${player.codjugador}`
+                                  : 'Identificación auxiliar (sin codjugador)'}
+                              </span>
+                            </>
+                          </td>
+                          <td
+                            className="py-3 px-3 whitespace-nowrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <PlayerPositionSelect
+                              compact
+                              value={assignedPos}
+                              playerLabel={identity.displayName}
+                              onChange={(nextPos) =>
+                                handleAssignPlayerPosition(
+                                  { codjugador: player.codjugador, playerKey: player.playerKey },
+                                  nextPos
+                                )
+                              }
+                            />
                           </td>
                           <td className="py-3 px-3 text-center text-slate-400">
                             {player.partidosConvocado}

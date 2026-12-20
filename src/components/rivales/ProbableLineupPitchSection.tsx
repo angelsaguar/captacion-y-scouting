@@ -8,17 +8,27 @@ import {
   Users,
 } from 'lucide-react';
 import {
+  getPlayerPositionOption,
+  PlayerPositionCode,
+} from '@/lib/playerPositionsStore';
+import {
+  buildTacticalPitchLayout,
   LineupConfidenceLevel,
   ProbableLineupPlayer,
   ProbableLineupPrediction,
 } from '@/lib/probableLineupPredictor';
 import { resolvePlayerVisibleIdentity } from '@/lib/rffmPlayerStatsStore';
 import { DataCompletenessLevel } from '@/lib/statisticalReportBuilder';
+import { PlayerPositionSelect } from './PlayerPositionSelect';
 import { PrintSectionHeader } from './StatisticalReportPrintLayout';
 
 interface ProbableLineupPitchSectionProps {
   prediction: ProbableLineupPrediction;
   showFullNamesActive: boolean;
+  onAssignPosition?: (
+    player: { codjugador: string; playerKey: string },
+    position: PlayerPositionCode | null
+  ) => Promise<boolean | void> | boolean | void;
 }
 
 function getConfidenceBadgeClasses(level: LineupConfidenceLevel): string {
@@ -70,30 +80,6 @@ function formatPredictedPlayerName(
   return resolved.displayName;
 }
 
-/**
- * Distribuye las jugadoras de campo seleccionadas en filas visuales equilibradas
- * sin inventar demarcaciones ni sistemas tácticos inexistentes en las actas RFFM.
- */
-function buildVisualOutfieldRows(outfieldPlayers: ProbableLineupPlayer[]): ProbableLineupPlayer[][] {
-  const count = outfieldPlayers.length;
-  if (count === 0) return [];
-  if (count <= 4) return [outfieldPlayers];
-  if (count <= 6) {
-    const split = Math.ceil(count / 2);
-    return [outfieldPlayers.slice(0, split), outfieldPlayers.slice(split)];
-  }
-  if (count === 7) return [outfieldPlayers.slice(0, 3), outfieldPlayers.slice(3, 5), outfieldPlayers.slice(5, 7)];
-  if (count === 8) return [outfieldPlayers.slice(0, 3), outfieldPlayers.slice(3, 6), outfieldPlayers.slice(6, 8)];
-  if (count === 9) return [outfieldPlayers.slice(0, 4), outfieldPlayers.slice(4, 7), outfieldPlayers.slice(7, 9)];
-  // 10 o más jugadoras de campo: 3 filas limpias (4 - 3 - 3) puramente orientativas
-  return [
-    outfieldPlayers.slice(0, 4),
-    outfieldPlayers.slice(4, 7),
-    outfieldPlayers.slice(7, 10),
-    ...(count > 10 ? [outfieldPlayers.slice(10)] : []),
-  ];
-}
-
 const PitchPlayerNode: React.FC<{
   player: ProbableLineupPlayer;
   showFullNamesActive: boolean;
@@ -103,15 +89,20 @@ const PitchPlayerNode: React.FC<{
     player.dorsalMostFrequent && player.dorsalMostFrequent !== '—'
       ? player.dorsalMostFrequent
       : '?';
+  const effectivePos = player.assignedPosition;
+  const posMeta = getPlayerPositionOption(effectivePos);
+  const isGoalkeeper = effectivePos === 'POR';
 
   return (
-    <div className="flex flex-col items-center gap-1 min-w-[72px] max-w-[116px] sm:max-w-[132px]">
+    <div className="flex flex-col items-center gap-1 min-w-[82px] max-w-[126px] sm:max-w-[140px]">
       <div className="relative flex items-center justify-center">
         <div
           className={`w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center font-black text-xs sm:text-sm shadow-lg border-2 ${
-            player.esPortera
+            isGoalkeeper
               ? 'bg-cyan-600 text-white print:bg-cyan-700'
-              : 'bg-slate-900 text-white print:bg-slate-800'
+              : effectivePos
+                ? 'bg-slate-900 text-white print:bg-slate-800'
+                : 'bg-slate-950 text-slate-300 print:bg-slate-700'
           } ${getConfidenceRingClasses(player.confidenceLevel)}`}
         >
           {dorsalText}
@@ -130,13 +121,24 @@ const PitchPlayerNode: React.FC<{
       </div>
 
       <div className="bg-slate-950/90 border border-slate-700/80 rounded-lg px-2 py-1 text-center shadow-md print:bg-white print:border-slate-400">
-        <p className="text-[10px] sm:text-[11px] font-bold text-white print:text-slate-950 leading-tight truncate max-w-[108px] sm:max-w-[122px]">
+        <p className="text-[10px] sm:text-[11px] font-bold text-white print:text-slate-950 leading-tight truncate max-w-[114px] sm:max-w-[128px]">
           {displayName}
         </p>
         <div className="flex items-center justify-center gap-1 mt-0.5 flex-wrap">
-          {player.reliablePositionLabel && (
-            <span className="px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-300 print:bg-cyan-100 print:text-cyan-900 text-[9px] font-black">
-              {player.reliablePositionLabel}
+          {effectivePos ? (
+            <span
+              title={posMeta?.label || effectivePos}
+              className={`px-1.5 py-0.2 rounded text-[9px] font-black ${
+                isGoalkeeper
+                  ? 'bg-cyan-500/20 text-cyan-300 print:bg-cyan-100 print:text-cyan-900'
+                  : 'bg-blue-500/20 text-blue-200 print:bg-blue-100 print:text-blue-900'
+              }`}
+            >
+              {effectivePos}
+            </span>
+          ) : (
+            <span className="px-1 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 print:bg-amber-50 print:text-amber-900 print:border-amber-300 text-[8px] font-black uppercase">
+              POSICIÓN SIN ASIGNAR
             </span>
           )}
           <span
@@ -148,7 +150,7 @@ const PitchPlayerNode: React.FC<{
                   : 'text-rose-300 print:text-rose-800'
             }`}
           >
-            Conf. {getConfidenceLabel(player.confidenceLevel)}
+            {getConfidenceLabel(player.confidenceLevel)}
           </span>
         </div>
       </div>
@@ -159,6 +161,7 @@ const PitchPlayerNode: React.FC<{
 export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProps> = ({
   prediction,
   showFullNamesActive,
+  onAssignPosition,
 }) => {
   const qualityLevel: DataCompletenessLevel = !prediction.hasSufficientData
     ? 'no_disponible'
@@ -170,10 +173,7 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
     ? 'Sin actas suficientes'
     : `Confianza ${getConfidenceLabel(prediction.overallConfidence)}`;
 
-  const goalkeeperStarters = prediction.starters.filter((p) => p.esPortera);
-  const outfieldStarters = prediction.starters.filter((p) => !p.esPortera);
-  const visualRows = buildVisualOutfieldRows(outfieldStarters);
-
+  const pitchLayout = buildTacticalPitchLayout(prediction.starters);
   const { nextMatch } = prediction;
 
   return (
@@ -182,7 +182,7 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
         id="sec-h"
         code="H"
         title="Posible Alineación Titular del Próximo Partido"
-        subtitle="Estimación estadística elaborada exclusivamente con actas RFFM cacheadas y calendario almacenado en IndexedDB"
+        subtitle="Estimación estadística elaborada exclusivamente con actas RFFM cacheadas, calendario y posiciones guardadas en IndexedDB"
         quality={qualityLevel}
         qualityLabel={qualityLabel}
       />
@@ -301,40 +301,60 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
                 Representación Gráfica del Posible Once ({prediction.starters.length}{' '}
                 {prediction.starters.length === 1 ? 'jugadora' : 'jugadoras'})
               </h4>
-              <span className="text-[11px] font-semibold text-slate-400 print:text-slate-700">
-                {prediction.formationSupported && prediction.formationLabel
-                  ? `Sistema estimado: ${prediction.formationLabel}`
-                  : 'Sistema táctico: No disponible en actas RFFM (solo portería)'}
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/30 text-[10px] font-bold text-cyan-200 print:bg-cyan-50 print:text-cyan-900 print:border-cyan-300">
+                  {pitchLayout.assignedCount}/{prediction.starters.length} con posición
+                </span>
+                {pitchLayout.unassignedCount > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-[10px] font-bold text-amber-300 print:bg-amber-50 print:text-amber-900 print:border-amber-300">
+                    {pitchLayout.unassignedCount} sin asignar
+                  </span>
+                )}
+                <span className="text-[11px] font-semibold text-slate-400 print:text-slate-700">
+                  {prediction.formationSupported && prediction.formationLabel
+                    ? `Distribución: ${prediction.formationLabel}`
+                    : 'Demarcación según posiciones guardadas'}
+                </span>
+              </div>
             </div>
 
             <div className="relative overflow-hidden rounded-3xl border-2 border-emerald-700/60 bg-gradient-to-b from-emerald-950 via-emerald-900/95 to-emerald-950 p-4 sm:p-6 shadow-2xl print:bg-emerald-50 print:border-emerald-700 print:shadow-none">
-              {/* Pitch markings overlay (pure CSS/SVG aesthetic pitch lines) */}
+              {/* Pitch markings overlay (pure CSS aesthetic pitch lines) */}
               <div className="pointer-events-none absolute inset-3 rounded-2xl border border-white/25 print:border-emerald-700/35" />
               <div className="pointer-events-none absolute left-3 right-3 top-1/2 h-px bg-white/20 print:bg-emerald-700/30" />
               <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-24 h-24 rounded-full border border-white/20 print:border-emerald-700/30" />
               <div className="pointer-events-none absolute left-1/2 bottom-3 -translate-x-1/2 w-48 sm:w-64 h-16 border border-b-0 border-white/25 print:border-emerald-700/35 rounded-t-lg" />
               <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 w-48 sm:w-64 h-14 border border-t-0 border-white/20 print:border-emerald-700/30 rounded-b-lg" />
 
-              <div className="relative z-10 flex flex-col justify-between gap-6 min-h-[380px] sm:min-h-[420px]">
+              <div className="relative z-10 flex flex-col justify-between gap-5 min-h-[400px] sm:min-h-[440px]">
                 {/* Notice bar inside pitch */}
                 <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/75 border border-white/15 rounded-xl px-3 py-1.5 text-[10px] text-slate-200 print:bg-white/90 print:border-emerald-700/30 print:text-slate-900">
                   <span className="font-bold">
-                    Once más probable para {nextMatch.found ? `J${nextMatch.jornada} vs ${nextMatch.rivalName}` : prediction.analyzedTeamName}
+                    Once más probable para{' '}
+                    {nextMatch.found
+                      ? `J${nextMatch.jornada} vs ${nextMatch.rivalName}`
+                      : prediction.analyzedTeamName}
                   </span>
                   <span className="text-slate-300 print:text-slate-700">
-                    Distribución visual orientativa • Demarcaciones de campo no declaradas en RFFM
+                    {pitchLayout.manualAssignedCount > 0
+                      ? 'Ubicación según posiciones asignadas manualmente (codjugador)'
+                      : 'Asigna cada POSICIÓN en la tabla inferior para situarlas en su demarcación'}
                   </span>
                 </div>
 
-                {/* Outfield rows (top -> back toward goal) */}
-                <div className="flex flex-col-reverse gap-5 sm:gap-6 items-center justify-center py-2">
-                  {visualRows.map((row, rowIdx) => (
-                    <div
-                      key={`row-${rowIdx}`}
-                      className="flex flex-wrap items-start justify-center gap-3 sm:gap-6 w-full"
-                    >
-                      {row.map((player) => (
+                {/* Unassigned players band (strictly separated, never guessed into tactical lines) */}
+                {pitchLayout.unassignedPlayers.length > 0 && (
+                  <div className="bg-slate-950/65 border border-dashed border-amber-400/45 rounded-2xl p-3 space-y-2 print:bg-white/90 print:border-amber-500">
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <span className="text-[10px] font-black uppercase tracking-wider text-amber-300 print:text-amber-900">
+                        POSICIÓN SIN ASIGNAR ({pitchLayout.unassignedPlayers.length})
+                      </span>
+                      <span className="text-[10px] text-slate-300 print:text-slate-700">
+                        Sin demarcación asignada en caché local
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-start justify-center gap-3 sm:gap-5">
+                      {pitchLayout.unassignedPlayers.map((player) => (
                         <PitchPlayerNode
                           key={player.playerKey}
                           player={player}
@@ -342,14 +362,38 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
                         />
                       ))}
                     </div>
-                  ))}
-                </div>
+                  </div>
+                )}
+
+                {/* Tactical assigned outfield rows from Attack (top) -> Defense (bottom) */}
+                {pitchLayout.tacticalFieldRows.length > 0 && (
+                  <div className="flex flex-col gap-5 sm:gap-6 items-center justify-center py-2">
+                    {pitchLayout.tacticalFieldRows.map((row) => (
+                      <div key={row.key} className="w-full space-y-1.5">
+                        <div className="flex items-center justify-center">
+                          <span className="px-2 py-0.5 rounded bg-slate-950/55 text-[9px] font-black uppercase tracking-widest text-emerald-200/80 print:bg-white/80 print:text-emerald-950">
+                            {row.label}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-start justify-center gap-3 sm:gap-6 w-full">
+                          {row.players.map((player) => (
+                            <PitchPlayerNode
+                              key={player.playerKey}
+                              player={player}
+                              showFullNamesActive={showFullNamesActive}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
 
                 {/* Goalkeeper zone at bottom */}
                 <div className="flex flex-col items-center justify-end pt-2">
-                  {goalkeeperStarters.length > 0 ? (
+                  {pitchLayout.goalkeepers.length > 0 ? (
                     <div className="flex flex-wrap items-center justify-center gap-4">
-                      {goalkeeperStarters.map((gk) => (
+                      {pitchLayout.goalkeepers.map((gk) => (
                         <PitchPlayerNode
                           key={gk.playerKey}
                           player={gk}
@@ -359,7 +403,7 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
                     </div>
                   ) : (
                     <div className="px-3 py-1.5 rounded-xl bg-slate-950/80 border border-white/15 text-[11px] text-slate-300 print:bg-white print:text-slate-800 print:border-slate-400">
-                      Portería: sin jugadora marcada como portera (portero=&quot;1&quot;) en las actas cacheadas
+                      Portería: sin jugadora asignada como POR ni marcada en acta (portero=&quot;1&quot;)
                     </div>
                   )}
                 </div>
@@ -380,16 +424,22 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
             </ul>
           </div>
 
-          {/* Individual Analysis Table */}
+          {/* Individual Analysis Table with editable POSICIÓN */}
           <div className="space-y-2.5">
-            <h4 className="text-xs font-black uppercase tracking-wider text-white print:text-slate-950">
-              Análisis Individual del Once Probable
-            </h4>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+              <h4 className="text-xs font-black uppercase tracking-wider text-white print:text-slate-950">
+                Análisis Individual del Once Probable
+              </h4>
+              <span className="text-[10px] text-slate-400 print:hidden">
+                Asigna la POSICIÓN habitual junto a cada jugadora (guardado permanente por codjugador en IndexedDB)
+              </span>
+            </div>
             <div className="overflow-x-auto border border-slate-800 rounded-2xl print:border-slate-300">
               <table className="w-full text-[11px] text-left">
                 <thead className="bg-slate-950 text-slate-400 uppercase font-black text-[10px] print:bg-slate-100 print:text-slate-700">
                   <tr>
                     <th className="px-3 py-2.5">Jugadora</th>
+                    <th className="px-2 py-2.5">POSICIÓN</th>
                     <th className="px-2 py-2.5 text-center">Tit. Totales</th>
                     <th className="px-2 py-2.5 text-center">Tit. Últ. 5</th>
                     <th className="px-2 py-2.5 text-center">Minutos Disputados</th>
@@ -410,14 +460,36 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
                             </span>
                             <span className="font-bold text-white print:text-slate-950">{name}</span>
                             {p.reliablePositionLabel && (
-                              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 print:bg-cyan-100 print:text-cyan-900 text-[9px] font-black">
-                                {p.reliablePositionLabel}
+                              <span
+                                title="Indicador oficial de portería en acta RFFM"
+                                className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 print:bg-cyan-100 print:text-cyan-900 text-[9px] font-black"
+                              >
+                                {p.reliablePositionLabel} (Acta)
                               </span>
                             )}
                             <span className="text-[10px] text-slate-400 print:text-slate-600">
                               ({getRotationLabel(p.rotacionStatus)})
                             </span>
                           </div>
+                        </td>
+                        <td className="px-2 py-2 whitespace-nowrap">
+                          {onAssignPosition ? (
+                            <PlayerPositionSelect
+                              compact
+                              value={p.manualPosition}
+                              playerLabel={name}
+                              onChange={(nextPos) =>
+                                onAssignPosition(
+                                  { codjugador: p.codjugador, playerKey: p.playerKey },
+                                  nextPos
+                                )
+                              }
+                            />
+                          ) : (
+                            <span className="text-[10px] font-bold text-slate-300">
+                              {p.assignedPosition ?? 'POSICIÓN SIN ASIGNAR'}
+                            </span>
+                          )}
                         </td>
                         <td className="px-2 py-2 text-center font-semibold">
                           {p.titularidadesTotales}/{prediction.actasAnalyzedCount}{' '}
@@ -464,7 +536,7 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
             </div>
           </div>
 
-          {/* Alternatives to the Starting XI */}
+          {/* Alternatives to the Starting XI with editable POSICIÓN */}
           <div className="space-y-2.5 print:break-inside-avoid">
             <h4 className="text-xs font-black uppercase tracking-wider text-white print:text-slate-950">
               Alternativas al Once Titular ({prediction.alternatives.length})
@@ -482,7 +554,7 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
                       key={alt.playerKey}
                       className="flex items-center justify-between gap-3 bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-2.5 text-xs print:bg-slate-50 print:border-slate-300"
                     >
-                      <div className="min-w-0">
+                      <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-mono text-[10px] text-slate-400 print:text-slate-600">
                             #{alt.dorsalMostFrequent}
@@ -492,11 +564,27 @@ export const ProbableLineupPitchSection: React.FC<ProbableLineupPitchSectionProp
                           </span>
                           {alt.reliablePositionLabel && (
                             <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 print:bg-cyan-100 print:text-cyan-900 text-[9px] font-black">
-                              {alt.reliablePositionLabel}
+                              {alt.reliablePositionLabel} (Acta)
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-slate-400 print:text-slate-600 mt-0.5">
+                        {onAssignPosition && (
+                          <div className="pt-0.5">
+                            <PlayerPositionSelect
+                              compact
+                              showLabelPrefix
+                              value={alt.manualPosition}
+                              playerLabel={name}
+                              onChange={(nextPos) =>
+                                onAssignPosition(
+                                  { codjugador: alt.codjugador, playerKey: alt.playerKey },
+                                  nextPos
+                                )
+                              }
+                            />
+                          </div>
+                        )}
+                        <p className="text-[11px] text-slate-400 print:text-slate-600">
                           Tit. últ. 5: {alt.titularidadesUltimos5}/{alt.actasEnUltimos5} • Part. rec.:{' '}
                           {alt.participacionRecienteCount}/{alt.actasEnUltimos5} • Min:{' '}
                           {alt.minutosDisputados !== null ? `${alt.minutosDisputados}'` : 'N/D'}

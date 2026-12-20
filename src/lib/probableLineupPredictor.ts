@@ -1,6 +1,10 @@
 import { parseCalendarMatchDateMs } from '@/lib/competitionCalendarView';
 import { resolveCompetitionMatchDuration } from '@/lib/matchDuration';
 import {
+  getPlayerAssignedPosition,
+  PlayerPositionCode,
+} from '@/lib/playerPositionsStore';
+import {
   doesMatchBelongToTeam,
   getScopeParamsForTeam,
   normalizeCompareStr,
@@ -40,6 +44,10 @@ export interface ProbableLineupPlayer {
   esPortera: boolean;
   /** Solo se rellena cuando existe dato fiable en actas RFFM (actualmente 'POR' si portero="1"). Nunca se inventa demarcación de campo. */
   reliablePositionLabel: 'POR' | null;
+  /** Posición asignada manualmente y persistida en IndexedDB por codjugador + ámbito. */
+  manualPosition: PlayerPositionCode | null;
+  /** Posición efectiva sobre el campo: manualPosition si existe; si no, 'POR' si esPortera en acta; null -> POSICIÓN SIN ASIGNAR. */
+  assignedPosition: PlayerPositionCode | null;
   convocatoriasTotales: number;
   titularidadesTotales: number;
   titularidadesUltimos5: number;
@@ -57,6 +65,128 @@ export interface ProbableLineupPlayer {
   probabilidadTitularidadPct: number;
   confidenceLevel: LineupConfidenceLevel;
   roleInPrediction: 'titular' | 'alternativa';
+}
+
+export interface TacticalPitchLayout {
+  goalkeepers: ProbableLineupPlayer[];
+  /** Filas tácticas ordenadas de ataque (arriba) a defensa (abajo) con orden interno Izquierda -> Centro -> Derecha */
+  tacticalFieldRows: Array<{
+    key: 'att' | 'am' | 'mid' | 'dm' | 'def';
+    label: string;
+    players: ProbableLineupPlayer[];
+  }>;
+  unassignedPlayers: ProbableLineupPlayer[];
+  assignedCount: number;
+  manualAssignedCount: number;
+  unassignedCount: number;
+  derivedFormationLabel: string | null;
+}
+
+export function buildTacticalPitchLayout(
+  starters: ProbableLineupPlayer[]
+): TacticalPitchLayout {
+  const goalkeepers: ProbableLineupPlayer[] = [];
+  const li: ProbableLineupPlayer[] = [];
+  const dfc: ProbableLineupPlayer[] = [];
+  const ld: ProbableLineupPlayer[] = [];
+  const mcd: ProbableLineupPlayer[] = [];
+  const mc: ProbableLineupPlayer[] = [];
+  const mco: ProbableLineupPlayer[] = [];
+  const ei: ProbableLineupPlayer[] = [];
+  const dc: ProbableLineupPlayer[] = [];
+  const ed: ProbableLineupPlayer[] = [];
+  const unassignedPlayers: ProbableLineupPlayer[] = [];
+
+  for (const player of starters) {
+    const pos = player.assignedPosition;
+    if (!pos) {
+      unassignedPlayers.push(player);
+      continue;
+    }
+    switch (pos) {
+      case 'POR':
+        goalkeepers.push(player);
+        break;
+      case 'LI':
+        li.push(player);
+        break;
+      case 'DFC':
+        dfc.push(player);
+        break;
+      case 'LD':
+        ld.push(player);
+        break;
+      case 'MCD':
+        mcd.push(player);
+        break;
+      case 'MC':
+        mc.push(player);
+        break;
+      case 'MCO':
+        mco.push(player);
+        break;
+      case 'EI':
+        ei.push(player);
+        break;
+      case 'DC':
+        dc.push(player);
+        break;
+      case 'ED':
+        ed.push(player);
+        break;
+    }
+  }
+
+  // Orden lateral coherente dentro de cada línea: Izquierda -> Centro -> Derecha
+  const defensePlayers = [...li, ...dfc, ...ld];
+  const dmPlayers = [...mcd];
+  const midPlayers = [...mc];
+  const amPlayers = [...mco];
+  const attackPlayers = [...ei, ...dc, ...ed];
+
+  const tacticalFieldRows: TacticalPitchLayout['tacticalFieldRows'] = [];
+  if (attackPlayers.length > 0) {
+    tacticalFieldRows.push({ key: 'att', label: 'Ataque', players: attackPlayers });
+  }
+  if (amPlayers.length > 0) {
+    tacticalFieldRows.push({ key: 'am', label: 'Mediapunta', players: amPlayers });
+  }
+  if (midPlayers.length > 0) {
+    tacticalFieldRows.push({ key: 'mid', label: 'Mediocampo', players: midPlayers });
+  }
+  if (dmPlayers.length > 0) {
+    tacticalFieldRows.push({ key: 'dm', label: 'Contención', players: dmPlayers });
+  }
+  if (defensePlayers.length > 0) {
+    tacticalFieldRows.push({ key: 'def', label: 'Defensa', players: defensePlayers });
+  }
+
+  const manualAssignedCount = starters.filter((p) => p.manualPosition !== null).length;
+  const unassignedCount = unassignedPlayers.length;
+  const assignedCount = starters.length - unassignedCount;
+
+  let derivedFormationLabel: string | null = null;
+  if (manualAssignedCount > 0 && unassignedCount === 0 && defensePlayers.length > 0) {
+    const middleTotal = dmPlayers.length + midPlayers.length + amPlayers.length;
+    if (dmPlayers.length > 0 && amPlayers.length > 0 && midPlayers.length === 0 && attackPlayers.length > 0) {
+      derivedFormationLabel = `${defensePlayers.length}-${dmPlayers.length}-${amPlayers.length}-${attackPlayers.length}`;
+    } else if (middleTotal > 0 && attackPlayers.length > 0) {
+      derivedFormationLabel = `${defensePlayers.length}-${middleTotal}-${attackPlayers.length}`;
+    } else {
+      const parts = [defensePlayers.length, dmPlayers.length, midPlayers.length, amPlayers.length, attackPlayers.length].filter((n) => n > 0);
+      if (parts.length >= 2) derivedFormationLabel = parts.join('-');
+    }
+  }
+
+  return {
+    goalkeepers,
+    tacticalFieldRows,
+    unassignedPlayers,
+    assignedCount,
+    manualAssignedCount,
+    unassignedCount,
+    derivedFormationLabel,
+  };
 }
 
 export interface ProbableLineupPrediction {
@@ -312,8 +442,9 @@ export function predictProbableStartingLineup(params: {
   competitionConfig: TeamCompetitionConfig | null | undefined;
   playerCache: TeamPlayerStatsCache | null | undefined;
   matchDurationMinutes?: number;
+  manualPositionsByCodjugador?: Record<string, PlayerPositionCode>;
 }): ProbableLineupPrediction {
-  const { targetTeam, competitionConfig, playerCache } = params;
+  const { targetTeam, competitionConfig, playerCache, manualPositionsByCodjugador } = params;
   const analyzedTeamName = targetTeam?.name || 'Equipo sin seleccionar';
 
   const competitionScope = {
@@ -664,6 +795,14 @@ export function predictProbableStartingLineup(params: {
         ? Math.round((titularidadesTotales / actasAnalyzedCount) * 1000) / 10
         : 0;
 
+    const manualPosition = getPlayerAssignedPosition(manualPositionsByCodjugador, {
+      codjugador: acc.codjugador,
+      playerKey: acc.playerKey,
+    });
+    const reliablePositionLabel: 'POR' | null = esPortera ? 'POR' : null;
+    const assignedPosition: PlayerPositionCode | null =
+      manualPosition ?? reliablePositionLabel;
+
     return {
       rawScore,
       player: {
@@ -674,7 +813,9 @@ export function predictProbableStartingLineup(params: {
         authorizedName: acc.authorizedName,
         dorsalMostFrequent,
         esPortera,
-        reliablePositionLabel: esPortera ? 'POR' : null,
+        reliablePositionLabel,
+        manualPosition,
+        assignedPosition,
         convocatoriasTotales,
         titularidadesTotales,
         titularidadesUltimos5,
@@ -748,6 +889,22 @@ export function predictProbableStartingLineup(params: {
 
   const allEvaluatedPlayers = [...selectedStarters, ...alternatives];
 
+  const pitchLayout = buildTacticalPitchLayout(selectedStarters);
+  let effectiveFormationSupported = false;
+  let effectiveFormationLabel: string | null = null;
+  let effectiveFormationNote = formationNote;
+
+  if (pitchLayout.manualAssignedCount > 0 && pitchLayout.unassignedCount === 0) {
+    effectiveFormationSupported = true;
+    effectiveFormationLabel = pitchLayout.derivedFormationLabel;
+    effectiveFormationNote =
+      'Distribución táctica construida a partir de las posiciones asignadas manualmente por codjugador y guardadas en IndexedDB (las actas RFFM solo aportan portero="1").';
+  } else if (pitchLayout.manualAssignedCount > 0) {
+    effectiveFormationSupported = false;
+    effectiveFormationLabel = null;
+    effectiveFormationNote = `${pitchLayout.manualAssignedCount} de ${selectedStarters.length} jugadoras del once tienen posición asignada; ${pitchLayout.unassignedCount} figuran como POSICIÓN SIN ASIGNAR (sin inventar demarcaciones).`;
+  }
+
   const reliabilityNotes: string[] = [];
   if (actasAnalyzedCount < 5) {
     reliabilityNotes.push(
@@ -764,12 +921,12 @@ export function predictProbableStartingLineup(params: {
       `Solo figuran ${selectedStarters.length} participantes en las actas cacheadas (no se añaden jugadoras ficticias para completar las 11 plazas).`
     );
   }
-  if (gkCandidates.length === 0) {
+  if (gkCandidates.length === 0 && pitchLayout.goalkeepers.length === 0) {
     reliabilityNotes.push(
       'Las actas cacheadas no marcan ninguna jugadora con el indicador oficial de portería (portero="1").'
     );
   }
-  reliabilityNotes.push(formationNote);
+  reliabilityNotes.push(effectiveFormationNote);
 
   let overallConfidence: LineupConfidenceLevel = 'alta';
   if (actasAnalyzedCount < 3 || selectedStarters.length < 11) {
@@ -789,9 +946,9 @@ export function predictProbableStartingLineup(params: {
     actasIncompleteMinutesCount,
     hasSufficientData: true,
     insufficiencyReason: null,
-    formationSupported: false,
-    formationLabel: null,
-    formationNote,
+    formationSupported: effectiveFormationSupported,
+    formationLabel: effectiveFormationLabel,
+    formationNote: effectiveFormationNote,
     starters: selectedStarters,
     alternatives,
     allEvaluatedPlayers,

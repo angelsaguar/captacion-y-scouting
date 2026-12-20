@@ -47,6 +47,14 @@ import {
   resolvePlayerVisibleIdentity,
 } from '@/lib/rffmPlayerStatsStore';
 import {
+  getPlayerAssignedPosition,
+  hydratePlayerPositionsFromIndexedDb,
+  loadScopedPlayerPositions,
+  PLAYER_POSITIONS_UPDATED_EVENT,
+  PlayerPositionCode,
+  savePlayerPositionAsync,
+} from '@/lib/playerPositionsStore';
+import {
   buildStatisticalReport,
   CalendarJornadaStatus,
   ReportPlayerRef,
@@ -56,6 +64,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { TeamCompetitionConfig } from '@/types/competitions';
 import { JornadaStretchFilter, JornadaStretchMode } from '@/types/rffmPlayerStats';
 import { TeamCollectiveStats } from '@/types/rivals';
+import { PlayerPositionSelect } from './PlayerPositionSelect';
 import { ProbableLineupPitchSection } from './ProbableLineupPitchSection';
 import {
   DataQualityBadge,
@@ -175,6 +184,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
   const [selectedCompareKeys, setSelectedCompareKeys] = useState<string[]>([]);
   const [compareMetric, setCompareMetric] = useState<'minutos' | 'goles' | 'participacion'>('minutos');
   const [playerCacheVersion, setPlayerCacheVersion] = useState(0);
+  const [positionsVersion, setPositionsVersion] = useState(0);
   const [isPrintMode, setIsPrintMode] = useState(false);
 
   // Reset all team-scoped local UI states whenever club team, competition/group, or selected rival changes
@@ -187,12 +197,18 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
     setShowAuthorizedNames(Boolean(canRevealAuthorizedNames && isSeniorDefaultCategory));
   }, [scopeSignature, canRevealAuthorizedNames, isSeniorDefaultCategory]);
 
-  // Listen for external player cache updates (read-only refresh if user synced in another modal)
+  // Listen for external player cache and position updates (read-only refresh + permanent IndexedDB positions)
   useEffect(() => {
     const onUpdated = () => setPlayerCacheVersion((v) => v + 1);
+    const onPositionsUpdated = () => setPositionsVersion((v) => v + 1);
     window.addEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+    window.addEventListener(PLAYER_POSITIONS_UPDATED_EVENT, onPositionsUpdated);
     void hydrateRffmPlayerStatsFromIndexedDb().catch(() => {});
-    return () => window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+    void hydratePlayerPositionsFromIndexedDb().catch(() => {});
+    return () => {
+      window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, onUpdated);
+      window.removeEventListener(PLAYER_POSITIONS_UPDATED_EVENT, onPositionsUpdated);
+    };
   }, []);
 
   // Mark document body and document.title so Chrome print header & multi-page A4 rules never show legacy title
@@ -227,11 +243,37 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
     [competitionConfig]
   );
 
-  const playerCache = useMemo(() => {
+  const activeScopeParams = useMemo(() => {
     if (!activeTeam) return null;
-    const sp = getScopeParamsForTeam(competitionConfig, activeTeam);
-    return loadTeamPlayerStatsCache(sp, activeTeam.name, duration.totalMinutes);
-  }, [competitionConfig, activeTeam, duration.totalMinutes, playerCacheVersion]);
+    return getScopeParamsForTeam(competitionConfig, activeTeam);
+  }, [competitionConfig, activeTeam]);
+
+  const playerCache = useMemo(() => {
+    if (!activeTeam || !activeScopeParams) return null;
+    return loadTeamPlayerStatsCache(activeScopeParams, activeTeam.name, duration.totalMinutes);
+  }, [activeScopeParams, activeTeam, duration.totalMinutes, playerCacheVersion]);
+
+  const manualPositionsMap = useMemo(() => {
+    if (!activeScopeParams) return {};
+    return loadScopedPlayerPositions(activeScopeParams);
+  }, [activeScopeParams, positionsVersion]);
+
+  const handleAssignPlayerPosition = async (
+    player: { codjugador?: string | null; playerKey?: string | null },
+    nextPosition: PlayerPositionCode | null
+  ): Promise<boolean> => {
+    if (!activeScopeParams || !activeTeam) return false;
+    const res = await savePlayerPositionAsync({
+      scope: activeScopeParams,
+      teamDisplayName: activeTeam.name,
+      player,
+      position: nextPosition,
+    });
+    if (res.saved) {
+      setPositionsVersion((v) => v + 1);
+    }
+    return res.saved;
+  };
 
   const report: StatisticalReportData | null = useMemo(() => {
     if (!activeTeam) return null;
@@ -241,6 +283,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
       selectedTeamId: activeTeam.id,
       allCollectiveStats: stats,
       playerCache,
+      manualPositionsByCodjugador: manualPositionsMap,
       stretch,
       showFullNames: showFullNamesActive,
     });
@@ -250,6 +293,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
     competitionConfig,
     stats,
     playerCache,
+    manualPositionsMap,
     stretch,
     showFullNamesActive,
   ]);
@@ -1589,6 +1633,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
                 <thead className="bg-slate-950 text-slate-400 uppercase text-[10px] font-black print:bg-slate-100 print:text-slate-700">
                   <tr>
                     <th className="px-3 py-2">Participante</th>
+                    <th className="px-2 py-2">POSICIÓN</th>
                     <th className="px-2 py-2 text-center">Dorsal</th>
                     <th className="px-2 py-2 text-center">Conv</th>
                     <th className="px-2 py-2 text-center">PJ</th>
@@ -1604,15 +1649,33 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
                 <tbody className="divide-y divide-slate-800 print:divide-slate-200 text-slate-200 print:text-slate-900">
                   {individual.players.map((p) => {
                     const hasValidMin = p.partidosConMinutosCompletos > 0;
+                    const playerLabel = formatPlayerLabel(individual.playersByKey[p.playerKey], false);
+                    const assignedManualPos = getPlayerAssignedPosition(manualPositionsMap, {
+                      codjugador: p.codjugador,
+                      playerKey: p.playerKey,
+                    });
                     return (
                       <tr key={p.playerKey} className="print:break-inside-avoid">
                         <td className="px-3 py-2 font-bold">
-                          {formatPlayerLabel(individual.playersByKey[p.playerKey], false)}
+                          {playerLabel}
                           {p.esPortera && (
                             <span className="ml-1.5 text-[9px] px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-300 print:bg-slate-200 print:text-slate-800 font-black">
                               POR
                             </span>
                           )}
+                        </td>
+                        <td className="px-2 py-2 whitespace-nowrap">
+                          <PlayerPositionSelect
+                            compact
+                            value={assignedManualPos}
+                            playerLabel={playerLabel}
+                            onChange={(nextPos) =>
+                              handleAssignPlayerPosition(
+                                { codjugador: p.codjugador, playerKey: p.playerKey },
+                                nextPos
+                              )
+                            }
+                          />
                         </td>
                         <td className="px-2 py-2 text-center font-mono">#{p.dorsalMostFrequent}</td>
                         <td className="px-2 py-2 text-center">{p.partidosConvocado}</td>
@@ -1778,6 +1841,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
       <ProbableLineupPitchSection
         prediction={probableLineup}
         showFullNamesActive={showFullNamesActive}
+        onAssignPosition={handleAssignPlayerPosition}
       />
 
       {/* =====================================================================
