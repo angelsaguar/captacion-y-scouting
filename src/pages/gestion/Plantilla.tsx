@@ -16,6 +16,10 @@ import {
   resolveCanonicalTeamId,
   runTrainingSessionsIsolationAuditAndMigration,
 } from '@/lib/trainingIsolation';
+import {
+  computePlayerTrainingAttendance,
+  loadCountedTrainingSessionsForTeam,
+} from '@/lib/trainingAttendance';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { 
   Users, 
@@ -798,9 +802,7 @@ function DetailedPerformanceDossier({ player, stats, allPlayers = [] }: { player
   const assists = stats.asistencias || 0;
   const yellowCards = stats.tarjetas_amarillas || 0;
   const redCards = stats.tarjetas_rojas || 0;
-  const attendance = stats.asistencia_entrenamientos !== undefined && stats.asistencia_entrenamientos !== null
-    ? stats.asistencia_entrenamientos
-    : (player.asistencia_entrenamientos ?? 100);
+  const attendance = stats.asistencia_entrenamientos ?? 0;
   const golesEncajados = matchStatsSummary.goalsConceded ?? stats.goles_encajados ?? player.goles_encajados ?? 0;
 
   // Position-specific registered attributes for Page 2
@@ -2776,6 +2778,7 @@ export default function Plantilla() {
     return CLUB_TEAMS[0];
   });
   const [subView, setSubView] = useState<'roster' | 'calendar'>('roster');
+  const [, setAttendanceSyncTick] = useState(0);
   const [players, setPlayers] = useState<TeamPlayer[]>([]);
   const [scoutingSignedPlayers, setScoutingSignedPlayers] = useState<Player[]>([]);
   const [showAddForm, setShowAddForm] = useState(false);
@@ -2883,49 +2886,12 @@ export default function Plantilla() {
     const isDf = pos.includes('DEFENSA') || pos.includes('CENTRAL') || pos.includes('LATERAL') || pos.includes('DFC') || pos.includes('DF');
     const isMf = pos.includes('MEDIO') || pos.includes('INTERIOR') || pos.includes('PUNTA') || pos.includes('MCO') || pos.includes('MC');
     
-    // 1. Calculate training attendance dynamically across all team_sessions_ keys
-    let dynamicAttendance = player.asistencia_entrenamientos ?? 100;
-    let sessionsWithPlayer = 0;
-    let presentCount = 0;
-
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && key.startsWith('team_sessions_')) {
-        try {
-          const sessionsArr = JSON.parse(localStorage.getItem(key) || '[]');
-          if (Array.isArray(sessionsArr)) {
-            sessionsArr.forEach((s: any) => {
-              if (s.tipo === 'Entrenamiento' && Array.isArray(s.records)) {
-                const record = s.records.find((r: any) => 
-                  r.playerId === player.id || 
-                  (r.id && r.id === player.id) ||
-                  (r.nombre && r.nombre.toLowerCase().trim() === `${player.nombre} ${player.apellidos}`.toLowerCase().trim()) ||
-                  (r.nombre && r.nombre.toLowerCase().trim() === player.nombre.toLowerCase().trim()) ||
-                  isPlayerMatch(r, player)
-                );
-                if (record) {
-                  sessionsWithPlayer += 1;
-                  if (
-                    record.status === 'Presente' || 
-                    record.status === 'Retraso' || 
-                    record.status === 'Justificado' || 
-                    record.status === 'Lesionado'
-                  ) {
-                    presentCount += 1;
-                  }
-                }
-              }
-            });
-          }
-        } catch (e) {
-          console.error("Error reading sessions in getPlayerStats", e);
-        }
-      }
-    }
-
-    if (sessionsWithPlayer > 0) {
-      dynamicAttendance = Math.round((presentCount / sessionsWithPlayer) * 100);
-    }
+    // 1. Calculate training attendance dynamically using the exact same rules and sessions as Estadísticas
+    const teamSessions = loadCountedTrainingSessionsForTeam(selectedTeam);
+    const attendanceResult = computePlayerTrainingAttendance(teamSessions, player, {
+      alreadyFiltered: true,
+    });
+    const dynamicAttendance = attendanceResult.percentage;
 
     // 2. Load Match History and Granular Match Statistics across all team_matches_ keys
     const foundMatches: any[] = [];
@@ -3418,13 +3384,19 @@ export default function Plantilla() {
 
     const handleSync = () => {
       loadTeamRoster();
+      setAttendanceSyncTick(v => v + 1);
+    };
+    const handleSessionSync = () => {
+      setAttendanceSyncTick(v => v + 1);
     };
 
     window.addEventListener('player-updated', handleSync);
     window.addEventListener('storage', handleSync);
+    window.addEventListener('session-updated', handleSessionSync);
     return () => {
       window.removeEventListener('player-updated', handleSync);
       window.removeEventListener('storage', handleSync);
+      window.removeEventListener('session-updated', handleSessionSync);
     };
   }, [selectedTeam]);
 
@@ -3670,7 +3642,8 @@ export default function Plantilla() {
             if (periodEval && (Object.keys(periodEval.stats).length > 0 || Object.keys(periodEval.attributes).length > 0)) {
               setStatsForm({
                 ...activeBaseStats,
-                ...periodEval.stats
+                ...periodEval.stats,
+                asistencia_entrenamientos: activeBaseStats.asistencia_entrenamientos
               });
               setEditableAttributes({
                 ...baseAttrMap,
@@ -3712,7 +3685,8 @@ export default function Plantilla() {
       if (periodEval && (Object.keys(periodEval.stats).length > 0 || Object.keys(periodEval.attributes).length > 0)) {
         setStatsForm({
           ...activeBaseStats,
-          ...periodEval.stats
+          ...periodEval.stats,
+          asistencia_entrenamientos: activeBaseStats.asistencia_entrenamientos
         });
         setEditableAttributes({
           ...baseAttrMap,
@@ -5043,7 +5017,7 @@ export default function Plantilla() {
                 const baseStats = getPlayerStats(selectedPlayerProfile);
                 const periodEval = evaluations[selectedPlayerProfile.id]?.[selectedPeriod];
                 const currentStats = (periodEval && periodEval.stats && Object.keys(periodEval.stats).length > 0)
-                  ? { ...baseStats, ...periodEval.stats }
+                  ? { ...baseStats, ...periodEval.stats, asistencia_entrenamientos: baseStats.asistencia_entrenamientos }
                   : baseStats;
                 return isEditingStats ? (
                   <form onSubmit={handleSavePlayerStats} className="space-y-4 text-left w-full">
@@ -5114,14 +5088,15 @@ export default function Plantilla() {
                           />
                         </div>
                         <div>
-                          <label className="text-[10px] text-slate-400 font-bold uppercase">Asistencia Entrenamientos (%)</label>
+                          <label className="text-[10px] text-slate-400 font-bold uppercase">Asistencia Entrenamientos (%) · Automática</label>
                           <input 
                             type="number" 
                             min="0"
                             max="100"
-                            value={statsForm.asistencia_entrenamientos}
-                            onChange={(e) => setStatsForm({...statsForm, asistencia_entrenamientos: parseInt(e.target.value) || 0})}
-                            className="w-full bg-slate-950 border border-slate-800 hover:border-slate-700 rounded-xl p-2 text-xs text-white focus:outline-none focus:border-blue-500 mt-1 font-semibold"
+                            readOnly
+                            value={baseStats.asistencia_entrenamientos}
+                            title="Calculada automáticamente desde las sesiones registradas en Asistencia"
+                            className="w-full bg-slate-950/60 border border-slate-800 rounded-xl p-2 text-xs text-amber-400 focus:outline-none mt-1 font-semibold opacity-85 cursor-not-allowed"
                           />
                         </div>
                       </div>

@@ -60,6 +60,7 @@ import {
   subscribeToTeamMatchesFromFirestore,
   upsertTeamMatchesToFirestore
 } from '@/lib/firestoreMatches';
+import { computeTeamTrainingAttendanceSummary } from '@/lib/trainingAttendance';
 
 interface TeamPlayer {
   id: string;
@@ -561,74 +562,26 @@ export default function Estadisticas() {
     setCardsData(accumulatedList.filter(p => p.amarillas > 0 || p.rojas > 0).sort((a, b) => (b.amarillas + b.rojas * 2) - (a.amarillas + a.rojas * 2)));
     setGoalkeepersConceded(accumulatedList.filter(p => p.posicion === 'PORTERO').sort((a, b) => a.goles_encajados - b.goles_encajados));
     
-    // 3. Fetch Sessions (Attendance)
+    // 3. Fetch Sessions (Attendance) using unified training attendance rules
     const sessionsKey = `team_sessions_${selectedTeam}`;
     const savedSessions = localStorage.getItem(sessionsKey);
-    const sessionsList: any[] = savedSessions ? JSON.parse(savedSessions) : [];
+    let sessionsList: any[] = [];
+    try {
+      const parsed = savedSessions ? JSON.parse(savedSessions) : [];
+      sessionsList = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      sessionsList = [];
+    }
 
-    let totalAttendanceRecords = 0;
-    let presentRecords = 0;
-    const statusCounts: Record<string, number> = {
-      Presente: 0,
-      Retraso: 0,
-      'No Justificó': 0,
-      Justificado: 0,
-      Lesionado: 0
-    };
+    const {
+      attendanceData: attChartData,
+      overallAttendanceRate: attendanceRate,
+      sessionTrendData: trend,
+      playerAttendanceRank: playerAttendanceRankList,
+    } = computeTeamTrainingAttendanceSummary(sessionsList, playersList, selectedTeam);
 
-    sessionsList.forEach(s => {
-      s.records?.forEach((r: any) => {
-        totalAttendanceRecords++;
-        statusCounts[r.status] = (statusCounts[r.status] || 0) + 1;
-        if (r.status === 'Presente' || r.status === 'Retraso') {
-          presentRecords++;
-        }
-      });
-    });
-
-    const attChartData = Object.entries(statusCounts).map(([name, value]) => ({ name, value }));
     setAttendanceData(attChartData);
-
-    const attendanceRate = totalAttendanceRecords > 0 
-      ? Math.round((presentRecords / totalAttendanceRecords) * 100) 
-      : 0;
-
-    // Attendance Trend by session
-    const trend = sessionsList
-      .map((s: any) => {
-        const total = s.records?.length || 0;
-        const present = s.records?.filter((r: any) => r.status === 'Presente' || r.status === 'Retraso').length || 0;
-        const rate = total > 0 ? Math.round((present / total) * 100) : 0;
-        return {
-          fecha: s.fecha ? s.fecha.split('-').slice(1).join('/') : '',
-          Asistencia: rate,
-          tipo: s.tipo
-        };
-      })
-      .reverse();
     setSessionTrendData(trend);
-
-    // Player attendance rankings
-    const playerAttendanceMap: Record<string, { nombre: string; total: number; present: number }> = {};
-    playersList.forEach(p => {
-      playerAttendanceMap[p.id] = { nombre: p.nombre + ' ' + (p.apellidos ? p.apellidos.substring(0, 1) + '.' : ''), total: 0, present: 0 };
-    });
-    sessionsList.forEach((s: any) => {
-      s.records?.forEach((r: any) => {
-        if (playerAttendanceMap[r.playerId]) {
-          playerAttendanceMap[r.playerId].total += 1;
-          if (r.status === 'Presente' || r.status === 'Retraso') {
-            playerAttendanceMap[r.playerId].present += 1;
-          }
-        }
-      });
-    });
-    const playerAttendanceRankList = Object.values(playerAttendanceMap)
-      .map(st => ({
-        name: st.nombre,
-        Asistencia: st.total > 0 ? Math.round((st.present / st.total) * 100) : 0
-      }))
-      .sort((a, b) => b.Asistencia - a.Asistencia);
     setPlayerAttendanceRank(playerAttendanceRankList);
 
     // Match participation ranking
@@ -776,6 +729,7 @@ export default function Estadisticas() {
     };
 
     window.addEventListener('storage', handleUpdate);
+    window.addEventListener('session-updated', handleUpdate);
     window.addEventListener('lapoveda_matches_updated', handleUpdate);
     window.addEventListener('lapoveda_firebase_auth_ready', handleFbAuthReady);
     window.addEventListener(ACTAS_DATA_UPDATED, handleUpdate);
@@ -783,6 +737,7 @@ export default function Estadisticas() {
     return () => {
       unsubLive();
       window.removeEventListener('storage', handleUpdate);
+      window.removeEventListener('session-updated', handleUpdate);
       window.removeEventListener('lapoveda_matches_updated', handleUpdate);
       window.removeEventListener('lapoveda_firebase_auth_ready', handleFbAuthReady);
       window.removeEventListener(ACTAS_DATA_UPDATED, handleUpdate);

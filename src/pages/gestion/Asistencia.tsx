@@ -53,6 +53,7 @@ import {
   extractRecordCanonicalTeamId,
   findClubTeamRegistryItem,
   getStrictFullSessionDeduplicationKey,
+  hasMarkedAttendanceStatus,
   isSessionAllowedForActiveTeamView,
   isSessionDeletedByTombstones,
   reconcileMonthlyCalendarAfterSessionDeletion,
@@ -62,6 +63,7 @@ import {
   resolveCanonicalTeamId,
   runTrainingSessionsIsolationAuditAndMigration,
 } from '@/lib/trainingIsolation';
+import { isAttendedStatus } from '@/lib/trainingAttendance';
 
 interface TeamPlayer {
   id: string;
@@ -1771,8 +1773,8 @@ export default function Asistencia() {
   const getSessionStats = (session: AttendanceSession) => {
     const total = (session.records || []).length;
     if (total === 0) return { presentCount: 0, markedCount: 0, total: 0, percentage: 0 };
-    const presentCount = session.records.filter(r => r.status === 'Presente' || r.status === 'Retraso').length;
-    const markedCount = session.records.filter(r => r.status && r.status !== ('Pendiente' as any)).length;
+    const presentCount = session.records.filter(r => isAttendedStatus(r.status)).length;
+    const markedCount = session.records.filter(r => hasMarkedAttendanceStatus(r.status)).length;
     return {
       presentCount,
       markedCount,
