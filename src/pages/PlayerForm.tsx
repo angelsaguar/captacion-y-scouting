@@ -38,12 +38,10 @@ import {
 import { 
   ArrowLeft, 
   Save, 
-  Upload, 
   Loader2,
   Calendar as CalendarIcon,
   Plus,
-  X,
-  Trash2
+  X
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Slider } from '@/components/ui/slider';
@@ -57,6 +55,8 @@ import {
   getScoutingLocalPlayers,
   upsertScoutingLocalPlayer,
 } from '@/lib/scoutingPlayersStore';
+import { PlayerPhotoSection } from '@/components/PlayerPhotoSection';
+import { resolvePlayerPhotoUrlForSave } from '@/lib/playerPhoto';
 
 const playerSchema = z.object({
   nombre: z.string().min(1, 'Nombre requerido'),
@@ -361,52 +361,6 @@ export default function PlayerForm() {
     }
   }, [attributes, selectedPosition]);
 
-  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      setPhoto(file);
-      
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const img = new Image();
-        img.onload = () => {
-          const canvas = document.createElement('canvas');
-          const MAX_WIDTH = 350;
-          const MAX_HEIGHT = 350;
-          let width = img.width;
-          let height = img.height;
-
-          if (width > height) {
-            if (width > MAX_WIDTH) {
-              height *= MAX_WIDTH / width;
-              width = MAX_WIDTH;
-            }
-          } else {
-            if (height > MAX_HEIGHT) {
-              width *= MAX_HEIGHT / height;
-              height = MAX_HEIGHT;
-            }
-          }
-
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.drawImage(img, 0, 0, width, height);
-            try {
-              const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
-              form.setValue('foto_url', dataUrl);
-            } catch (err) {
-              console.error('Canvas processing error', err);
-            }
-          }
-        };
-        img.src = event.target?.result as string;
-      };
-      reader.readAsDataURL(file);
-    }
-  };
-
   const onSubmit = async (values: PlayerFormValues) => {
     if (id && user?.role !== 'admin' && user?.role !== 'scout') {
       toast.error('No tienes permisos para editar jugadores.');
@@ -414,36 +368,20 @@ export default function PlayerForm() {
     }
     setLoading(true);
     try {
-      let finalFotoUrl: string | null = null;
-
       if (photo) {
         toast.info('Subiendo imagen...');
-        const fileExt = photo.name.split('.').pop() || 'jpg';
-        const fileName = `${Math.random()}.${fileExt}`;
-        const filePath = `player-photos/${fileName}`;
-
-        // Attempt upload to 'avatars' bucket
-        const { error: uploadError } = await supabase.storage
-          .from('avatars')
-          .upload(filePath, photo, {
-            cacheControl: '3600',
-            upsert: false
-          });
-
-        if (uploadError) {
-          console.warn('Storage Upload Error, using Base64 local fallback:', uploadError);
-          finalFotoUrl = values.foto_url?.trim() || null;
-          toast.success('Imagen guardada en formato optimizado local');
-        } else {
-          const { data: { publicUrl } } = supabase.storage
-            .from('avatars')
-            .getPublicUrl(filePath);
-          
-          finalFotoUrl = publicUrl;
+      }
+      const resolvedPhoto = await resolvePlayerPhotoUrlForSave({
+        photo,
+        fotoUrl: values.foto_url,
+      });
+      const finalFotoUrl: string | null = resolvedPhoto.fotoUrl;
+      if (photo) {
+        if (resolvedPhoto.source === 'storage') {
           toast.success('Imagen subida al servidor correctamente');
+        } else if (resolvedPhoto.source === 'base64') {
+          toast.success('Imagen guardada en formato optimizado local');
         }
-      } else {
-        finalFotoUrl = values.foto_url?.trim() ? values.foto_url.trim() : null;
       }
 
       const activePosition = values.posicion || selectedPosition || 'CENTRAL';
@@ -972,67 +910,15 @@ export default function PlayerForm() {
                 <CardTitle>Perfil</CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
-                <div className="flex flex-col items-center gap-4">
-                  <div className="w-32 h-32 rounded-full bg-slate-900 overflow-hidden border-4 border-slate-700 shadow-lg relative flex items-center justify-center">
-                    {photo ? (
-                      <img src={URL.createObjectURL(photo)} key={photo.name} className="w-full h-full object-cover" />
-                    ) : form.watch('foto_url') ? (
-                      <img src={form.watch('foto_url') || ''} className="w-full h-full object-cover" />
-                    ) : (
-                      <div className="w-full h-full flex flex-col items-center justify-center text-slate-500 bg-slate-950 gap-1">
-                        <Upload className="w-7 h-7 text-slate-400" />
-                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">SIN FOTO</span>
-                      </div>
-                    )}
-                  </div>
-                  
-                  <div className="w-full space-y-2">
-                    <label className="flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white font-bold rounded-xl cursor-pointer transition-all duration-200 shadow-md text-center w-full">
-                      <Upload className="w-4 h-4 text-white" />
-                      <span className="text-xs uppercase tracking-wider">Subir desde Galería</span>
-                      <input 
-                        type="file" 
-                        className="hidden" 
-                        accept="image/*" 
-                        onChange={handlePhotoChange} 
-                      />
-                    </label>
-                    
-                    {(photo || form.watch('foto_url')) && (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          setPhoto(null);
-                          form.setValue('foto_url', '');
-                          toast.info('Foto eliminada. Guarda los cambios para aplicar.');
-                        }}
-                        className="w-full h-9 border-red-500/30 text-red-400 hover:text-red-300 hover:bg-red-500/10 text-xs font-semibold gap-1.5"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Quitar Foto Actual
-                      </Button>
-                    )}
-
-                    <p className="text-[10px] text-slate-500 text-center mt-1.5 italic">
-                      Pulsa para seleccionar de tu carrete o galería de fotos
-                    </p>
-                  </div>
-                </div>
-
-                <div className="space-y-2">
-                  <Label htmlFor="foto_url">URL de la Foto (Opcional)</Label>
-                  <Input 
-                    id="foto_url" 
-                    {...form.register('foto_url')} 
-                    placeholder="https://..." 
-                    className="bg-muted/50 border-slate-700 text-xs"
-                  />
-                  <p className="text-[10px] text-slate-500 italic">
-                    Puedes pegar un enlace directo a una imagen si la subida falla.
-                  </p>
-                </div>
+                <PlayerPhotoSection
+                  photo={photo}
+                  fotoUrl={form.watch('foto_url') || ''}
+                  onPhotoChange={setPhoto}
+                  onFotoUrlChange={(url) => form.setValue('foto_url', url, { shouldDirty: true })}
+                  layout="vertical"
+                  urlLabel="URL de la Foto (Opcional)"
+                  urlInputId="foto_url"
+                />
 
                 <div className="space-y-2">
                   <Label>Estado de Captación</Label>

@@ -462,8 +462,10 @@ export default function PlayerDetail() {
       fetchPlayer();
     };
     window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingUpdated);
+    window.addEventListener('player-updated', handleScoutingUpdated);
     return () => {
       window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingUpdated);
+      window.removeEventListener('player-updated', handleScoutingUpdated);
     };
   }, [id]);
 

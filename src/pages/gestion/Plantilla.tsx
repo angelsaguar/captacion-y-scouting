@@ -72,6 +72,8 @@ import {
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { cn, cleanPhotoUrl, normalizePlayerNameKey, isPlayerMatch } from '@/lib/utils';
+import { PlayerPhotoSection } from '@/components/PlayerPhotoSection';
+import { resolvePlayerPhotoUrlForSave } from '@/lib/playerPhoto';
 import UDLaPovedaLogo from '@/components/layout/UDLaPovedaLogo';
 import TeamMonthlyCalendar from '@/components/gestion/TeamMonthlyCalendar';
 import {
@@ -3103,9 +3105,12 @@ export default function Plantilla() {
   // Edit Roster Player Modal State
   const [editingRosterPlayer, setEditingRosterPlayer] = useState<TeamPlayer | null>(null);
   const [editRosterFormData, setEditRosterFormData] = useState<Partial<TeamPlayer>>({});
+  const [editRosterPhotoFile, setEditRosterPhotoFile] = useState<File | null>(null);
+  const [savingRosterPlayerEdit, setSavingRosterPlayerEdit] = useState(false);
 
   const handleStartEditRosterPlayer = (player: TeamPlayer) => {
     setEditingRosterPlayer(player);
+    setEditRosterPhotoFile(null);
     setEditRosterFormData({
       nombre: player.nombre,
       apellidos: player.apellidos,
@@ -3113,7 +3118,7 @@ export default function Plantilla() {
       dorsal: player.dorsal || '',
       posicion: player.posicion,
       posicion_secundaria: player.posicion_secundaria || '',
-      foto_url: player.foto_url || '',
+      foto_url: cleanPhotoUrl(player.foto_url),
       anio_nacimiento: player.anio_nacimiento,
       lateralidad: player.lateralidad || 'Derecho',
       telefono: player.telefono || '',
@@ -3124,150 +3129,178 @@ export default function Plantilla() {
 
   const handleSaveRosterPlayerEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingRosterPlayer) return;
+    if (!editingRosterPlayer || savingRosterPlayerEdit) return;
 
     if (!editRosterFormData.nombre?.trim() || !editRosterFormData.apellidos?.trim()) {
       toast.error('Nombre y Apellidos son obligatorios');
       return;
     }
 
-    const updatedPlayer: TeamPlayer = {
-      ...editingRosterPlayer,
-      nombre: editRosterFormData.nombre.trim(),
-      apellidos: editRosterFormData.apellidos.trim(),
-      apodo: editRosterFormData.apodo?.trim() || undefined,
-      dorsal: editRosterFormData.dorsal?.trim() || editingRosterPlayer.dorsal,
-      posicion: editRosterFormData.posicion || editingRosterPlayer.posicion,
-      posicion_secundaria: editRosterFormData.posicion_secundaria?.trim() || undefined,
-      foto_url: editRosterFormData.foto_url?.trim() || '',
-      anio_nacimiento: editRosterFormData.anio_nacimiento,
-      lateralidad: editRosterFormData.lateralidad || 'Derecho',
-      telefono: editRosterFormData.telefono?.trim() || undefined,
-      email: editRosterFormData.email?.trim() || undefined,
-      estado_fisico: editRosterFormData.estado_fisico || 'Disponible'
-    };
-
-    // 1. Sync to IndexedDB-backed local scouting storage FIRST so that any reload/listener sees the updated position immediately
-    await ensureScoutingPlayersHydrated().catch(() => []);
-    const scList = getScoutingLocalPlayers();
-    const scNormKey = normalizePlayerNameKey(updatedPlayer.nombre, updatedPlayer.apellidos);
-    const matchedSc = scList.find((p: any) =>
-      (p.id && (p.id === updatedPlayer.id || p.id === editingRosterPlayer.id)) ||
-      normalizePlayerNameKey(p.nombre, p.apellidos) === scNormKey ||
-      isPlayerMatch(p, updatedPlayer) ||
-      isPlayerMatch(p, editingRosterPlayer)
-    );
-    const scPayload = matchedSc
-      ? {
-          ...matchedSc,
-          nombre: updatedPlayer.nombre,
-          apellidos: updatedPlayer.apellidos,
-          apodo: updatedPlayer.apodo || matchedSc.apodo,
-          dorsal: updatedPlayer.dorsal,
-          posicion: updatedPlayer.posicion,
-          posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
-          foto_url: updatedPlayer.foto_url || '',
-          telefono: updatedPlayer.telefono,
-          email: updatedPlayer.email,
-          anio_nacimiento: updatedPlayer.anio_nacimiento,
-          lateralidad: updatedPlayer.lateralidad,
-          estado_fisico: updatedPlayer.estado_fisico,
-        }
-      : {
-          ...updatedPlayer,
-          posicion: updatedPlayer.posicion,
-          posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
-          foto_url: updatedPlayer.foto_url || '',
-          estado: 'Fichado' as const,
-          equipo_asignado: selectedTeam,
-          potencial: (updatedPlayer as any).potencial || 3,
-        };
-    await upsertScoutingLocalPlayer(scPayload).catch(() => {});
-
-    // 2. Sync to all other local team rosters
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith('team_roster_') && k !== `team_roster_${selectedTeam}`) {
-        try {
-          const rawRoster = localStorage.getItem(k);
-          if (rawRoster) {
-            const rosterArr = JSON.parse(rawRoster);
-            let rosterChanged = false;
-            const updatedRoster = rosterArr.map((p: any) => {
-              if (isPlayerMatch(p, updatedPlayer) || isPlayerMatch(p, editingRosterPlayer) || (p.id && p.id === updatedPlayer.id)) {
-                rosterChanged = true;
-                return {
-                  ...p,
-                  nombre: updatedPlayer.nombre,
-                  apellidos: updatedPlayer.apellidos,
-                  apodo: updatedPlayer.apodo,
-                  posicion: updatedPlayer.posicion,
-                  posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
-                  dorsal: updatedPlayer.dorsal,
-                  foto_url: updatedPlayer.foto_url || '',
-                  telefono: updatedPlayer.telefono,
-                  email: updatedPlayer.email,
-                  anio_nacimiento: updatedPlayer.anio_nacimiento,
-                  lateralidad: updatedPlayer.lateralidad,
-                  estado_fisico: updatedPlayer.estado_fisico
-                };
-              }
-              return p;
-            });
-            if (rosterChanged) {
-              localStorage.setItem(k, JSON.stringify(updatedRoster));
-            }
-          }
-        } catch {}
-      }
-    }
-
-    // 3. Update current roster state and save
-    const updatedList = players.map(p => 
-      (p.id === updatedPlayer.id || isPlayerMatch(p, updatedPlayer) || isPlayerMatch(p, editingRosterPlayer)) 
-        ? updatedPlayer 
-        : p
-    );
-    saveRoster(updatedList);
-
-    if (selectedPlayerProfile && (selectedPlayerProfile.id === updatedPlayer.id || isPlayerMatch(selectedPlayerProfile, updatedPlayer) || isPlayerMatch(selectedPlayerProfile, editingRosterPlayer))) {
-      setSelectedPlayerProfile(updatedPlayer);
-    }
-
-    // 4. Sync updated player data to Supabase
+    setSavingRosterPlayerEdit(true);
     try {
-      const payload: any = {
-        id: updatedPlayer.id,
-        nombre: updatedPlayer.nombre,
-        apellidos: updatedPlayer.apellidos,
-        apodo: updatedPlayer.apodo || null,
-        dorsal: updatedPlayer.dorsal || null,
-        posicion: updatedPlayer.posicion,
-        posicion_secundaria: updatedPlayer.posicion_secundaria || null,
-        foto_url: updatedPlayer.foto_url || null,
-        anio_nacimiento: updatedPlayer.anio_nacimiento ? parseInt(updatedPlayer.anio_nacimiento as any) : null,
-        lateralidad: updatedPlayer.lateralidad || 'Derecho',
-        telefono: updatedPlayer.telefono || null,
-        email: updatedPlayer.email || null,
-        estado: 'Fichado',
-        equipo_asignado: selectedTeam,
-        equipo_actual: 'CLUB',
-        es_plantilla: (updatedPlayer as any).origen === 'scouting' ? false : true,
-        origen: (updatedPlayer as any).origen || 'plantilla'
+      if (editRosterPhotoFile) {
+        toast.info('Subiendo imagen...');
+      }
+      const resolvedPhoto = await resolvePlayerPhotoUrlForSave({
+        photo: editRosterPhotoFile,
+        fotoUrl: editRosterFormData.foto_url,
+      });
+      const finalFotoUrl = resolvedPhoto.fotoUrl || '';
+      if (editRosterPhotoFile) {
+        if (resolvedPhoto.source === 'storage') {
+          toast.success('Imagen subida al servidor correctamente');
+        } else if (resolvedPhoto.source === 'base64') {
+          toast.success('Imagen guardada en formato optimizado local');
+        }
+      }
+
+      const updatedPlayer: TeamPlayer = {
+        ...editingRosterPlayer,
+        nombre: editRosterFormData.nombre.trim(),
+        apellidos: editRosterFormData.apellidos.trim(),
+        apodo: editRosterFormData.apodo?.trim() || undefined,
+        dorsal: editRosterFormData.dorsal?.trim() || editingRosterPlayer.dorsal,
+        posicion: editRosterFormData.posicion || editingRosterPlayer.posicion,
+        posicion_secundaria: editRosterFormData.posicion_secundaria?.trim() || undefined,
+        foto_url: finalFotoUrl,
+        anio_nacimiento: editRosterFormData.anio_nacimiento,
+        lateralidad: editRosterFormData.lateralidad || 'Derecho',
+        telefono: editRosterFormData.telefono?.trim() || undefined,
+        email: editRosterFormData.email?.trim() || undefined,
+        estado_fisico: editRosterFormData.estado_fisico || 'Disponible'
       };
 
-      const { error } = await supabase.from('players').upsert(payload);
-      if (error) {
-        console.warn('Supabase upsert failover for player edit:', error);
-        const { fecha_nacimiento, apodo, observador, email, ...fallback } = payload;
-        await supabase.from('players').upsert(fallback);
+      // 1. Sync to IndexedDB-backed local scouting storage FIRST so that any reload/listener sees the updated data immediately
+      await ensureScoutingPlayersHydrated().catch(() => []);
+      const scList = getScoutingLocalPlayers();
+      const scNormKey = normalizePlayerNameKey(updatedPlayer.nombre, updatedPlayer.apellidos);
+      const matchedSc = scList.find((p: any) =>
+        (p.id && (p.id === updatedPlayer.id || p.id === editingRosterPlayer.id)) ||
+        normalizePlayerNameKey(p.nombre, p.apellidos) === scNormKey ||
+        isPlayerMatch(p, updatedPlayer) ||
+        isPlayerMatch(p, editingRosterPlayer)
+      );
+      const scPayload = matchedSc
+        ? {
+            ...matchedSc,
+            nombre: updatedPlayer.nombre,
+            apellidos: updatedPlayer.apellidos,
+            apodo: updatedPlayer.apodo || matchedSc.apodo,
+            dorsal: updatedPlayer.dorsal,
+            posicion: updatedPlayer.posicion,
+            posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
+            foto_url: updatedPlayer.foto_url || '',
+            telefono: updatedPlayer.telefono,
+            email: updatedPlayer.email,
+            anio_nacimiento: updatedPlayer.anio_nacimiento,
+            lateralidad: updatedPlayer.lateralidad,
+            estado_fisico: updatedPlayer.estado_fisico,
+          }
+        : {
+            ...updatedPlayer,
+            posicion: updatedPlayer.posicion,
+            posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
+            foto_url: updatedPlayer.foto_url || '',
+            estado: 'Fichado' as const,
+            equipo_asignado: selectedTeam,
+            potencial: (updatedPlayer as any).potencial || 3,
+          };
+      const scRes = await upsertScoutingLocalPlayer(scPayload);
+      if (!scRes.ok) {
+        toast.error(scRes.error || 'No se pudo guardar la ficha en IndexedDB');
+        return;
       }
-    } catch (dbErr) {
-      console.warn('Could not sync player edit to Supabase:', dbErr);
-    }
 
-    toast.success(`Datos de ${updatedPlayer.nombre} ${updatedPlayer.apellidos} actualizados correctamente.`);
-    setEditingRosterPlayer(null);
+      // 2. Sync to all other local team rosters
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('team_roster_') && k !== `team_roster_${selectedTeam}`) {
+          try {
+            const rawRoster = localStorage.getItem(k);
+            if (rawRoster) {
+              const rosterArr = JSON.parse(rawRoster);
+              let rosterChanged = false;
+              const updatedRoster = rosterArr.map((p: any) => {
+                if (isPlayerMatch(p, updatedPlayer) || isPlayerMatch(p, editingRosterPlayer) || (p.id && p.id === updatedPlayer.id)) {
+                  rosterChanged = true;
+                  return {
+                    ...p,
+                    nombre: updatedPlayer.nombre,
+                    apellidos: updatedPlayer.apellidos,
+                    apodo: updatedPlayer.apodo,
+                    posicion: updatedPlayer.posicion,
+                    posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
+                    dorsal: updatedPlayer.dorsal,
+                    foto_url: updatedPlayer.foto_url || '',
+                    telefono: updatedPlayer.telefono,
+                    email: updatedPlayer.email,
+                    anio_nacimiento: updatedPlayer.anio_nacimiento,
+                    lateralidad: updatedPlayer.lateralidad,
+                    estado_fisico: updatedPlayer.estado_fisico
+                  };
+                }
+                return p;
+              });
+              if (rosterChanged) {
+                try {
+                  localStorage.setItem(k, JSON.stringify(updatedRoster));
+                } catch {}
+              }
+            }
+          } catch {}
+        }
+      }
+
+      // 3. Sync updated player data to Supabase before dispatching roster events
+      try {
+        const payload: any = {
+          id: updatedPlayer.id,
+          nombre: updatedPlayer.nombre,
+          apellidos: updatedPlayer.apellidos,
+          apodo: updatedPlayer.apodo || null,
+          dorsal: updatedPlayer.dorsal || null,
+          posicion: updatedPlayer.posicion,
+          posicion_secundaria: updatedPlayer.posicion_secundaria || null,
+          foto_url: updatedPlayer.foto_url || null,
+          anio_nacimiento: updatedPlayer.anio_nacimiento ? parseInt(updatedPlayer.anio_nacimiento as any) : null,
+          lateralidad: updatedPlayer.lateralidad || 'Derecho',
+          telefono: updatedPlayer.telefono || null,
+          email: updatedPlayer.email || null,
+          estado: 'Fichado',
+          equipo_asignado: selectedTeam,
+          equipo_actual: 'CLUB',
+          es_plantilla: (updatedPlayer as any).origen === 'scouting' ? false : true,
+          origen: (updatedPlayer as any).origen || 'plantilla'
+        };
+
+        const { error } = await supabase.from('players').upsert(payload);
+        if (error) {
+          console.warn('Supabase upsert failover for player edit:', error);
+          const { fecha_nacimiento, apodo, observador, email, ...fallback } = payload;
+          await supabase.from('players').upsert(fallback);
+        }
+      } catch (dbErr) {
+        console.warn('Could not sync player edit to Supabase:', dbErr);
+      }
+
+      // 4. Update current roster state, save and broadcast updates
+      const updatedList = players.map(p => 
+        (p.id === updatedPlayer.id || isPlayerMatch(p, updatedPlayer) || isPlayerMatch(p, editingRosterPlayer)) 
+          ? updatedPlayer 
+          : p
+      );
+      saveRoster(updatedList);
+
+      if (selectedPlayerProfile && (selectedPlayerProfile.id === updatedPlayer.id || isPlayerMatch(selectedPlayerProfile, updatedPlayer) || isPlayerMatch(selectedPlayerProfile, editingRosterPlayer))) {
+        setSelectedPlayerProfile(updatedPlayer);
+      }
+
+      toast.success(`Datos de ${updatedPlayer.nombre} ${updatedPlayer.apellidos} actualizados correctamente.`);
+      setEditRosterPhotoFile(null);
+      setEditingRosterPlayer(null);
+    } finally {
+      setSavingRosterPlayerEdit(false);
+    }
   };
 
   const loadTeamRoster = () => {
@@ -4131,7 +4164,11 @@ export default function Plantilla() {
 
   const saveRoster = (updated: TeamPlayer[]) => {
     setPlayers(updated);
-    localStorage.setItem(`team_roster_${selectedTeam}`, JSON.stringify(updated));
+    try {
+      localStorage.setItem(`team_roster_${selectedTeam}`, JSON.stringify(updated));
+    } catch (e) {
+      console.warn('localStorage quota warning saving team roster:', e);
+    }
     window.dispatchEvent(new CustomEvent('player-updated', { detail: { team: selectedTeam } }));
     window.dispatchEvent(new Event('storage'));
   };
@@ -6555,7 +6592,10 @@ export default function Plantilla() {
               </div>
               <button 
                 type="button" 
-                onClick={() => setEditingRosterPlayer(null)}
+                onClick={() => {
+                  setEditRosterPhotoFile(null);
+                  setEditingRosterPlayer(null);
+                }}
                 className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 transition-colors"
               >
                 ✕
@@ -6563,6 +6603,18 @@ export default function Plantilla() {
             </div>
 
             <form onSubmit={handleSaveRosterPlayerEdit} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
+              <PlayerPhotoSection
+                photo={editRosterPhotoFile}
+                fotoUrl={editRosterFormData.foto_url || ''}
+                onPhotoChange={setEditRosterPhotoFile}
+                onFotoUrlChange={(url) =>
+                  setEditRosterFormData((prev) => ({ ...prev, foto_url: url }))
+                }
+                layout="compact"
+                urlLabel="URL Foto de Perfil"
+                urlInputId="plantilla_edit_foto_url"
+              />
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="text-xs font-semibold text-slate-300 block mb-1">Nombre *</label>
@@ -6707,31 +6759,25 @@ export default function Plantilla() {
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-300 block mb-1">URL Foto de Perfil</label>
-                <input 
-                  type="url" 
-                  value={editRosterFormData.foto_url || ''}
-                  onChange={(e) => setEditRosterFormData({ ...editRosterFormData, foto_url: e.target.value })}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition-colors"
-                  placeholder="https://..."
-                />
-              </div>
-
               <div className="pt-4 border-t border-slate-800 flex justify-end gap-3">
                 <Button 
                   type="button" 
                   variant="outline"
-                  onClick={() => setEditingRosterPlayer(null)}
+                  disabled={savingRosterPlayerEdit}
+                  onClick={() => {
+                    setEditRosterPhotoFile(null);
+                    setEditingRosterPlayer(null);
+                  }}
                   className="border-slate-700 text-slate-300 hover:text-white"
                 >
                   Cancelar
                 </Button>
                 <Button 
                   type="submit" 
+                  disabled={savingRosterPlayerEdit}
                   className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
                 >
-                  <Save className="w-4 h-4 mr-2" /> Guardar Cambios
+                  <Save className="w-4 h-4 mr-2" /> {savingRosterPlayerEdit ? 'Guardando...' : 'Guardar Cambios'}
                 </Button>
               </div>
             </form>
