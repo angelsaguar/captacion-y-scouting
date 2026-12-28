@@ -4,6 +4,7 @@ import { getRivalCrestSync, getRivalCrest, getRivalInitials, normalizeRivalKey }
 
 interface RivalBadgeProps {
   rivalName: string;
+  fallbackCrestUrl?: string;
   className?: string;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl' | 'custom';
   showUploadOverlay?: boolean;
@@ -14,6 +15,7 @@ interface RivalBadgeProps {
 
 export default function RivalBadge({
   rivalName,
+  fallbackCrestUrl,
   className = '',
   size = 'md',
   showUploadOverlay = false,
@@ -22,6 +24,11 @@ export default function RivalBadge({
   imgClassName = ''
 }: RivalBadgeProps) {
   const [crestUrl, setCrestUrl] = useState<string | null>(() => getRivalCrestSync(rivalName));
+  const [fallbackFailed, setFallbackFailed] = useState<boolean>(false);
+
+  useEffect(() => {
+    setFallbackFailed(false);
+  }, [fallbackCrestUrl, rivalName]);
 
   useEffect(() => {
     let isMounted = true;
@@ -63,6 +70,9 @@ export default function RivalBadge({
   }[size];
 
   const initials = getRivalInitials(rivalName);
+  const cleanFallbackUrl = !fallbackFailed ? String(fallbackCrestUrl || '').trim() : '';
+  const effectiveCrestUrl = crestUrl || cleanFallbackUrl || null;
+  const isUsingFallback = !crestUrl && Boolean(cleanFallbackUrl);
 
   return (
     <div
@@ -72,13 +82,20 @@ export default function RivalBadge({
       onClick={onUploadClick}
       title={title || `Escudo de ${rivalName || 'Equipo Rival'}`}
     >
-      {crestUrl ? (
+      {effectiveCrestUrl ? (
         <div className="w-full h-full p-0.5 rounded-2xl flex items-center justify-center overflow-hidden bg-white/95 shadow-md border border-slate-700/50">
           <img
-            src={crestUrl}
+            src={effectiveCrestUrl}
             alt={`Escudo ${rivalName}`}
             className={`w-full h-full object-contain drop-shadow-xs transition-transform duration-200 group-hover:scale-105 ${imgClassName}`}
             loading="lazy"
+            onError={() => {
+              if (isUsingFallback) {
+                setFallbackFailed(true);
+              } else {
+                setCrestUrl(null);
+              }
+            }}
           />
         </div>
       ) : (
@@ -96,7 +113,7 @@ export default function RivalBadge({
         <div className="absolute inset-0 bg-black/60 opacity-0 group-hover:opacity-100 transition-opacity rounded-2xl flex flex-col items-center justify-center text-white backdrop-blur-[1px] z-10 p-0.5">
           <Upload className="w-3.5 h-3.5 text-cyan-300 animate-bounce" />
           <span className="text-[7.5px] font-black uppercase tracking-tight text-cyan-200 leading-none mt-0.5">
-            {crestUrl ? 'Cambiar' : 'Subir'}
+            {effectiveCrestUrl ? 'Cambiar' : 'Subir'}
           </span>
         </div>
       )}

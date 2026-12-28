@@ -69,7 +69,9 @@ import {
   Flame,
   CheckCircle2,
   MessageSquareQuote,
-  Star
+  Star,
+  ChevronDown,
+  ChevronUp
 } from 'lucide-react';
 import html2canvas from 'html2canvas';
 import { toPng } from 'html-to-image';
@@ -95,6 +97,13 @@ import {
 } from '@/lib/teamCompetitions';
 import { ensureTeamCompetitionMatchesLoaded } from '@/lib/rffmPlayerStatsStore';
 import TeamCompetitionManagerModal from '@/components/competitions/TeamCompetitionManagerModal';
+import {
+  formatMatchDateDisplay,
+  reconcileOfficialLeagueMatchesFromCalendar,
+  resolveAppDisplayJornada,
+  resolveOfficialMatchScore,
+  type RffmMatchMeta,
+} from '@/lib/rffmTeamMatchesImporter';
 import { 
   getPlayerActaStats, 
   getRivalActaStats, 
@@ -164,6 +173,7 @@ interface Match {
     totales_equipo?: any;
     cronometro?: any;
     has_live_stats?: boolean;
+    rffm_meta?: Partial<RffmMatchMeta>;
   };
 }
 
@@ -195,6 +205,112 @@ export const calculateDefaultCitacionHora = (matchHora: string): string => {
   return '1h 15m antes del encuentro';
 };
 
+function OfficialTeamCrest({
+  crestUrl,
+  teamName,
+}: {
+  crestUrl?: string;
+  teamName: string;
+}) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const cleanUrl = String(crestUrl || '').trim();
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [cleanUrl]);
+
+  if (cleanUrl && !imgFailed) {
+    return (
+      <div className="w-11 h-11 p-1 rounded-xl bg-white/95 flex items-center justify-center shadow-lg border border-slate-700/60 overflow-hidden shrink-0">
+        <img
+          src={cleanUrl}
+          alt={`Escudo ${teamName}`}
+          className="w-full h-full object-contain"
+          loading="lazy"
+          onError={() => setImgFailed(true)}
+        />
+      </div>
+    );
+  }
+
+  return <RivalBadge rivalName={teamName} size="md" />;
+}
+
+function ClubMatchCrest({
+  crestUrl,
+  alt = 'Escudo Club',
+}: {
+  crestUrl?: string;
+  alt?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  const cleanUrl = String(crestUrl || '').trim();
+
+  useEffect(() => {
+    setFailed(false);
+  }, [cleanUrl]);
+
+  if (cleanUrl && !failed) {
+    return (
+      <img
+        src={cleanUrl}
+        alt={alt}
+        className="w-full h-full object-contain"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+
+  return <UDLaPovedaLogo className="w-full h-full" />;
+}
+
+function MatchScoreCenter({
+  hasScore,
+  homeGoals,
+  awayGoals,
+  isPendingBadge = false,
+  emptyLabel = 'VS',
+  venueLabel,
+}: {
+  hasScore: boolean;
+  homeGoals: number;
+  awayGoals: number;
+  isPendingBadge?: boolean;
+  emptyLabel?: string;
+  venueLabel: string;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center w-1/3 text-center">
+      {hasScore ? (
+        <div className="flex flex-col items-center gap-1">
+          <div className="flex items-center gap-3">
+            <span className="text-2xl md:text-3xl font-black text-white bg-slate-950/80 border border-slate-750 px-3 py-1 rounded-xl shadow-inner">
+              {homeGoals}
+            </span>
+            <span className="text-slate-400 font-black text-lg">-</span>
+            <span className="text-2xl md:text-3xl font-black text-white bg-slate-950/80 border border-slate-750 px-3 py-1 rounded-xl shadow-inner">
+              {awayGoals}
+            </span>
+          </div>
+          {isPendingBadge && (
+            <span className="text-[9px] font-black uppercase tracking-wider text-cyan-300 bg-cyan-950/80 border border-cyan-500/30 px-2 py-0.5 rounded-full">
+              Marcador Registrado
+            </span>
+          )}
+        </div>
+      ) : (
+        <div className="text-xs text-white font-black bg-slate-950 px-3.5 py-1.5 rounded-full uppercase tracking-wider border border-slate-750 shadow-sm">
+          {emptyLabel}
+        </div>
+      )}
+      <span className="text-[10px] text-slate-200 font-bold uppercase tracking-wider mt-2 flex items-center justify-center gap-1">
+        <MapPin className="w-3 h-3 text-red-400 shrink-0" />
+        <span className="line-clamp-1">{venueLabel}</span>
+      </span>
+    </div>
+  );
+}
+
 export default function Partidos() {
   const [selectedTeam, setSelectedTeam] = useState<string>(CLUB_TEAMS[0]);
   const isFemaleTeam = selectedTeam.trim().toUpperCase() === 'SENIOR FEMENINO' || selectedTeam.toUpperCase().includes('FEMENIN');
@@ -224,6 +340,7 @@ export default function Partidos() {
   // Competition & URLs manager modal
   const [showCompModal, setShowCompModal] = useState(false);
   const [compVersion, setCompVersion] = useState(0);
+  const [showPreAppOfficialRounds, setShowPreAppOfficialRounds] = useState(false);
 
   useEffect(() => {
     const handleCompUpdated = () => setCompVersion(v => v + 1);
@@ -276,6 +393,11 @@ export default function Partidos() {
       .then(() => {
         if (cancelled) return false;
         return ensureTeamCompetitionMatchesLoaded(selectedTeam);
+      })
+      .then(() => {
+        if (!cancelled) {
+          setCompVersion(v => v + 1);
+        }
       })
       .catch(() => false);
     return () => {
@@ -599,16 +721,50 @@ export default function Partidos() {
     setSavedMatchPlanId(null);
 
     if (targetMatch.rival) {
+      // Load local cached plan for this exact match first (prefer match date, fallback to rival name)
+      try {
+        const localRaw = localStorage.getItem(`team_gameplans_${selectedTeam}`);
+        if (localRaw) {
+          const parsedPlans = JSON.parse(localRaw);
+          if (Array.isArray(parsedPlans)) {
+            const exactLocal =
+              parsedPlans.find(
+                (p: any) =>
+                  p?.rivalName === targetMatch.rival &&
+                  String(p?.fechaPartido || '') === String(targetMatch.fecha || '')
+              ) || parsedPlans.find((p: any) => p?.rivalName === targetMatch.rival);
+
+            if (exactLocal) {
+              setSavedMatchPlanId(exactLocal.id || null);
+              setPlanRivalSystem(exactLocal.sistemaRival || '1-4-4-2');
+              setPlanMySystem(exactLocal.sistema || '1-4-3-3');
+              setPlanTacticalAdvice({
+                sistemaRecomendado: exactLocal.sistema || '1-4-3-3',
+                razonamientoSistema: exactLocal.puntos_fuertes_rival || '',
+                objetivosTacticos: exactLocal.objetivos_tacticos
+                  ? String(exactLocal.objetivos_tacticos).split('\n')
+                  : [],
+                puntosFuertesRival: [],
+                instruccionesPorPuesto: exactLocal.alineacion_propuesta || '',
+                estrategiaBalonParado: exactLocal.balon_parado || '',
+              });
+            }
+          }
+        }
+      } catch {}
+
       try {
         const { data } = await supabase
           .from('match_plans')
           .select('*')
           .eq('team', selectedTeam)
-          .eq('rival_name', targetMatch.rival)
-          .limit(1);
+          .eq('rival_name', targetMatch.rival);
 
         if (data && data.length > 0) {
-          const plan = data[0];
+          const plan =
+            data.find(
+              (d: any) => String(d?.fecha_partido || '') === String(targetMatch.fecha || '')
+            ) || data[0];
           setSavedMatchPlanId(plan.id);
           setPlanRivalSystem(plan.sistema_rival || '1-4-4-2');
           setPlanMySystem(plan.sistema || '1-4-3-3');
@@ -718,7 +874,13 @@ export default function Partidos() {
       };
       const updated = [
         newPlanObj,
-        ...existing.filter((p: any) => p.rivalName !== rival)
+        ...existing.filter(
+          (p: any) =>
+            !(
+              p.rivalName === rival &&
+              String(p.fechaPartido || '') === String(matchDate || '')
+            )
+        )
       ];
       localStorage.setItem(localKey, JSON.stringify(updated));
 
@@ -772,9 +934,15 @@ export default function Partidos() {
     citMotivacional: string
   ) => {
     const isLocal = match.tipo === 'Local';
+    const rffmMeta = (match.estadisticas as any)?.rffm_meta;
+    const isRffmOfficial = rffmMeta?.source === 'rffm_calendar';
+    const clubLabel =
+      isRffmOfficial && rffmMeta?.ourRffmTeamName
+        ? String(rffmMeta.ourRffmTeamName).toUpperCase()
+        : 'FUNDACIÓN AFE';
     const matchTitle = isLocal 
-      ? `FUNDACIÓN AFE 🆚 ${match.rival.toUpperCase()}`
-      : `${match.rival.toUpperCase()} 🆚 FUNDACIÓN AFE`;
+      ? `${clubLabel} 🆚 ${match.rival.toUpperCase()}`
+      : `${match.rival.toUpperCase()} 🆚 ${clubLabel}`;
 
     const convokedPlayers = allPlayers.filter(p => convocadasIds.includes(p.id));
 
@@ -819,8 +987,8 @@ export default function Partidos() {
         }).join('\n')
       : `_(No se han seleccionado ${plNounPlural} ${convNoun} aún)_`;
 
-    let formattedDate = match.fecha;
-    if (match.fecha) {
+    let formattedDate = !match.fecha || match.fecha.toLowerCase() === 'pendiente' ? 'Fecha por definir' : match.fecha;
+    if (match.fecha && match.fecha.toLowerCase() !== 'pendiente') {
       try {
         const parts = match.fecha.split('-');
         if (parts.length === 3) {
@@ -838,16 +1006,30 @@ export default function Partidos() {
       }
     }
 
+    const formattedHoraLine = match.hora && String(match.hora).trim() ? `${match.hora} h` : 'Por definir';
+    const appJ =
+      isRffmOfficial
+        ? rffmMeta?.appJornada ||
+          resolveAppDisplayJornada(Number(rffmMeta?.jornada || 0), {
+            teamName,
+            temporadaId: rffmMeta?.temporadaId,
+            competicionId: rffmMeta?.competicionId,
+            grupoId: rffmMeta?.grupoId,
+          }) ||
+          rffmMeta?.jornada
+        : null;
+    const jornadaLabel = appJ ? ` • JORNADA ${appJ}` : '';
+
     return `🟢⚪ *FUNDACIÓN AFE* ⚪🟢
 📋 *CONVOCATORIA OFICIAL DE PARTIDO*
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-🏆 *COMPETICIÓN:* ${match.competicion.toUpperCase()} (${teamName.toUpperCase()})
+🏆 *COMPETICIÓN:* ${match.competicion.toUpperCase()}${jornadaLabel} (${teamName.toUpperCase()})
 ⚔️ *ENCUENTRO:* ${isLocal ? '🏠 LOCAL' : '🚌 VISITANTE'} • ${matchTitle}
 📅 *FECHA:* ${formattedDate}
-⏰ *HORA DE PARTIDO:* ${match.hora} h
+⏰ *HORA DE PARTIDO:* ${formattedHoraLine}
 📍 *LUGAR / CAMPO:* ${citLugar || (isLocal ? 'Campo Municipal (Principal)' : match.rival)}
-⏱️ *HORA DE CITACIÓN:* ${citHora || '1 hora antes del encuentro'}
+⏱️ *HORA DE CITACIÓN:* ${citHora || (match.hora ? '1 hora antes del encuentro' : 'Por definir')}
 👕 *INDUMENTARIA:* ${citEquip || '1ª Equipación Oficial (Camiseta Blanca, Pantalón Verde, Medias Verdes) + Chándal'}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -994,12 +1176,65 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
     setActiveConvocatoriaTab('fifa');
   };
 
+  const withResolvedRffmScore = (match: Match): Match => {
+    const hasSavedGoals =
+      (match.goles_favor !== undefined && match.goles_favor !== null) ||
+      (match.goles_contra !== undefined && match.goles_contra !== null);
+    if (hasSavedGoals) return match;
+    if ((match.estadisticas as any)?.rffm_meta?.source !== 'rffm_calendar') return match;
+
+    const resolved = resolveOfficialMatchScore(match, currentConfig.matches);
+    if (!resolved) return match;
+
+    const isLocal = match.tipo !== 'Visitante';
+    return {
+      ...match,
+      goles_favor: isLocal ? resolved.homeGoals : resolved.awayGoals,
+      goles_contra: isLocal ? resolved.awayGoals : resolved.homeGoals,
+    };
+  };
+
+  const findFederatedActaForMatch = (match: Match) => {
+    const configMatches = currentConfig.matches || [];
+    if (configMatches.length === 0) return undefined;
+
+    const rffmMeta = (match.estadisticas as any)?.rffm_meta;
+    const codacta = String(rffmMeta?.codacta || '').trim();
+    if (codacta) {
+      const byCodacta = configMatches.find((cm) => String(cm.codacta || '').trim() === codacta);
+      if (byCodacta) return byCodacta;
+    }
+
+    const officialJ = Number(rffmMeta?.jornada || 0);
+    if (officialJ > 0) {
+      const localTarget = String(rffmMeta?.localTeamName || '').trim().toLowerCase();
+      const visitTarget = String(rffmMeta?.visitanteTeamName || '').trim().toLowerCase();
+      const byJornada = configMatches.find(
+        (cm) =>
+          Number(cm.jornada || 0) === officialJ &&
+          ((!localTarget || String(cm.local || '').trim().toLowerCase() === localTarget) &&
+            (!visitTarget || String(cm.visitante || '').trim().toLowerCase() === visitTarget))
+      );
+      if (byJornada) return byJornada;
+    }
+
+    const rivalClean = (match.rival || '').trim().toLowerCase();
+    if (!rivalClean) return undefined;
+    return configMatches.find(
+      (m) =>
+        (m.local && m.local.toLowerCase().includes(rivalClean)) ||
+        (m.visitante && m.visitante.toLowerCase().includes(rivalClean))
+    );
+  };
+
   // Open stats tracker modal with latest deduplicated players
   const handleOpenStatsTrackerModal = (match: Match) => {
     const updatedPlayers = syncLatestPlayerPhotos(players, selectedTeam);
     setPlayers(updatedPlayers);
-    const latestMatch = matches.find(m => m.id === match.id) || match;
-    setShowStatsTrackerModal(latestMatch);
+    const targetNorm = sanitizeFirestoreId(match.id);
+    const latestMatch =
+      matches.find((m) => sanitizeFirestoreId(m.id) === targetNorm || m.id === match.id) || match;
+    setShowStatsTrackerModal(withResolvedRffmScore(latestMatch));
   };
 
   // Helper to generate poster image data URL using html-to-image with html2canvas fallback
@@ -1184,8 +1419,11 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
   // Load roster and matches on team change
   useEffect(() => {
+    let cancelled = false;
+    const activeTeam = selectedTeam;
+
     const fetchTeamRosterAndMatches = async () => {
-      const rosterKey = `team_roster_${selectedTeam}`;
+      const rosterKey = `team_roster_${activeTeam}`;
       const savedRoster = localStorage.getItem(rosterKey);
       let localList: any[] = [];
       if (savedRoster) {
@@ -1194,7 +1432,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         } catch {}
       }
 
-      const deletedKey = `team_deleted_players_${selectedTeam}`;
+      const deletedKey = `team_deleted_players_${activeTeam}`;
       const deletedSaved = localStorage.getItem(deletedKey);
       const deletedPlayers: { id?: string; fullName: string }[] = deletedSaved ? JSON.parse(deletedSaved) : [];
 
@@ -1206,7 +1444,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         );
       };
 
-      const officialTeamPlayers = selectedTeam === 'SENIOR FEMENINO' ? JUGADORAS_ADJUNTAS.map(j => ({
+      const officialTeamPlayers = activeTeam === 'SENIOR FEMENINO' ? JUGADORAS_ADJUNTAS.map(j => ({
         id: j.id,
         nombre: j.nombre,
         apellidos: j.apellidos,
@@ -1223,7 +1461,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         const cleanA = (p.apellidos || '').trim();
         if (!cleanN) return false;
         if (cleanN.toUpperCase() === 'JUGADORA' && (!cleanA || cleanA.toUpperCase() === 'JUGADORA')) return false;
-        const isDemo = selectedTeam === 'SENIOR FEMENINO' && (cleanN === 'Carlos' || cleanN === 'Marcos' || (cleanN === 'Marina' && cleanA === 'Sierra Garcia'));
+        const isDemo = activeTeam === 'SENIOR FEMENINO' && (cleanN === 'Carlos' || cleanN === 'Marcos' || (cleanN === 'Marina' && cleanA === 'Sierra Garcia'));
         if (isDemo) return false;
         return !isDeletedPlayer(p.id, cleanN, cleanA);
       });
@@ -1241,6 +1479,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       // Sync photos and details from IndexedDB-backed local scouting players
       try {
         await ensureScoutingPlayersHydrated().catch(() => []);
+        if (cancelled) return;
         const scList = getScoutingLocalPlayers();
         if (Array.isArray(scList) && scList.length > 0) {
           currentRoster = currentRoster.map(p => {
@@ -1257,6 +1496,8 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
           });
         }
       } catch {}
+
+      if (cancelled) return;
 
       // Deduplicate strictly by normalizePlayerNameKey
       const cleanDeduplicatedRoster: any[] = [];
@@ -1288,8 +1529,8 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
       ensurePreSyncMatchSafetyBackup();
 
-      const key = `team_matches_${selectedTeam}`;
-      const deletedMatchIds = getDeletedMatchIdsForTeam(selectedTeam);
+      const key = `team_matches_${activeTeam}`;
+      const deletedMatchIds = getDeletedMatchIdsForTeam(activeTeam);
 
       let localMatches: Match[] = [];
       const savedLocal = localStorage.getItem(key);
@@ -1307,7 +1548,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         const { data, error } = await supabase
           .from('team_matches')
           .select('*')
-          .eq('team', selectedTeam)
+          .eq('team', activeTeam)
           .order('fecha', { ascending: false });
 
         if (!error && Array.isArray(data) && data.length > 0) {
@@ -1338,11 +1579,12 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       } catch (err) {
         console.warn('Exception fetching matches from local DB table:', err);
       }
+      if (cancelled) return;
 
       let cloudMatches: Match[] = [];
       if (isFirebaseAuthReady()) {
         try {
-          const fetchedCloud = await fetchTeamMatchesFromFirestore(selectedTeam);
+          const fetchedCloud = await fetchTeamMatchesFromFirestore(activeTeam);
           if (Array.isArray(fetchedCloud)) {
             cloudMatches = fetchedCloud;
           }
@@ -1350,21 +1592,77 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
           console.warn('Exception fetching matches from Firestore:', err);
         }
       }
+      if (cancelled) return;
 
-      const latestDeletedIds = getDeletedMatchIdsForTeam(selectedTeam);
+      const latestDeletedIds = getDeletedMatchIdsForTeam(activeTeam);
       const merged = mergeMatchRecords(
         cloudMatches,
         mergeMatchRecords(localMatches, dbMatches, latestDeletedIds),
         latestDeletedIds
       );
 
-      if (merged.length > 0 || savedLocal !== null) {
-        setMatches(merged);
-        localStorage.setItem(key, JSON.stringify(merged));
-        if (isFirebaseAuthReady()) {
-          const toBackfill = findMatchesNeedingCloudSync(merged, cloudMatches);
+      // Reconcile official RFFM league matches exclusively from IndexedDB competition cache (SENIOR FEMENINO)
+      await hydrateCompetitionMatchesFromIndexedDb().catch(() => {});
+      if (cancelled) return;
+      let compConfig = getTeamCompetitionConfig(activeTeam);
+      if (!Array.isArray(compConfig.matches) || compConfig.matches.length === 0) {
+        await ensureTeamCompetitionMatchesLoaded(activeTeam).catch(() => false);
+        if (cancelled) return;
+        compConfig = getTeamCompetitionConfig(activeTeam);
+      }
+
+      const reconciled = reconcileOfficialLeagueMatchesFromCalendar({
+        teamName: activeTeam,
+        competitionConfig: compConfig,
+        existingMatches: merged,
+        deletedIds: latestDeletedIds,
+      });
+      const finalMatches = reconciled.nextMatches as Match[];
+      if (cancelled) return;
+
+      if (finalMatches.length > 0 || savedLocal !== null) {
+        setMatches(finalMatches);
+        try {
+          localStorage.setItem(key, JSON.stringify(finalMatches));
+        } catch (storageErr) {
+          console.warn('Error saving reconciled matches to localStorage:', storageErr);
+        }
+
+        if (reconciled.changedMatches.length > 0) {
+          try {
+            for (const changedMatch of reconciled.changedMatches) {
+              if (cancelled) return;
+              const statsToSave = {
+                ...(changedMatch.estadisticas || {}),
+                lugar: changedMatch.lugar || changedMatch.estadisticas?.lugar || '',
+              };
+              await supabase.from('team_matches').upsert(
+                {
+                  id: changedMatch.id,
+                  team: activeTeam,
+                  rival: changedMatch.rival,
+                  fecha: changedMatch.fecha,
+                  hora: changedMatch.hora,
+                  tipo: changedMatch.tipo,
+                  competicion: changedMatch.competicion,
+                  estado: changedMatch.estado,
+                  goles_favor: changedMatch.goles_favor ?? null,
+                  goles_contra: changedMatch.goles_contra ?? null,
+                  acta: changedMatch.acta ?? null,
+                  estadisticas: statsToSave,
+                },
+                { onConflict: 'id' }
+              );
+            }
+          } catch (tableErr) {
+            console.warn('Error persisting reconciled matches to local table store:', tableErr);
+          }
+        }
+
+        if (!cancelled && isFirebaseAuthReady()) {
+          const toBackfill = findMatchesNeedingCloudSync(finalMatches, cloudMatches);
           if (toBackfill.length > 0) {
-            upsertTeamMatchesToFirestore(toBackfill, selectedTeam).catch(err =>
+            upsertTeamMatchesToFirestore(toBackfill, activeTeam).catch(err =>
               console.warn('Background Firestore backfill failed:', err)
             );
           }
@@ -1377,9 +1675,10 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
     fetchTeamRosterAndMatches();
 
     // Real-time Firestore listener so edits from Mac or external computer reflect immediately
-    const unsubLiveMatches = subscribeToTeamMatchesFromFirestore(selectedTeam, (liveCloudMatches) => {
-      const key = `team_matches_${selectedTeam}`;
-      const deletedIds = getDeletedMatchIdsForTeam(selectedTeam);
+    const unsubLiveMatches = subscribeToTeamMatchesFromFirestore(activeTeam, (liveCloudMatches) => {
+      if (cancelled) return;
+      const key = `team_matches_${activeTeam}`;
+      const deletedIds = getDeletedMatchIdsForTeam(activeTeam);
       let currentLocal: Match[] = [];
       try {
         const raw = localStorage.getItem(key);
@@ -1390,16 +1689,145 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       } catch {}
 
       const mergedLive = mergeMatchRecords(liveCloudMatches, currentLocal, deletedIds);
-      setMatches(mergedLive);
+      const compConfig = getTeamCompetitionConfig(activeTeam);
+      const reconciledLive = reconcileOfficialLeagueMatchesFromCalendar({
+        teamName: activeTeam,
+        competitionConfig: compConfig,
+        existingMatches: mergedLive,
+        deletedIds,
+      });
+      if (cancelled) return;
+      setMatches(reconciledLive.nextMatches as Match[]);
       try {
-        localStorage.setItem(key, JSON.stringify(mergedLive));
+        localStorage.setItem(key, JSON.stringify(reconciledLive.nextMatches));
       } catch {}
     });
 
     return () => {
+      cancelled = true;
       unsubLiveMatches();
     };
   }, [selectedTeam, cloudReloadNonce]);
+
+  // Reflect subsequent RFFM calendar updates into official matches idempotently without duplicating
+  useEffect(() => {
+    if (compVersion === 0) return;
+    let cancelled = false;
+    const activeTeam = selectedTeam;
+    void (async () => {
+      await hydrateCompetitionMatchesFromIndexedDb().catch(() => {});
+      if (cancelled) return;
+      const compConfig = getTeamCompetitionConfig(activeTeam);
+      const deletedIds = getDeletedMatchIdsForTeam(activeTeam);
+      const key = `team_matches_${activeTeam}`;
+      const raw = localStorage.getItem(key);
+      if (raw === null) {
+        // Wait until initial fetchTeamRosterAndMatches completes cloud/db merge and initializes key
+        return;
+      }
+      let baseMatches: Match[] = [];
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) baseMatches = parsed;
+      } catch {}
+
+      const reconciled = reconcileOfficialLeagueMatchesFromCalendar({
+        teamName: activeTeam,
+        competitionConfig: compConfig,
+        existingMatches: baseMatches,
+        deletedIds,
+      });
+      if (!reconciled.hasChanges || cancelled) return;
+
+      const updatedList = reconciled.nextMatches as Match[];
+      setMatches(updatedList);
+      try {
+        localStorage.setItem(key, JSON.stringify(updatedList));
+      } catch {}
+      try {
+        for (const changedMatch of reconciled.changedMatches) {
+          if (cancelled) return;
+          const statsToSave = {
+            ...(changedMatch.estadisticas || {}),
+            lugar: changedMatch.lugar || changedMatch.estadisticas?.lugar || '',
+          };
+          await supabase.from('team_matches').upsert(
+            {
+              id: changedMatch.id,
+              team: activeTeam,
+              rival: changedMatch.rival,
+              fecha: changedMatch.fecha,
+              hora: changedMatch.hora,
+              tipo: changedMatch.tipo,
+              competicion: changedMatch.competicion,
+              estado: changedMatch.estado,
+              goles_favor: changedMatch.goles_favor ?? null,
+              goles_contra: changedMatch.goles_contra ?? null,
+              acta: changedMatch.acta ?? null,
+              estadisticas: statsToSave,
+            },
+            { onConflict: 'id' }
+          );
+        }
+      } catch (tableErr) {
+        console.warn('Error persisting calendar update to local table store:', tableErr);
+      }
+      if (!cancelled && isFirebaseAuthReady() && reconciled.changedMatches.length > 0) {
+        upsertTeamMatchesToFirestore(reconciled.changedMatches, activeTeam).catch(err =>
+          console.warn('Firestore calendar update sync failed:', err)
+        );
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedTeam, compVersion]);
+
+  const { displayedMatches, preAppOfficialMatches } = useMemo(() => {
+    const manualMatches = matches.filter(
+      (m) => m?.estadisticas?.rffm_meta?.source !== 'rffm_calendar'
+    );
+    const officialMatches = matches.filter(
+      (m) => m?.estadisticas?.rffm_meta?.source === 'rffm_calendar'
+    );
+
+    const getMatchAppJornada = (m: Match): number | null => {
+      const meta = (m.estadisticas as any)?.rffm_meta;
+      const officialJ = Number(meta?.jornada || 0);
+      if (typeof meta?.appJornada === 'number' && meta.appJornada > 0) {
+        return meta.appJornada;
+      }
+      return resolveAppDisplayJornada(officialJ, {
+        teamName: selectedTeam,
+        temporadaId: meta?.temporadaId,
+        competicionId: meta?.competicionId,
+        grupoId: meta?.grupoId,
+      });
+    };
+
+    const activeOfficial = officialMatches
+      .filter((m) => getMatchAppJornada(m) !== null)
+      .sort((a, b) => {
+        const appA = getMatchAppJornada(a) || 0;
+        const appB = getMatchAppJornada(b) || 0;
+        if (appA !== appB) return appA - appB;
+        return String(a.fecha || '').localeCompare(String(b.fecha || ''));
+      });
+
+    const preAppOfficial = officialMatches
+      .filter((m) => getMatchAppJornada(m) === null)
+      .sort((a, b) => {
+        const jA = Number(a.estadisticas?.rffm_meta?.jornada || 0);
+        const jB = Number(b.estadisticas?.rffm_meta?.jornada || 0);
+        if (jA !== jB) return jA - jB;
+        return String(a.fecha || '').localeCompare(String(b.fecha || ''));
+      });
+
+    return {
+      displayedMatches: [...manualMatches, ...activeOfficial],
+      preAppOfficialMatches: preAppOfficial,
+    };
+  }, [matches, selectedTeam]);
 
   // Sync modal form states when showActaModal is opened/selected
   useEffect(() => {
@@ -1600,8 +2028,9 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
     const cleanConv = selectedConvocadas.filter(id => validPlayerIds.has(id));
     const cleanConvSet = new Set(cleanConv.map(String));
 
+    const targetNorm = sanitizeFirestoreId(showConvocatoriaModal.id);
     const updated = matches.map(m => {
-      if (m.id === showConvocatoriaModal.id) {
+      if (sanitizeFirestoreId(m.id) === targetNorm || m.id === showConvocatoriaModal.id) {
         // Prune any players from jugadoras_stats that are no longer in this convocatoria
         let updatedJugadorasStats = m.estadisticas?.jugadoras_stats;
         if (Array.isArray(updatedJugadorasStats) && updatedJugadorasStats.length > 0) {
@@ -1633,7 +2062,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       return m;
     });
 
-    await saveMatches(updated, showConvocatoriaModal.id);
+    await saveMatches(updated, targetNorm);
     toast.success('¡Convocatoria y datos del partido guardados correctamente!');
     setShowConvocatoriaModal(null);
   };
@@ -1740,9 +2169,10 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
     const gf = Number(showActaModal.goles_favor ?? 0);
     const gc = Number(showActaModal.goles_contra ?? 0);
+    const targetNorm = sanitizeFirestoreId(showActaModal.id);
 
     const updated = matches.map(m => {
-      if (m.id === showActaModal.id) {
+      if (sanitizeFirestoreId(m.id) === targetNorm || m.id === showActaModal.id) {
         const preservedFeedback = showActaModal.feedback_post_partido || m.feedback_post_partido || m.estadisticas?.feedback_post_partido;
         return {
           ...m,
@@ -1768,19 +2198,20 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       return m;
     });
 
-    await saveMatches(updated, showActaModal.id);
+    await saveMatches(updated, targetNorm);
     toast.success('Resultado, Acta y Estadísticas del partido actualizados correctamente.');
     setShowActaModal(null);
   };
 
   const handleOpenEditModal = (match: Match) => {
-    const defaultCitacion = match.hora_citacion || match.estadisticas?.hora_citacion || calculateDefaultCitacionHora(match.hora);
+    const hydrated = withResolvedRffmScore(match);
+    const defaultCitacion = hydrated.hora_citacion || hydrated.estadisticas?.hora_citacion || calculateDefaultCitacionHora(hydrated.hora);
     setEditingMatch({
-      ...match,
-      lugar: match.lugar || match.estadisticas?.lugar || '',
+      ...hydrated,
+      lugar: hydrated.lugar || hydrated.estadisticas?.lugar || '',
       hora_citacion: defaultCitacion,
-      equipacion: match.equipacion || match.estadisticas?.equipacion || '',
-      observaciones: match.observaciones || match.estadisticas?.observaciones || ''
+      equipacion: hydrated.equipacion || hydrated.estadisticas?.equipacion || '',
+      observaciones: hydrated.observaciones || hydrated.estadisticas?.observaciones || ''
     });
   };
 
@@ -1793,7 +2224,10 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       return;
     }
 
-    const latestExisting = matches.find(m => m.id === editingMatch.id);
+    const targetId = sanitizeFirestoreId(editingMatch.id);
+    const latestExisting = matches.find(
+      m => sanitizeFirestoreId(m.id) === targetId || m.id === editingMatch.id
+    );
     const preservedFeedback =
       editingMatch.feedback_post_partido ||
       latestExisting?.feedback_post_partido ||
@@ -1802,9 +2236,34 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
     const gf = editingMatch.estado === 'Finalizado' ? Number(editingMatch.goles_favor ?? 0) : undefined;
     const gc = editingMatch.estado === 'Finalizado' ? Number(editingMatch.goles_contra ?? 0) : undefined;
 
-    const updatedStats = {
+    const existingRffmMeta = (latestExisting?.estadisticas as any)?.rffm_meta || (editingMatch.estadisticas as any)?.rffm_meta;
+    let nextRffmMeta = existingRffmMeta;
+    if (existingRffmMeta?.source === 'rffm_calendar') {
+      const trackedFields = new Set<string>(
+        Array.isArray(existingRffmMeta.manualEditedFields) ? existingRffmMeta.manualEditedFields : []
+      );
+      if (latestExisting) {
+        if (String(editingMatch.fecha || '') !== String(latestExisting.fecha || '')) trackedFields.add('fecha');
+        if (String(editingMatch.hora || '') !== String(latestExisting.hora || '')) trackedFields.add('hora');
+        if (String(editingMatch.rival || '').trim() !== String(latestExisting.rival || '').trim()) trackedFields.add('rival');
+        if (String(editingMatch.tipo || '') !== String(latestExisting.tipo || '')) trackedFields.add('tipo');
+        if (
+          String(editingMatch.lugar || '').trim() !==
+          String(latestExisting.lugar || latestExisting.estadisticas?.lugar || '').trim()
+        ) {
+          trackedFields.add('lugar');
+        }
+      }
+      nextRffmMeta = {
+        ...existingRffmMeta,
+        ...(trackedFields.size > 0 ? { manualEditedFields: Array.from(trackedFields) } : {}),
+      };
+    }
+
+    const updatedStats: Record<string, any> = {
       ...(latestExisting?.estadisticas || {}),
       ...(editingMatch.estadisticas || {}),
+      ...(nextRffmMeta ? { rffm_meta: nextRffmMeta } : {}),
       lugar: editingMatch.lugar || '',
       hora_citacion: editingMatch.hora_citacion || '',
       equipacion: editingMatch.equipacion || '',
@@ -1820,6 +2279,8 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
     const updatedMatch: Match = {
       ...editingMatch,
+      fecha: String(editingMatch.fecha || '').trim() || 'Pendiente',
+      hora: String(editingMatch.hora || '').trim(),
       _updatedAtMs: Date.now(),
       feedback_post_partido: preservedFeedback,
       goles_favor: gf,
@@ -1828,7 +2289,6 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       estadisticas: updatedStats
     };
 
-    const targetId = sanitizeFirestoreId(editingMatch.id);
     const existsInMatches = matches.some(m => sanitizeFirestoreId(m.id) === targetId || m.id === editingMatch.id);
     const updated = existsInMatches
       ? matches.map(m => (sanitizeFirestoreId(m.id) === targetId || m.id === editingMatch.id ? updatedMatch : m))
@@ -1934,7 +2394,11 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
           <Button 
             onClick={() => {
-              const nextMatch = matches.find(m => m.estado === 'Programado') || matches[0] || null;
+              const nextMatch =
+                displayedMatches.find(m => m.estado === 'Programado') ||
+                displayedMatches[0] ||
+                matches[0] ||
+                null;
               setShowMatchdayPosterModal(nextMatch);
             }}
             className="text-xs font-black uppercase tracking-wider bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white flex items-center justify-center gap-2 h-10 px-4 rounded-xl cursor-pointer shadow-lg shadow-blue-600/25"
@@ -2285,192 +2749,316 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       )}
 
       {/* Fixtures List */}
-      <div className="space-y-4">
-        <h5 className="font-black text-sm text-white uppercase tracking-wider flex items-center gap-2">
-          <span>Calendario de Partidos</span>
-        </h5>
+      {(() => {
+        const renderMatchCard = (
+          match: Match,
+          options: { isPreAppHistorical?: boolean } = {}
+        ) => {
+          const { isPreAppHistorical = false } = options;
+          const rffmMeta = (match.estadisticas as any)?.rffm_meta;
+          const isRffmOfficial = rffmMeta?.source === 'rffm_calendar';
+          const officialJornada = Number(rffmMeta?.jornada || 0);
+          const appJornada = isRffmOfficial
+            ? typeof rffmMeta?.appJornada === 'number' && rffmMeta.appJornada > 0
+              ? rffmMeta.appJornada
+              : resolveAppDisplayJornada(officialJornada, {
+                  teamName: selectedTeam,
+                  temporadaId: rffmMeta?.temporadaId,
+                  competicionId: rffmMeta?.competicionId,
+                  grupoId: rffmMeta?.grupoId,
+                })
+            : null;
+          const manualFields = new Set(
+            Array.isArray(rffmMeta?.manualEditedFields) ? rffmMeta.manualEditedFields : []
+          );
+          const isLocalTeam = match.tipo === 'Local';
+          const ourNameFallback = rffmMeta?.ourRffmTeamName || 'FUNDACIÓN AFE';
+          const useRffmTeamNames =
+            isRffmOfficial && !manualFields.has('rival') && !manualFields.has('tipo');
+          const homeName = useRffmTeamNames
+            ? rffmMeta.localTeamName || (isLocalTeam ? ourNameFallback : match.rival)
+            : isLocalTeam
+            ? (isRffmOfficial ? ourNameFallback : 'FUNDACIÓN AFE')
+            : match.rival;
+          const awayName = useRffmTeamNames
+            ? rffmMeta.visitanteTeamName || (isLocalTeam ? match.rival : ourNameFallback)
+            : isLocalTeam
+            ? match.rival
+            : (isRffmOfficial ? ourNameFallback : 'FUNDACIÓN AFE');
+          const formattedFecha = isRffmOfficial ? formatMatchDateDisplay(match.fecha) : match.fecha;
+          const formattedHora = match.hora ? `${match.hora} h` : isRffmOfficial ? 'Hora N/D' : '';
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {matches.length > 0 ? (
-            matches.map((match) => (
-              <div 
-                key={match.id}
-                className="bg-slate-900/50 border border-slate-800/80 rounded-3xl p-5 flex flex-col justify-between hover:border-slate-700 transition-all gap-4 shadow-lg shadow-black/20"
-              >
-                {/* Header info */}
-                <div className="flex items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
-                  <span className={`text-[11px] font-black uppercase px-3 py-1 rounded-xl border shadow-sm tracking-wider ${
-                    match.competicion === 'Liga' ? 'bg-blue-600/30 text-white border-blue-400/50 shadow-blue-950/40' :
-                    match.competicion === 'Copa' ? 'bg-amber-600/30 text-white border-amber-400/50 shadow-amber-950/40' :
-                    'bg-slate-800 text-white border-slate-500/60 shadow-slate-950/40'
-                  }`}>
+          const hasCoachScore =
+            match.estado === 'Finalizado' ||
+            (match.goles_favor !== undefined && match.goles_favor !== null) ||
+            (match.goles_contra !== undefined && match.goles_contra !== null);
+          const resolvedRffmScore =
+            !hasCoachScore && isRffmOfficial
+              ? resolveOfficialMatchScore(match, currentConfig.matches)
+              : null;
+          const hasScore = hasCoachScore || resolvedRffmScore !== null;
+          const homeGoals = hasCoachScore
+            ? isLocalTeam
+              ? (match.goles_favor ?? 0)
+              : (match.goles_contra ?? 0)
+            : (resolvedRffmScore?.homeGoals ?? 0);
+          const awayGoals = hasCoachScore
+            ? isLocalTeam
+              ? (match.goles_contra ?? 0)
+              : (match.goles_favor ?? 0)
+            : (resolvedRffmScore?.awayGoals ?? 0);
+          const federatedActa = findFederatedActaForMatch(match);
+
+          const homeCrestUrl = isRffmOfficial
+            ? isLocalTeam
+              ? rffmMeta?.escudoLocal
+              : manualFields.has('rival')
+              ? undefined
+              : rffmMeta?.escudoLocal
+            : undefined;
+          const awayCrestUrl = isRffmOfficial
+            ? !isLocalTeam
+              ? rffmMeta?.escudoVisitante
+              : manualFields.has('rival')
+              ? undefined
+              : rffmMeta?.escudoVisitante
+            : undefined;
+
+          return (
+            <div
+              key={match.id}
+              className={`bg-slate-900/50 rounded-3xl p-5 flex flex-col justify-between transition-all gap-4 shadow-lg shadow-black/20 border ${
+                isRffmOfficial && !isPreAppHistorical
+                  ? isLocalTeam
+                    ? 'border-emerald-500/30 hover:border-emerald-400/50'
+                    : 'border-sky-500/30 hover:border-sky-400/50'
+                  : 'border-slate-800/80 hover:border-slate-700'
+              }`}
+            >
+              {/* Header info */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className={`text-[11px] font-black uppercase px-3 py-1 rounded-xl border shadow-sm tracking-wider ${
+                      match.competicion === 'Liga'
+                        ? 'bg-blue-600/30 text-white border-blue-400/50 shadow-blue-950/40'
+                        : match.competicion === 'Copa'
+                        ? 'bg-amber-600/30 text-white border-amber-400/50 shadow-amber-950/40'
+                        : 'bg-slate-800 text-white border-slate-500/60 shadow-slate-950/40'
+                    }`}
+                  >
                     {match.competicion}
                   </span>
 
-                  <span className="text-xs text-white font-extrabold flex items-center gap-1.5 bg-slate-950/90 border border-slate-750 px-3 py-1 rounded-xl shadow-sm">
-                    <CalendarDays className="w-3.5 h-3.5 text-blue-400" />
-                    <span className="text-white tracking-wide">{match.fecha} • {match.hora}</span>
+                  {isRffmOfficial && isPreAppHistorical && officialJornada > 0 ? (
+                    <span className="text-[11px] font-black uppercase px-2.5 py-1 rounded-xl bg-amber-500/20 text-amber-300 border border-amber-400/40 tracking-wider">
+                      J{officialJornada} RFFM
+                    </span>
+                  ) : isRffmOfficial && appJornada !== null ? (
+                    <span
+                      className="text-[11px] font-black uppercase px-2.5 py-1 rounded-xl bg-amber-500/20 text-amber-300 border border-amber-400/40 tracking-wider"
+                      title={
+                        officialJornada && officialJornada !== appJornada
+                          ? `Jornada ${appJornada} de la app (Jornada ${officialJornada} oficial RFFM)`
+                          : `Jornada ${appJornada}`
+                      }
+                    >
+                      J{appJornada}
+                    </span>
+                  ) : null}
+
+                  {isRffmOfficial ? (
+                    <span
+                      className={`text-[11px] font-black uppercase px-2.5 py-1 rounded-xl border tracking-wider ${
+                        isLocalTeam
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                          : 'bg-sky-500/20 text-sky-300 border-sky-400/50'
+                      }`}
+                    >
+                      {isLocalTeam ? 'LOCAL' : 'VISITANTE'}
+                    </span>
+                  ) : null}
+                </div>
+
+                <span className="text-xs text-white font-extrabold flex items-center gap-1.5 bg-slate-950/90 border border-slate-750 px-3 py-1 rounded-xl shadow-sm">
+                  <CalendarDays className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                  <span className="text-white tracking-wide">
+                    {formattedFecha}
+                    {formattedHora ? ` • ${formattedHora}` : ''}
+                  </span>
+                </span>
+              </div>
+
+              {/* Main match score screen */}
+              <div className="flex items-center justify-around py-2 gap-2">
+                {/* Home Team */}
+                <div className="flex flex-col items-center gap-1.5 w-1/3 text-center">
+                  {isRffmOfficial ? (
+                    <OfficialTeamCrest crestUrl={homeCrestUrl} teamName={homeName} />
+                  ) : match.tipo === 'Local' ? (
+                    <div className="w-10 h-10 bg-white p-1 rounded-xl flex items-center justify-center shadow-lg">
+                      <UDLaPovedaLogo className="w-full h-full" />
+                    </div>
+                  ) : (
+                    <RivalBadge
+                      rivalName={match.rival}
+                      size="md"
+                      onUploadClick={() => {
+                        setCrestModalTargetRival(match.rival);
+                        setShowRivalCrestsModal(true);
+                      }}
+                    />
+                  )}
+                  <span className="font-extrabold text-white text-[11px] sm:text-xs uppercase leading-tight line-clamp-2 max-w-full">
+                    {homeName}
                   </span>
                 </div>
 
-                {/* Main match score screen */}
-                <div className="flex items-center justify-around py-2">
-                  {/* Home Team */}
-                  <div className="flex flex-col items-center gap-1.5 w-1/3 text-center">
-                    {match.tipo === 'Local' ? (
-                      <div className="w-10 h-10 bg-white p-1 rounded-xl flex items-center justify-center shadow-lg">
-                        <UDLaPovedaLogo className="w-full h-full" />
-                      </div>
-                    ) : (
-                      <RivalBadge 
-                        rivalName={match.rival} 
-                        size="md" 
-                        onUploadClick={() => {
-                          setCrestModalTargetRival(match.rival);
-                          setShowRivalCrestsModal(true);
-                        }}
-                      />
-                    )}
-                    <span className="font-extrabold text-white text-xs uppercase truncate max-w-full">
-                      {match.tipo === 'Local' ? 'FUNDACIÓN AFE' : match.rival}
-                    </span>
-                  </div>
+                {/* SCORE BOARD */}
+                <MatchScoreCenter
+                  hasScore={hasScore}
+                  homeGoals={homeGoals}
+                  awayGoals={awayGoals}
+                  isPendingBadge={hasCoachScore && match.estado !== 'Finalizado'}
+                  emptyLabel={isPreAppHistorical ? 'Sin resultado' : 'VS'}
+                  venueLabel={
+                    isRffmOfficial
+                      ? match.lugar ||
+                        rffmMeta?.campo ||
+                        (isLocalTeam ? 'Campo Local' : 'Campo Visitante')
+                      : match.lugar || (match.tipo === 'Local' ? 'Campo Local' : 'Campo Rival')
+                  }
+                />
 
-                  {/* SCORE BOARD */}
-                  <div className="flex flex-col items-center justify-center w-1/3">
-                    {match.estado === 'Finalizado' || (match.goles_favor !== undefined && match.goles_favor !== null) || (match.goles_contra !== undefined && match.goles_contra !== null) ? (
-                      <div className="flex flex-col items-center gap-1">
-                        <div className="flex items-center gap-3">
-                          <span className="text-2xl md:text-3xl font-black text-white bg-slate-950/80 border border-slate-750 px-3 py-1 rounded-xl shadow-inner">
-                            {match.tipo === 'Local' ? (match.goles_favor ?? 0) : (match.goles_contra ?? 0)}
-                          </span>
-                          <span className="text-slate-400 font-black text-lg">-</span>
-                          <span className="text-2xl md:text-3xl font-black text-white bg-slate-950/80 border border-slate-750 px-3 py-1 rounded-xl shadow-inner">
-                            {match.tipo === 'Local' ? (match.goles_contra ?? 0) : (match.goles_favor ?? 0)}
-                          </span>
-                        </div>
-                        {match.estado !== 'Finalizado' && (
-                          <span className="text-[9px] font-black uppercase tracking-wider text-cyan-300 bg-cyan-950/80 border border-cyan-500/30 px-2 py-0.5 rounded-full">
-                            Marcador Registrado
-                          </span>
-                        )}
-                      </div>
-                    ) : (
-                      <div className="text-xs text-white font-black bg-slate-950 px-3.5 py-1.5 rounded-full uppercase tracking-wider border border-slate-750 shadow-sm">
-                        VS
-                      </div>
-                    )}
-                    <span className="text-[10px] text-slate-200 font-bold uppercase tracking-wider mt-2 flex items-center gap-1">
-                      <MapPin className="w-3 h-3 text-red-400" />
-                      <span>{match.tipo === 'Local' ? 'Campo Local' : 'Campo Rival'}</span>
-                    </span>
-                  </div>
+                {/* Away Team */}
+                <div className="flex flex-col items-center gap-1.5 w-1/3 text-center">
+                  {isRffmOfficial ? (
+                    <OfficialTeamCrest crestUrl={awayCrestUrl} teamName={awayName} />
+                  ) : match.tipo === 'Local' ? (
+                    <RivalBadge
+                      rivalName={match.rival}
+                      size="md"
+                      onUploadClick={() => {
+                        setCrestModalTargetRival(match.rival);
+                        setShowRivalCrestsModal(true);
+                      }}
+                    />
+                  ) : (
+                    <div className="w-10 h-10 bg-white p-1 rounded-xl flex items-center justify-center shadow-lg">
+                      <UDLaPovedaLogo className="w-full h-full" />
+                    </div>
+                  )}
+                  <span className="font-extrabold text-white text-[11px] sm:text-xs uppercase leading-tight line-clamp-2 max-w-full">
+                    {awayName}
+                  </span>
+                </div>
+              </div>
 
-                  {/* Away Team */}
-                  <div className="flex flex-col items-center gap-1.5 w-1/3 text-center">
-                    {match.tipo === 'Local' ? (
-                      <RivalBadge 
-                        rivalName={match.rival} 
-                        size="md" 
-                        onUploadClick={() => {
-                          setCrestModalTargetRival(match.rival);
-                          setShowRivalCrestsModal(true);
-                        }}
-                      />
-                    ) : (
-                      <div className="w-10 h-10 bg-white p-1 rounded-xl flex items-center justify-center shadow-lg">
-                        <UDLaPovedaLogo className="w-full h-full" />
+              {/* Post-Match Feedback Snapshot Banner */}
+              {match.feedback_post_partido && (
+                <div className="bg-purple-950/20 border border-purple-500/20 rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                  <div className="flex items-start sm:items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-purple-500/20 border border-purple-500/30 flex items-center justify-center text-purple-300 shrink-0">
+                      <MessageSquareQuote className="w-3.5 h-3.5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-black uppercase text-purple-300 tracking-wider">
+                          Feedback Post-Partido:
+                        </span>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-200">
+                          {match.feedback_post_partido.valoracion_general}
+                        </span>
+                        <span className="text-[10px] text-amber-300 font-bold flex items-center">
+                          {'★'.repeat(match.feedback_post_partido.puntuacion_general || 4)}
+                        </span>
                       </div>
-                    )}
-                    <span className="font-extrabold text-white text-xs uppercase truncate max-w-full">
-                      {match.tipo === 'Local' ? match.rival : 'FUNDACIÓN AFE'}
-                    </span>
+                      {match.feedback_post_partido.resumen_mister && (
+                        <p className="text-[11px] text-slate-300 italic truncate max-w-md mt-0.5">
+                          "{match.feedback_post_partido.resumen_mister}"
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
+                    <button
+                      type="button"
+                      onClick={() => setShowFeedbackModalMatch(withResolvedRffmScore(match))}
+                      className="text-[11px] font-bold text-purple-300 hover:text-white underline cursor-pointer"
+                    >
+                      Ver Completo
+                    </button>
                   </div>
                 </div>
+              )}
 
-                {/* Post-Match Feedback Snapshot Banner (if registered) */}
-                {match.feedback_post_partido && (
-                  <div className="bg-purple-950/20 border border-purple-500/20 rounded-2xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
-                    <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-                      <div className="w-7 h-7 rounded-lg bg-purple-500/20 border border-purple-500/30 flex items-center justify-center text-purple-300 shrink-0">
-                        <MessageSquareQuote className="w-3.5 h-3.5" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-black uppercase text-purple-300 tracking-wider">
-                            Feedback Post-Partido:
-                          </span>
-                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-200">
-                            {match.feedback_post_partido.valoracion_general}
-                          </span>
-                          <span className="text-[10px] text-amber-300 font-bold flex items-center">
-                            {'★'.repeat(match.feedback_post_partido.puntuacion_general || 4)}
-                          </span>
-                        </div>
-                        {match.feedback_post_partido.resumen_mister && (
-                          <p className="text-[11px] text-slate-300 italic truncate max-w-md mt-0.5">
-                            "{match.feedback_post_partido.resumen_mister}"
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-auto">
-                      <button
-                        type="button"
-                        onClick={() => setShowFeedbackModalMatch(match)}
-                        className="text-[11px] font-bold text-purple-300 hover:text-white underline cursor-pointer"
-                      >
-                        Ver Completo
-                      </button>
-                    </div>
-                  </div>
-                )}
+              {/* RFFM origin summary bar when official match */}
+              {isRffmOfficial && (
+                <div className="border-t border-slate-800/70 pt-2 flex items-center justify-between gap-2 text-[10.5px]">
+                  <span className="font-bold uppercase tracking-wider text-slate-400">
+                    {isPreAppHistorical
+                      ? `Calendario Oficial RFFM • Jornada ${officialJornada} RFFM`
+                      : appJornada !== null && officialJornada && officialJornada !== appJornada
+                      ? `Jornada ${appJornada} • RFFM J${officialJornada}`
+                      : `Calendario Oficial RFFM • Jornada ${appJornada ?? (officialJornada || 'N/D')}`}
+                  </span>
+                  <span
+                    className={`font-black uppercase tracking-wider ${
+                      isLocalTeam ? 'text-emerald-300' : 'text-sky-300'
+                    }`}
+                  >
+                    {isLocalTeam ? 'Partido como Local' : 'Partido como Visitante'}
+                  </span>
+                </div>
+              )}
 
-                {/* Match footer actions / Report display */}
-                <div className="border-t border-slate-900/60 pt-3 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <Button
-                      onClick={() => setShowMatchdayPosterModal(match)}
-                      className="text-[10px] font-black text-white bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase shadow-md transition-all cursor-pointer"
-                      title="Generar Cartel Oficial de Partido para esta jornada"
-                    >
-                      <Trophy className="w-3.5 h-3.5 text-amber-300" />
-                      <span>Cartel Matchday</span>
-                    </Button>
+              {/* Full Match Action Toolbar (Identical for INFANTIL B and RFFM Official Matches) */}
+              <div className="border-t border-slate-900/60 pt-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    onClick={() => setShowMatchdayPosterModal(match)}
+                    className="text-[10px] font-black text-white bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase shadow-md transition-all cursor-pointer"
+                    title="Generar Cartel Oficial de Partido para esta jornada"
+                  >
+                    <Trophy className="w-3.5 h-3.5 text-amber-300" />
+                    <span>Cartel Matchday</span>
+                  </Button>
 
-                    <Button
-                      onClick={() => handleOpenConvocatoriaModal(match)}
-                      className="text-[10px] font-black text-white bg-green-600 hover:bg-green-500 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase shadow-md transition-all cursor-pointer"
-                    >
-                      <MessageSquare className="w-3.5 h-3.5 fill-current" />
-                      <span>Convocatoria & WhatsApp</span>
-                      {(match.convocatoria?.length || 0) > 0 && (
-                        <span className="bg-green-800 text-white text-[9px] font-extrabold px-1.5 py-0.2 rounded-full ml-1">
-                          {match.convocatoria?.length}
-                        </span>
-                      )}
-                    </Button>
+                  <Button
+                    onClick={() => handleOpenConvocatoriaModal(match)}
+                    className="text-[10px] font-black text-white bg-green-600 hover:bg-green-500 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase shadow-md transition-all cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 fill-current" />
+                    <span>Convocatoria & WhatsApp</span>
+                    {(match.convocatoria?.length || 0) > 0 && (
+                      <span className="bg-green-800 text-white text-[9px] font-extrabold px-1.5 py-0.2 rounded-full ml-1">
+                        {match.convocatoria?.length}
+                      </span>
+                    )}
+                  </Button>
 
-                    <Button
-                      onClick={() => handleOpenPlanPartidoModal(match)}
-                      className="text-[10px] font-black text-amber-300 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase transition-all cursor-pointer shadow-sm"
-                    >
-                      <Presentation className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Plan de Partido (IA Táctica)</span>
-                    </Button>
+                  <Button
+                    onClick={() => handleOpenPlanPartidoModal(match)}
+                    className="text-[10px] font-black text-amber-300 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/30 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase transition-all cursor-pointer shadow-sm"
+                  >
+                    <Presentation className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Plan de Partido (IA Táctica)</span>
+                  </Button>
 
-                    <Button
-                      onClick={() => handleOpenStatsTrackerModal(match)}
-                      className="text-[10px] font-black text-cyan-200 bg-gradient-to-r from-cyan-950/90 to-blue-950/90 hover:from-cyan-900/90 hover:to-blue-900/90 border border-cyan-500/50 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase transition-all cursor-pointer shadow-md hover:shadow-cyan-500/20"
-                    >
-                      <Zap className="w-3.5 h-3.5 text-cyan-400 fill-current" />
-                      <span>Recoger Estadísticas</span>
-                      {(
-                        match.estadisticas?.has_live_stats ||
-                        (match.goles_favor || 0) > 0 ||
-                        (match.goles_contra || 0) > 0 ||
-                        Object.values(match.estadisticas?.totales_equipo || {}).some((v: any) => Number(v) > 0) ||
-                        match.estadisticas?.jugadoras_stats?.some(s =>
+                  <Button
+                    onClick={() => handleOpenStatsTrackerModal(match)}
+                    className="text-[10px] font-black text-cyan-200 bg-gradient-to-r from-cyan-950/90 to-blue-950/90 hover:from-cyan-900/90 hover:to-blue-900/90 border border-cyan-500/50 flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase transition-all cursor-pointer shadow-md hover:shadow-cyan-500/20"
+                  >
+                    <Zap className="w-3.5 h-3.5 text-cyan-400 fill-current" />
+                    <span>Recoger Estadísticas</span>
+                    {(match.estadisticas?.has_live_stats ||
+                      (match.goles_favor || 0) > 0 ||
+                      (match.goles_contra || 0) > 0 ||
+                      Object.values(match.estadisticas?.totales_equipo || {}).some(
+                        (v: any) => Number(v) > 0
+                      ) ||
+                      match.estadisticas?.jugadoras_stats?.some(
+                        (s) =>
                           (s.recuperaciones_balon || 0) > 0 ||
                           (s.goles_metidos || 0) > 0 ||
                           (s.goles_encajados || 0) > 0 ||
@@ -2479,125 +3067,163 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                           (s.tarjetas_rojas || 0) > 0 ||
                           (s.perdidas_balon || 0) > 0 ||
                           (s.minutos || 0) > 0
-                        )
-                      ) && (
-                        <span className="bg-cyan-500 text-black text-[9px] font-extrabold px-1.5 py-0.2 rounded-full ml-1">
-                          ✓
-                        </span>
-                      )}
-                    </Button>
-
-                    {/* Post-Match Feedback Button */}
-                    <Button
-                      onClick={() => setShowFeedbackModalMatch(match)}
-                      className={`text-[10px] font-black flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase transition-all cursor-pointer shadow-md ${
-                        match.feedback_post_partido
-                          ? 'bg-gradient-to-r from-purple-700 via-indigo-700 to-purple-800 hover:from-purple-600 hover:to-indigo-600 text-white border border-purple-400/40 shadow-purple-950/40'
-                          : match.estado === 'Finalizado'
-                          ? 'bg-purple-950/90 hover:bg-purple-900/90 text-purple-200 border border-purple-500/50 hover:border-purple-400'
-                          : 'bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-750 border border-slate-700'
-                      }`}
-                      title={match.feedback_post_partido ? "Ver o editar el feedback técnico post-partido" : "Registrar feedback y debrief técnico post-partido"}
-                    >
-                      <MessageSquareQuote className="w-3.5 h-3.5 text-purple-300" />
-                      <span>Feedback Post-Partido</span>
-                      {match.feedback_post_partido ? (
-                        <span className="bg-emerald-500 text-slate-950 text-[9px] font-black px-1.5 py-0.2 rounded-md flex items-center gap-0.5">
-                          <Star className="w-2.5 h-2.5 fill-current" />
-                          {match.feedback_post_partido.puntuacion_general}/5
-                        </span>
-                      ) : match.estado === 'Finalizado' ? (
-                        <span className="bg-purple-500/30 text-purple-200 border border-purple-500/40 text-[9px] font-extrabold px-1.5 py-0.2 rounded-md">
-                          Pendiente
-                        </span>
-                      ) : null}
-                    </Button>
-
-                    {match.estado === 'Finalizado' && match.acta && (
-                      <Button
-                        onClick={() => setShowActaModal(match)}
-                        variant="ghost"
-                        className="text-[10px] font-black text-blue-400 hover:text-white flex items-center gap-1 px-2.5 h-8 bg-blue-500/10 hover:bg-blue-600 rounded-xl uppercase"
-                      >
-                        <ClipboardList className="w-3.5 h-3.5" />
-                        <span>Ver Acta</span>
-                      </Button>
+                      )) && (
+                      <span className="bg-cyan-500 text-black text-[9px] font-extrabold px-1.5 py-0.2 rounded-full ml-1">
+                        ✓
+                      </span>
                     )}
+                  </Button>
 
-                    {(() => {
-                      const rivalClean = (match.rival || '').toLowerCase();
-                      const federatedActa = (currentConfig.matches || []).find(m => 
-                        (m.local && m.local.toLowerCase().includes(rivalClean)) || 
-                        (m.visitante && m.visitante.toLowerCase().includes(rivalClean))
-                      );
-                      if (!federatedActa?.actaUrl) return null;
-                      return (
-                        <a
-                          href={federatedActa.actaUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[10px] font-black text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 flex items-center gap-1 px-2.5 h-8 rounded-xl uppercase transition-all shadow-sm"
-                          title="Abrir Acta Arbitral Oficial de la Federación (RFFM)"
-                        >
-                          <FileText className="w-3.5 h-3.5 text-amber-400" />
-                          <span>Acta RFFM ↗</span>
-                        </a>
-                      );
-                    })()}
+                  {/* Post-Match Feedback Button */}
+                  <Button
+                    onClick={() => setShowFeedbackModalMatch(withResolvedRffmScore(match))}
+                    className={`text-[10px] font-black flex items-center gap-1.5 px-3 h-8 rounded-xl uppercase transition-all cursor-pointer shadow-md ${
+                      match.feedback_post_partido
+                        ? 'bg-gradient-to-r from-purple-700 via-indigo-700 to-purple-800 hover:from-purple-600 hover:to-indigo-600 text-white border border-purple-400/40 shadow-purple-950/40'
+                        : match.estado === 'Finalizado'
+                        ? 'bg-purple-950/90 hover:bg-purple-900/90 text-purple-200 border border-purple-500/50 hover:border-purple-400'
+                        : 'bg-slate-800 text-slate-300 hover:text-white hover:bg-slate-750 border border-slate-700'
+                    }`}
+                    title={
+                      match.feedback_post_partido
+                        ? 'Ver o editar el feedback técnico post-partido'
+                        : 'Registrar feedback y debrief técnico post-partido'
+                    }
+                  >
+                    <MessageSquareQuote className="w-3.5 h-3.5 text-purple-300" />
+                    <span>Feedback Post-Partido</span>
+                    {match.feedback_post_partido ? (
+                      <span className="bg-emerald-500 text-slate-950 text-[9px] font-black px-1.5 py-0.2 rounded-md flex items-center gap-0.5">
+                        <Star className="w-2.5 h-2.5 fill-current" />
+                        {match.feedback_post_partido.puntuacion_general}/5
+                      </span>
+                    ) : match.estado === 'Finalizado' ? (
+                      <span className="bg-purple-500/30 text-purple-200 border border-purple-500/40 text-[9px] font-extrabold px-1.5 py-0.2 rounded-md">
+                        Pendiente
+                      </span>
+                    ) : null}
+                  </Button>
 
-                    {match.estado === 'Programado' && (
-                      <Button
-                        onClick={() => setShowActaModal(match)}
-                        className="text-[10px] font-black text-white bg-slate-800 hover:bg-slate-700 flex items-center gap-1 px-2.5 h-8 rounded-xl uppercase"
-                      >
-                        <FileCheck className="w-3.5 h-3.5 text-emerald-400" />
-                        <span>Cerrar Partido</span>
-                      </Button>
-                    )}
-
+                  {match.estado === 'Finalizado' && match.acta && (
                     <Button
-                      onClick={() => handleOpenEditModal(match)}
+                      onClick={() => setShowActaModal(withResolvedRffmScore(match))}
                       variant="ghost"
                       className="text-[10px] font-black text-blue-400 hover:text-white flex items-center gap-1 px-2.5 h-8 bg-blue-500/10 hover:bg-blue-600 rounded-xl uppercase cursor-pointer"
                     >
-                      <Pencil className="w-3.5 h-3.5" />
-                      <span>Editar</span>
+                      <ClipboardList className="w-3.5 h-3.5" />
+                      <span>Ver Acta</span>
                     </Button>
-                  </div>
+                  )}
 
-                  <div className="flex items-center gap-1">
-                    <Button
-                      onClick={() => handleOpenEditModal(match)}
-                      variant="ghost"
-                      size="icon"
-                      title="Editar partido"
-                      className="h-8 w-8 text-slate-400 hover:text-blue-400 hover:bg-blue-500/10 rounded-lg cursor-pointer"
+                  {federatedActa?.actaUrl && (
+                    <a
+                      href={federatedActa.actaUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-[10px] font-black text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 flex items-center gap-1 px-2.5 h-8 rounded-xl uppercase transition-all shadow-sm"
+                      title="Abrir Acta Arbitral Oficial de la Federación (RFFM)"
                     >
-                      <Pencil className="w-4 h-4" />
-                    </Button>
+                      <FileText className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Acta RFFM ↗</span>
+                    </a>
+                  )}
 
+                  {(match.estado === 'Programado' || (match.estado === 'Finalizado' && !match.acta)) && (
                     <Button
-                      onClick={() => setDeletingMatch(match)}
-                      variant="ghost"
-                      size="icon"
-                      title="Eliminar partido"
-                      className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer transition-colors"
+                      onClick={() => setShowActaModal(withResolvedRffmScore(match))}
+                      className="text-[10px] font-black text-white bg-slate-800 hover:bg-slate-700 flex items-center gap-1 px-2.5 h-8 rounded-xl uppercase cursor-pointer"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <FileCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>{match.estado === 'Programado' ? 'Cerrar Partido' : 'Completar Acta'}</span>
                     </Button>
-                  </div>
+                  )}
+
+                  <Button
+                    onClick={() => handleOpenEditModal(match)}
+                    variant="ghost"
+                    className="text-[10px] font-black text-blue-400 hover:text-white flex items-center gap-1 px-2.5 h-8 bg-blue-500/10 hover:bg-blue-600 rounded-xl uppercase cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>Editar</span>
+                  </Button>
+                </div>
+
+                <div className="flex items-center gap-1">
+                  <Button
+                    onClick={() => handleOpenEditModal(match)}
+                    variant="ghost"
+                    size="icon"
+                    title="Editar partido"
+                    className="h-8 w-8 text-slate-400 hover:text-blue-400 hover:bg-blue-500/10 rounded-lg cursor-pointer"
+                  >
+                    <Pencil className="w-4 h-4" />
+                  </Button>
+
+                  <Button
+                    onClick={() => setDeletingMatch(match)}
+                    variant="ghost"
+                    size="icon"
+                    title="Eliminar partido"
+                    className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </Button>
                 </div>
               </div>
-            ))
-          ) : (
-            <div className="col-span-full py-16 text-center bg-slate-900/10 border border-dashed border-slate-900 rounded-3xl flex flex-col items-center justify-center gap-2">
-              <Trophy className="w-12 h-12 text-slate-800" />
-              <h5 className="font-bold text-white text-sm uppercase">No hay partidos programados</h5>
-              <p className="text-xs text-slate-500 max-w-xs mx-auto">Comienza añadiendo partidos de liga o amistosos al calendario técnico.</p>
             </div>
-          )}
-        </div>
-      </div>
+          );
+        };
+
+        return (
+          <div className="space-y-4">
+            <h5 className="font-black text-sm text-white uppercase tracking-wider flex items-center gap-2">
+              <span>Calendario de Partidos</span>
+            </h5>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {displayedMatches.length > 0 ? (
+                displayedMatches.map((match) => renderMatchCard(match))
+              ) : (
+                <div className="col-span-full py-16 text-center bg-slate-900/10 border border-dashed border-slate-900 rounded-3xl flex flex-col items-center justify-center gap-2">
+                  <Trophy className="w-12 h-12 text-slate-800" />
+                  <h5 className="font-bold text-white text-sm uppercase">No hay partidos programados</h5>
+                  <p className="text-xs text-slate-500 max-w-xs mx-auto">Comienza añadiendo partidos de liga o amistosos al calendario técnico.</p>
+                </div>
+              )}
+            </div>
+
+            {preAppOfficialMatches.length > 0 && (
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowPreAppOfficialRounds((prev) => !prev)}
+                  className="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-2xl bg-slate-900/60 hover:bg-slate-900 border border-slate-800 text-xs font-bold text-slate-300 transition-colors cursor-pointer"
+                >
+                  <span className="flex items-center gap-2 uppercase tracking-wider">
+                    <CalendarDays className="w-4 h-4 text-slate-400" />
+                    <span>
+                      Jornadas RFFM previas al inicio en la app (RFFM J1–J14 • {preAppOfficialMatches.length} partidos)
+                    </span>
+                  </span>
+                  {showPreAppOfficialRounds ? (
+                    <ChevronUp className="w-4 h-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
+                  )}
+                </button>
+
+                {showPreAppOfficialRounds && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+                    {preAppOfficialMatches.map((match) =>
+                      renderMatchCard(match, { isPreAppHistorical: true })
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Match Result / Acta Editor Modal */}
       {showActaModal && (
@@ -3092,6 +3718,31 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       {/* Official Convocatoria & FIFA EA FC Poster Modal */}
       {showConvocatoriaModal && (() => {
         const selectedPlayersList = players.filter(p => selectedConvocadas.includes(p.id));
+        const convMeta = (showConvocatoriaModal.estadisticas as any)?.rffm_meta;
+        const convIsRffm = convMeta?.source === 'rffm_calendar';
+        const convIsLocal = showConvocatoriaModal.tipo === 'Local';
+        const convOurCrest = convIsRffm
+          ? String(convIsLocal ? convMeta?.escudoLocal || '' : convMeta?.escudoVisitante || '').trim()
+          : '';
+        const convRivalCrest = convIsRffm
+          ? String(convIsLocal ? convMeta?.escudoVisitante || '' : convMeta?.escudoLocal || '').trim()
+          : '';
+        const convClubLabel =
+          convIsRffm && convMeta?.ourRffmTeamName
+            ? String(convMeta.ourRffmTeamName)
+            : 'FUNDACIÓN AFE';
+        const convDateText =
+          !showConvocatoriaModal.fecha ||
+          showConvocatoriaModal.fecha.toLowerCase() === 'pendiente'
+            ? 'Fecha pendiente'
+            : showConvocatoriaModal.fecha.includes('-')
+            ? showConvocatoriaModal.fecha.split('-').reverse().join('/')
+            : showConvocatoriaModal.fecha;
+        const convHoraText =
+          showConvocatoriaModal.hora && String(showConvocatoriaModal.hora).trim()
+            ? `${showConvocatoriaModal.hora} h`
+            : 'Por definir';
+
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-2 md:p-6 bg-black/90 backdrop-blur-md overflow-y-auto">
             <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-[1400px] my-auto overflow-hidden shadow-2xl animate-in fade-in duration-200 flex flex-col max-h-[95vh]">
@@ -3107,7 +3758,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                       <span>Convocatoria Oficial EA FC & Cartel FIFA</span>
                     </h3>
                     <p className="text-xs text-slate-400 font-medium">
-                      {selectedTeam} • {showConvocatoriaModal.tipo === 'Local' ? 'FUNDACIÓN AFE vs ' + showConvocatoriaModal.rival : showConvocatoriaModal.rival + ' vs FUNDACIÓN AFE'}
+                      {selectedTeam} • {convIsLocal ? `${convClubLabel} vs ${showConvocatoriaModal.rival}` : `${showConvocatoriaModal.rival} vs ${convClubLabel}`}
                     </p>
                   </div>
                 </div>
@@ -3246,11 +3897,11 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                         {/* Top Header Banner - Vertical Stack */}
                         <div className="relative z-10 text-center border-b-2 border-slate-300/40 pb-4">
                           <div className="w-16 h-16 rounded-2xl bg-white border-2 border-blue-600 p-1.5 shadow-2xl flex items-center justify-center mx-auto mb-2.5 shrink-0">
-                            <UDLaPovedaLogo className="w-full h-full" />
+                            <ClubMatchCrest crestUrl={convOurCrest} alt={convClubLabel} />
                           </div>
 
                           <h2 className="text-2xl sm:text-3xl font-black tracking-tight text-slate-100 uppercase italic leading-none mb-1 drop-shadow-sm">
-                            FUNDACIÓN AFE
+                            {convClubLabel}
                           </h2>
                           
                           <p className="text-xs font-black text-slate-300 uppercase tracking-wide mb-2">
@@ -3260,12 +3911,12 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                           <div className="flex flex-wrap items-center justify-center gap-2 text-xs">
                             <span className="inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 font-extrabold text-slate-100 bg-blue-900/80 px-3 py-1 rounded-lg border border-slate-300/30 shadow-sm">
                               <span>📅</span>
-                              <span>{showConvocatoriaModal.fecha ? (showConvocatoriaModal.fecha.includes('-') ? showConvocatoriaModal.fecha.split('-').reverse().join('/') : showConvocatoriaModal.fecha) : ''}</span>
+                              <span>{convDateText}</span>
                             </span>
                             <span className={`inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 text-[10px] font-black px-2.5 py-1 rounded-lg uppercase shadow-sm border border-slate-200/40 ${
-                              showConvocatoriaModal.tipo === 'Local' ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-100'
+                              convIsLocal ? 'bg-blue-600 text-white' : 'bg-slate-700 text-slate-100'
                             }`}>
-                              {showConvocatoriaModal.tipo === 'Local' ? '🏠 PARTIDO EN CASA' : '🚌 PARTIDO FUERA'}
+                              {convIsLocal ? '🏠 PARTIDO EN CASA' : '🚌 PARTIDO FUERA'}
                             </span>
                           </div>
                         </div>
@@ -3275,13 +3926,14 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                           <div className="flex items-center justify-between text-center gap-2">
                             <div className="flex-1 flex flex-col items-center">
                               <div className="w-10 h-10 mb-1 flex items-center justify-center">
-                                {showConvocatoriaModal.tipo === 'Local' ? (
+                                {convIsLocal ? (
                                   <div className="w-10 h-10 bg-white p-1 rounded-xl shadow-md border border-slate-700">
-                                    <UDLaPovedaLogo className="w-full h-full" />
+                                    <ClubMatchCrest crestUrl={convOurCrest} alt={convClubLabel} />
                                   </div>
                                 ) : (
                                   <RivalBadge 
                                     rivalName={showConvocatoriaModal.rival} 
+                                    fallbackCrestUrl={convRivalCrest}
                                     size="md" 
                                     onUploadClick={() => {
                                       setCrestModalTargetRival(showConvocatoriaModal.rival);
@@ -3292,7 +3944,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                               </div>
                               <p className="text-[9px] font-black text-slate-300 uppercase tracking-widest">LOCAL</p>
                               <p className="text-sm font-black text-white uppercase tracking-tight leading-tight mt-0.5">
-                                {showConvocatoriaModal.tipo === 'Local' ? 'FUNDACIÓN AFE' : showConvocatoriaModal.rival}
+                                {convIsLocal ? convClubLabel : showConvocatoriaModal.rival}
                               </p>
                             </div>
                             
@@ -3302,9 +3954,10 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
                             <div className="flex-1 flex flex-col items-center">
                               <div className="w-10 h-10 mb-1 flex items-center justify-center">
-                                {showConvocatoriaModal.tipo === 'Local' ? (
+                                {convIsLocal ? (
                                   <RivalBadge 
                                     rivalName={showConvocatoriaModal.rival} 
+                                    fallbackCrestUrl={convRivalCrest}
                                     size="md" 
                                     onUploadClick={() => {
                                       setCrestModalTargetRival(showConvocatoriaModal.rival);
@@ -3313,13 +3966,13 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                                   />
                                 ) : (
                                   <div className="w-10 h-10 bg-white p-1 rounded-xl shadow-md border border-slate-700">
-                                    <UDLaPovedaLogo className="w-full h-full" />
+                                    <ClubMatchCrest crestUrl={convOurCrest} alt={convClubLabel} />
                                   </div>
                                 )}
                               </div>
                               <p className="text-[9px] font-black text-slate-300 uppercase tracking-widest">VISITANTE</p>
                               <p className="text-sm font-black text-white uppercase tracking-tight leading-tight mt-0.5">
-                                {showConvocatoriaModal.tipo === 'Local' ? showConvocatoriaModal.rival : 'FUNDACIÓN AFE'}
+                                {convIsLocal ? showConvocatoriaModal.rival : convClubLabel}
                               </p>
                             </div>
                           </div>
@@ -3328,7 +3981,9 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                           <div className="grid grid-cols-2 gap-2 pt-2.5 border-t border-slate-300/20 text-xs">
                             <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-300/30">
                               <span className="text-[9px] text-slate-300 font-extrabold uppercase block mb-0.5">⏰ HORA PARTIDO</span>
-                              <span className="font-black text-blue-200 text-xs">{showConvocatoriaModal.hora || 'Por definir'} h</span>
+                              <span className="font-black text-blue-200 text-xs">
+                                {convHoraText}
+                              </span>
                             </div>
 
                             <div className="bg-slate-950/80 p-2.5 rounded-xl border border-slate-300/30">
@@ -3511,10 +4166,12 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                         <div>
                           <div className="flex items-center justify-between border-b-2 border-blue-900 pb-4 mb-4">
                             <div className="flex items-center gap-3">
-                              <UDLaPovedaLogo className="w-12 h-12 shrink-0" />
+                              <div className="w-12 h-12 shrink-0 flex items-center justify-center">
+                                <ClubMatchCrest crestUrl={convOurCrest} alt={convClubLabel} />
+                              </div>
                               <div>
                                 <h1 className="text-xl font-black tracking-tight text-blue-950 uppercase leading-none">
-                                  FUNDACIÓN AFE
+                                  {convClubLabel}
                                 </h1>
                                 <p className="text-xs font-bold text-slate-600 uppercase tracking-widest mt-1">
                                   HOJA OFICIAL DE CONVOCATORIA DE PARTIDO
@@ -3530,7 +4187,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                                 COMPETICIÓN OFICIAL
                               </span>
                               <p className="text-[11px] font-bold text-slate-500 mt-1">
-                                Temporada 2024 / 2025
+                                {convIsRffm ? `Temporada ${currentConfig.temporada || '2026-2027'}` : 'Temporada 2024 / 2025'}
                               </p>
                             </div>
                           </div>
@@ -3540,7 +4197,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                             <div>
                               <span className="text-[9px] font-black text-slate-500 uppercase block">ENCUENTRO:</span>
                               <p className="font-extrabold text-blue-950 text-sm truncate">
-                                {showConvocatoriaModal.tipo === 'Local' ? `FUNDACIÓN AFE vs ${showConvocatoriaModal.rival}` : `${showConvocatoriaModal.rival} vs FUNDACIÓN AFE`}
+                                {convIsLocal ? `${convClubLabel} vs ${showConvocatoriaModal.rival}` : `${showConvocatoriaModal.rival} vs ${convClubLabel}`}
                               </p>
                               <p className="text-[10px] text-slate-600 font-semibold mt-0.5">
                                 Condición: <strong className="text-blue-900 font-bold">{showConvocatoriaModal.tipo || 'Oficial'}</strong>
@@ -3550,7 +4207,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                             <div>
                               <span className="text-[9px] font-black text-slate-500 uppercase block">FECHA & HORARIOS:</span>
                               <p className="font-bold text-slate-800">
-                                📅 {showConvocatoriaModal.fecha} • {showConvocatoriaModal.hora || 'Por definir'}
+                                📅 {convDateText} • {convHoraText}
                               </p>
                               <p className="text-[11px] font-extrabold text-amber-700 mt-0.5">
                                 ⏰ Citación: {citacionHora || 'Consultar'}
@@ -4069,7 +4726,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                         <label className="text-[10px] font-extrabold text-amber-400 uppercase block mb-1">⏰ Hora Partido</label>
                         <div className="w-full bg-amber-500/10 border border-amber-500/20 text-amber-300 font-extrabold rounded-xl px-3 py-2 text-xs flex items-center gap-1.5">
                           <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          <span>{showConvocatoriaModal.hora || 'Por definir'} h</span>
+                          <span>{convHoraText}</span>
                         </div>
                       </div>
 
@@ -4328,6 +4985,13 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                     {editingMatch.rival && (
                       <RivalBadge 
                         rivalName={editingMatch.rival} 
+                        fallbackCrestUrl={
+                          (editingMatch.estadisticas as any)?.rffm_meta?.source === 'rffm_calendar'
+                            ? editingMatch.tipo === 'Local'
+                              ? (editingMatch.estadisticas as any)?.rffm_meta?.escudoVisitante
+                              : (editingMatch.estadisticas as any)?.rffm_meta?.escudoLocal
+                            : undefined
+                        }
                         size="sm" 
                         onUploadClick={() => {
                           setCrestModalTargetRival(editingMatch.rival);
@@ -4348,25 +5012,30 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
                 <div>
                   <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block mb-1">
-                    Fecha del Partido *
+                    Fecha del Partido {(editingMatch.estadisticas as any)?.rffm_meta?.source === 'rffm_calendar' ? '' : '*'}
                   </label>
                   <input 
                     type="date" 
-                    required
-                    value={editingMatch.fecha}
-                    onChange={(e) => setEditingMatch({ ...editingMatch, fecha: e.target.value })}
+                    required={(editingMatch.estadisticas as any)?.rffm_meta?.source !== 'rffm_calendar'}
+                    value={/^\d{4}-\d{2}-\d{2}$/.test(editingMatch.fecha || '') ? editingMatch.fecha : ''}
+                    onChange={(e) => setEditingMatch({ ...editingMatch, fecha: e.target.value || 'Pendiente' })}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition-all font-semibold"
                   />
+                  {editingMatch.fecha === 'Pendiente' && (
+                    <span className="text-[10px] text-amber-400 font-semibold mt-1 block">
+                      Fecha pendiente en calendario RFFM (opcional hasta confirmación).
+                    </span>
+                  )}
                 </div>
 
                 <div>
                   <label className="text-xs font-bold text-slate-400 uppercase tracking-wider block mb-1">
-                    Hora del Partido *
+                    Hora del Partido {(editingMatch.estadisticas as any)?.rffm_meta?.source === 'rffm_calendar' ? '' : '*'}
                   </label>
                   <input 
                     type="time" 
-                    required
-                    value={editingMatch.hora}
+                    required={(editingMatch.estadisticas as any)?.rffm_meta?.source !== 'rffm_calendar'}
+                    value={editingMatch.hora || ''}
                     onChange={(e) => {
                       const newHora = e.target.value;
                       setEditingMatch({
@@ -4388,7 +5057,11 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                     onChange={(e) => setEditingMatch({ ...editingMatch, tipo: e.target.value as any })}
                     className="w-full bg-slate-950 border border-slate-800 rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition-all font-semibold cursor-pointer"
                   >
-                    <option value="Local">Local (FUNDACIÓN AFE)</option>
+                    <option value="Local">
+                      {(editingMatch.estadisticas as any)?.rffm_meta?.ourRffmTeamName
+                        ? `Local (${(editingMatch.estadisticas as any).rffm_meta.ourRffmTeamName})`
+                        : 'Local (FUNDACIÓN AFE)'}
+                    </option>
                     <option value="Visitante">Visitante (Fuera)</option>
                   </select>
                 </div>
@@ -4649,6 +5322,13 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                       {planRivalName && (
                         <RivalBadge 
                           rivalName={planRivalName} 
+                          fallbackCrestUrl={
+                            (showPlanPartidoModal.estadisticas as any)?.rffm_meta?.source === 'rffm_calendar'
+                              ? showPlanPartidoModal.tipo === 'Local'
+                                ? (showPlanPartidoModal.estadisticas as any)?.rffm_meta?.escudoVisitante
+                                : (showPlanPartidoModal.estadisticas as any)?.rffm_meta?.escudoLocal
+                              : undefined
+                          }
                           size="sm" 
                           onUploadClick={() => {
                             setCrestModalTargetRival(planRivalName);
@@ -4934,8 +5614,8 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                 ¿Estás seguro de que deseas eliminar el partido contra <strong className="text-white font-bold">{deletingMatch.rival}</strong>?
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-300 font-bold">
-                <span className="bg-slate-900 px-2 py-0.5 rounded border border-slate-800">📅 {deletingMatch.fecha}</span>
-                <span className="bg-slate-900 px-2 py-0.5 rounded border border-slate-800">⏰ {deletingMatch.hora}</span>
+                <span className="bg-slate-900 px-2 py-0.5 rounded border border-slate-800">📅 {deletingMatch.fecha || 'Pendiente'}</span>
+                <span className="bg-slate-900 px-2 py-0.5 rounded border border-slate-800">⏰ {deletingMatch.hora || 'Por definir'}</span>
                 <span className="bg-blue-950/60 text-blue-300 px-2 py-0.5 rounded border border-blue-900 uppercase">{deletingMatch.competicion}</span>
               </div>
             </div>

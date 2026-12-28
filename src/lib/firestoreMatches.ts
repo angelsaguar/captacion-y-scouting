@@ -1003,6 +1003,17 @@ export function mergeTwoMatches(a: any, b: any): any {
       ? preferred.acta
       : fallback.acta || preferred.acta;
 
+  const prefRffmMeta = prefStats.rffm_meta;
+  const fallRffmMeta = fallStats.rffm_meta;
+  const prefMetaTs = Number(prefRffmMeta?.updatedFromRffmMs || preferred._updatedAtMs || 0);
+  const fallMetaTs = Number(fallRffmMeta?.updatedFromRffmMs || fallback._updatedAtMs || 0);
+  const mergedRffmMeta =
+    prefRffmMeta && fallRffmMeta
+      ? fallMetaTs > prefMetaTs
+        ? fallRffmMeta
+        : prefRffmMeta
+      : prefRffmMeta || fallRffmMeta || undefined;
+
   return {
     ...fallback,
     ...preferred,
@@ -1037,6 +1048,7 @@ export function mergeTwoMatches(a: any, b: any): any {
       observaciones: mergedObservaciones,
       mensaje_motivacional: mergedMotivacional,
       feedback_post_partido: mergedFeedback,
+      ...(mergedRffmMeta ? { rffm_meta: mergedRffmMeta } : {}),
     }),
   };
 }
@@ -1057,6 +1069,10 @@ function getMatchNaturalKey(m: any): string | null {
   const rKey = normalizeRivalNaturalKey(m.rival);
   if (!rKey) return null;
   const tipo = normalizeMatchType(m.tipo);
+  const jornada = m?.estadisticas?.rffm_meta?.jornada;
+  if (jornada) {
+    return `${String(m.fecha).trim()}__J${jornada}__${rKey}__${tipo}`;
+  }
   return `${String(m.fecha).trim()}__${rKey}__${tipo}`;
 }
 
@@ -1159,7 +1175,10 @@ export function findMatchesNeedingCloudSync(
       m.goles_contra !== cloud.goles_contra ||
       m.rival !== cloud.rival ||
       m.fecha !== cloud.fecha ||
-      (m.convocatoria?.length || 0) !== (cloud.convocatoria?.length || 0);
+      String(m.hora || '') !== String(cloud.hora || '') ||
+      (m.convocatoria?.length || 0) !== (cloud.convocatoria?.length || 0) ||
+      JSON.stringify(m.estadisticas?.rffm_meta || null) !==
+        JSON.stringify(cloud.estadisticas?.rffm_meta || null);
 
     if (localTs > cloudTs || localRichness > cloudRichness || diffScore) {
       toSync.push(m);

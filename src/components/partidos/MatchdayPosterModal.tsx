@@ -112,6 +112,32 @@ export type PhotoFrameStyle =
   | 'circulo_pro'       // Dual-ring championship medallion
   | 'silueta_libre';    // Borderless athletic figure blending into pitch
 
+function MatchClubCrest({
+  crestUrl,
+  alt = 'Escudo Club',
+}: {
+  crestUrl?: string;
+  alt?: string;
+}) {
+  const [failed, setFailed] = useState(false);
+  const clean = String(crestUrl || '').trim();
+  React.useEffect(() => {
+    setFailed(false);
+  }, [clean]);
+
+  if (clean && !failed) {
+    return (
+      <img
+        src={clean}
+        alt={alt}
+        className="w-full h-full object-contain drop-shadow-xs"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+  return <UDLaPovedaLogo className="w-full h-full drop-shadow-xs" />;
+}
+
 export default function MatchdayPosterModal({
   isOpen,
   onClose,
@@ -220,28 +246,55 @@ export default function MatchdayPosterModal({
   const rivalName = activeMatch.rival || 'Rival';
   const isLocal = activeMatch.tipo === 'Local';
   const matchCompeticion = activeMatch.competicion || 'Amistoso';
-  const matchHora = activeMatch.hora || '13:15';
+  const rffmMeta = activeMatch.estadisticas?.rffm_meta;
+  const isRffmOfficial = rffmMeta?.source === 'rffm_calendar';
+  const ourRffmCrest = isRffmOfficial
+    ? String(isLocal ? rffmMeta?.escudoLocal || '' : rffmMeta?.escudoVisitante || '').trim()
+    : '';
+  const rivalRffmCrest = isRffmOfficial
+    ? String(isLocal ? rffmMeta?.escudoVisitante || '' : rffmMeta?.escudoLocal || '').trim()
+    : '';
+  const ourClubLabel =
+    isRffmOfficial && rffmMeta?.ourRffmTeamName
+      ? String(rffmMeta.ourRffmTeamName).toUpperCase()
+      : 'FUNDACION. AFE';
+  const hasHora = Boolean(String(activeMatch.hora || '').trim());
+  const matchHora = hasHora ? String(activeMatch.hora).trim() : 'POR DEFINIR';
+  const matchHoraLabel = hasHora ? `${matchHora} H` : 'POR DEFINIR';
+  const matchHoraShort = hasHora ? `${matchHora} h` : 'Por definir';
   const matchLugar = activeMatch.lugar || activeMatch.estadisticas?.lugar || (isLocal ? 'Campo Municipal (Principal) (Campo Principal)' : `Campo Municipal de ${rivalName}`);
   const horaCitacion = activeMatch.hora_citacion || activeMatch.estadisticas?.hora_citacion || '1h 15m antes';
   const equipacion = activeMatch.equipacion || activeMatch.estadisticas?.equipacion || '1ª Equipación Oficial + Chándal';
 
   // Format date
   const formatMatchDate = (dateStr: string) => {
-    if (!dateStr) return { fullDate: 'POR DEFINIR', weekday: 'SÁBADO', dayNum: '12', monthName: 'SEPTIEMBRE', year: '2026', shortDate: '12/09', bannerDate: 'SÁBADO 12 SEP.' };
-    
+    const cleanDate = String(dateStr || '').trim();
+    if (!cleanDate || cleanDate.toLowerCase() === 'pendiente') {
+      return {
+        fullDate: 'FECHA POR DEFINIR',
+        weekday: 'POR DEFINIR',
+        dayNum: '--',
+        monthName: 'PENDIENTE',
+        monthShort: 'PND',
+        year: new Date().getFullYear(),
+        shortDate: 'Pendiente',
+        bannerDate: 'FECHA POR DEFINIR'
+      };
+    }
+
     let d: Date;
-    if (dateStr.includes('-')) {
-      const [y, m, day] = dateStr.split('-').map(Number);
+    if (cleanDate.includes('-')) {
+      const [y, m, day] = cleanDate.split('-').map(Number);
       d = new Date(y, m - 1, day);
-    } else if (dateStr.includes('/')) {
-      const [day, m, y] = dateStr.split('/').map(Number);
+    } else if (cleanDate.includes('/')) {
+      const [day, m, y] = cleanDate.split('/').map(Number);
       d = new Date(y, m - 1, day);
     } else {
-      d = new Date(dateStr);
+      d = new Date(cleanDate);
     }
 
     if (isNaN(d.getTime())) {
-      return { fullDate: dateStr, weekday: 'SÁBADO', dayNum: '12', monthName: 'SEPTIEMBRE', year: '2026', shortDate: dateStr, bannerDate: dateStr };
+      return { fullDate: cleanDate, weekday: 'POR DEFINIR', dayNum: '--', monthName: 'PENDIENTE', monthShort: 'PND', year: new Date().getFullYear(), shortDate: cleanDate, bannerDate: cleanDate };
     }
 
     const weekdays = ['DOMINGO', 'LUNES', 'MARTES', 'MIÉRCOLES', 'JUEVES', 'VIERNES', 'SÁBADO'];
@@ -273,15 +326,28 @@ export default function MatchdayPosterModal({
     if (!match) return;
     const isLoc = match.tipo === 'Local';
     const riv = match.rival || 'Rival';
+    const meta = match.estadisticas?.rffm_meta;
+    const isOfficial = meta?.source === 'rffm_calendar';
+    const clubName =
+      isOfficial && meta?.ourRffmTeamName
+        ? String(meta.ourRffmTeamName).toUpperCase()
+        : 'FUNDACION. AFE';
     const fDate = formatMatchDate(match.fecha);
     const comp = match.competicion ? match.competicion.toUpperCase() : 'LIGA RFFM';
-    const hora = match.hora || '11:30';
+    const rawHora = String(match.hora || '').trim();
+    const horaText = rawHora ? `${rawHora} H` : 'HORA POR DEFINIR';
     const lug = match.lugar || match.estadisticas?.lugar || (isLoc ? 'Campo Municipal (Principal)' : `Campo Municipal de ${riv}`);
+    const jDisplay =
+      isOfficial && typeof meta?.appJornada === 'number' && meta.appJornada > 0
+        ? ` • J${meta.appJornada}`
+        : isOfficial && Number(meta?.jornada || 0) > 0
+        ? ` • J${meta.jornada}`
+        : '';
 
-    setRibbonLine1(`${comp} • ${isLoc ? 'JUGAMOS EN CASA' : 'A DOMICILIO'}`);
-    setRibbonLine2(`${fDate.bannerDate} • ${hora} H`);
-    setImpactLine1(isLoc ? 'FUNDACION. AFE' : riv.toUpperCase());
-    setImpactLine2(isLoc ? `VS ${riv.toUpperCase()}` : 'VS FUNDACION. AFE');
+    setRibbonLine1(`${comp}${jDisplay} • ${isLoc ? 'JUGAMOS EN CASA' : 'A DOMICILIO'}`);
+    setRibbonLine2(`${fDate.bannerDate} • ${horaText}`);
+    setImpactLine1(isLoc ? clubName : riv.toUpperCase());
+    setImpactLine2(isLoc ? `VS ${riv.toUpperCase()}` : `VS ${clubName}`);
     setBodyMessage(
       isLoc
         ? 'DEFENDEMOS NUESTROS COLORES EN CASA. ¡A POR LOS TRES PUNTOS!'
@@ -289,7 +355,7 @@ export default function MatchdayPosterModal({
     );
     setSloganLine1(lug.toUpperCase());
     setSloganLine2('¡JUNTOS SOMOS FUNDACION. AFE!');
-    setContactEmail(isLoc ? 'CAMPO PRINCIPAL FUNDACIÓN AFE' : lug.toUpperCase());
+    setContactEmail(isLoc ? lug.toUpperCase() : lug.toUpperCase());
     setContactPhone('ENTRADA LIBRE');
   }, []);
 
@@ -495,9 +561,13 @@ export default function MatchdayPosterModal({
       setIconBarMode('partido');
       setTopHeadline('¡GRAN ENCUENTRO DE FÚTBOL!');
       setRibbonLine1('CAMPEONATO OFICIAL DE LIGA');
-      setRibbonLine2(`FEDERACIÓN REGIONAL • JORNADA ${formattedDate.dayNum} DE ${formattedDate.monthName}`);
-      setImpactLine1(isLocal ? 'FUNDACION. AFE' : rivalName.toUpperCase());
-      setImpactLine2(isLocal ? `CONTRA ${rivalName.toUpperCase()}` : 'CONTRA FUNDACION. AFE');
+      setRibbonLine2(
+        formattedDate.dayNum !== '--'
+          ? `FEDERACIÓN REGIONAL • JORNADA ${formattedDate.dayNum} DE ${formattedDate.monthName}`
+          : 'FEDERACIÓN REGIONAL • FECHA POR DEFINIR'
+      );
+      setImpactLine1(isLocal ? ourClubLabel : rivalName.toUpperCase());
+      setImpactLine2(isLocal ? `CONTRA ${rivalName.toUpperCase()}` : `CONTRA ${ourClubLabel}`);
       setBodyMessage('EMOCIONANTE DISPUTA DE LOS DOS PUNTOS EN JUEGO. ¡ACUDE A ANIMAR AL EQUIPO!');
       setActionBannerText('¡ENTRADA GENERAL LIBRE!');
       setSloganLine1(isLocal ? 'CAMPO DE DEPORTES "FUNDACION. AFE"' : matchLugar.toUpperCase());
@@ -515,9 +585,9 @@ export default function MatchdayPosterModal({
       setIconBarMode('partido');
       setTopHeadline('¡DÍA DE PARTIDO!');
       setRibbonLine1(`${(teamName || 'SENIOR FEMENINO').toUpperCase()} • ${(matchCompeticion || 'AMISTOSO').toUpperCase()}`);
-      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHora} H`);
-      setImpactLine1(isLocal ? 'FUNDACION. AFE' : rivalName.toUpperCase());
-      setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : 'VS FUNDACION. AFE');
+      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHoraLabel}`);
+      setImpactLine1(isLocal ? ourClubLabel : rivalName.toUpperCase());
+      setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : `VS ${ourClubLabel}`);
       setBodyMessage('¡Ven al campo a animar a nuestro equipo! Tu aliento desde la grada es fundamental para conseguir la victoria.');
       setActionBannerText('¡ENTRADA GENERAL LIBRE!');
       setSloganLine1(matchLugar.toUpperCase());
@@ -536,9 +606,9 @@ export default function MatchdayPosterModal({
     if (preset === 'dia_de_partido') {
       setTopHeadline('DÍA DE PARTIDO');
       setRibbonLine1(`${matchCompeticion.toUpperCase()} • ${isLocal ? 'JUGAMOS EN CASA' : 'A DOMICILIO'}`);
-      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHora} H`);
-      setImpactLine1(isLocal ? 'FUNDACION. AFE' : rivalName.toUpperCase());
-      setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : 'VS FUNDACION. AFE');
+      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHoraLabel}`);
+      setImpactLine1(isLocal ? ourClubLabel : rivalName.toUpperCase());
+      setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : `VS ${ourClubLabel}`);
       setBodyMessage(isLocal ? 'DEFENDEMOS NUESTROS COLORES EN CASA. ¡A POR LOS TRES PUNTOS!' : `VISITAMOS AL ${rivalName.toUpperCase()} CON TODA LA ENTREGA. ¡A POR LA VICTORIA!`);
       setActionBannerText('¡TE ESPERAMOS EN LA GRADA!');
       setSloganLine1(matchLugar.toUpperCase());
@@ -549,9 +619,9 @@ export default function MatchdayPosterModal({
     } else if (preset === 'matchday') {
       setTopHeadline('MATCHDAY');
       setRibbonLine1(`${matchCompeticion.toUpperCase()} • JORNADA OFICIAL`);
-      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHora} H`);
-      setImpactLine1(isLocal ? 'FUNDACION. AFE' : rivalName.toUpperCase());
-      setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : 'VS FUNDACION. AFE');
+      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHoraLabel}`);
+      setImpactLine1(isLocal ? ourClubLabel : rivalName.toUpperCase());
+      setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : `VS ${ourClubLabel}`);
       setBodyMessage('CON TODO NUESTRO EQUIPO Y NUESTRA AFICIÓN. ¡A POR EL TRIUNFO!');
       setActionBannerText('¡A POR LA VICTORIA!');
       setSloganLine1(matchLugar.toUpperCase());
@@ -562,8 +632,8 @@ export default function MatchdayPosterModal({
     } else if (preset === 'aficion') {
       setTopHeadline('¡HOY JUGAMOS!');
       setRibbonLine1(`TU ALIENTO EN LA GRADA NOS HACE FUERTES`);
-      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHora} H`);
-      setImpactLine1('FUNDACION. AFE');
+      setRibbonLine2(`${formattedDate.bannerDate} • ${matchHoraLabel}`);
+      setImpactLine1(ourClubLabel);
       setImpactLine2(`VS ${rivalName.toUpperCase()}`);
       setBodyMessage('TU APOYO ES NUESTRO JUGADOR NÚMERO 12. ¡TODOS CON EL EQUIPO!');
       setActionBannerText('¡LLENEMOS EL POLIDEPORTIVO!');
@@ -577,12 +647,12 @@ export default function MatchdayPosterModal({
 
   // Generate WhatsApp announcement text
   const generateWhatsappAnnouncement = () => {
-    return `📢⚽ *${topHeadline} | FUNDACION. AFE* ⚽📢\n` +
-      `🟢⚪ *${isLocal ? 'FUNDACION. AFE vs ' + rivalName.toUpperCase() : rivalName.toUpperCase() + ' vs FUNDACION. AFE'}* ⚪🟢\n\n` +
+    return `📢⚽ *${topHeadline} | ${ourClubLabel}* ⚽📢\n` +
+      `🟢⚪ *${isLocal ? `${ourClubLabel} vs ${rivalName.toUpperCase()}` : `${rivalName.toUpperCase()} vs ${ourClubLabel}`}* ⚪🟢\n\n` +
       `🏆 *Competición:* ${matchCompeticion.toUpperCase()} (${teamName})\n` +
-      `📍 *Condición:* ${isLocal ? 'Local (Campo Fundación AFE)' : 'Visitante (Fuera)'}\n\n` +
+      `📍 *Condición:* ${isLocal ? 'Local' : 'Visitante (Fuera)'}\n\n` +
       `📅 *Fecha:* ${formattedDate.fullDate}\n` +
-      `⏰ *Hora del Partido:* ${matchHora} h (Citación: ${horaCitacion})\n` +
+      `⏰ *Hora del Partido:* ${matchHoraShort} (Citación: ${horaCitacion})\n` +
       `🏟️ *Campo de Juego:* ${matchLugar}\n` +
       `👕 *Indumentaria Oficial:* Camiseta Blanca • Pantalón Verde • Medias Verdes (${equipacion})\n\n` +
       `🔥 *${actionBannerText}*\n` +
@@ -1102,11 +1172,22 @@ export default function MatchdayPosterModal({
                 onChange={(e) => setSelectedMatchId(e.target.value)}
                 className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2.5 text-xs text-white font-bold focus:outline-none focus:border-blue-500 cursor-pointer"
               >
-                {allMatches.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.fecha} • {m.tipo === 'Local' ? `FUNDACION. AFE vs ${m.rival}` : `${m.rival} vs FUNDACION. AFE`} ({m.competicion})
-                  </option>
-                ))}
+                {allMatches.map((m) => {
+                  const mMeta = m.estadisticas?.rffm_meta;
+                  const mAppJ =
+                    mMeta?.source === 'rffm_calendar'
+                      ? mMeta?.appJornada || mMeta?.jornada
+                      : null;
+                  const mClub =
+                    mMeta?.source === 'rffm_calendar' && mMeta?.ourRffmTeamName
+                      ? mMeta.ourRffmTeamName
+                      : 'FUNDACION. AFE';
+                  return (
+                    <option key={m.id} value={m.id}>
+                      {mAppJ ? `J${mAppJ} • ` : ''}{m.fecha} • {m.tipo === 'Local' ? `${mClub} vs ${m.rival}` : `${m.rival} vs ${mClub}`} ({m.competicion})
+                    </option>
+                  );
+                })}
               </select>
 
               {/* Match details summary */}
@@ -1117,12 +1198,12 @@ export default function MatchdayPosterModal({
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Fecha y Hora:</span>
-                  <span className="text-white font-bold">{formattedDate.shortDate} • {matchHora} h</span>
+                  <span className="text-white font-bold">{formattedDate.shortDate} • {matchHoraShort}</span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-slate-400">Condición:</span>
                   <span className={`font-bold px-2 py-0.5 rounded text-[10px] uppercase ${isLocal ? 'bg-emerald-600/30 text-emerald-300 border border-emerald-500/40' : 'bg-amber-600/30 text-amber-300 border border-amber-500/40'}`}>
-                    {isLocal ? '🏠 Local (Fundación AFE)' : '🚌 Visitante (Fuera)'}
+                    {isLocal ? `🏠 Local (${ourClubLabel})` : '🚌 Visitante (Fuera)'}
                   </span>
                 </div>
                 <div className="flex items-center justify-between">
@@ -1138,6 +1219,7 @@ export default function MatchdayPosterModal({
                 <div className="flex items-center gap-2.5 min-w-0">
                   <RivalBadge 
                     rivalName={rivalName} 
+                    fallbackCrestUrl={rivalRffmCrest}
                     size="md" 
                     onUploadClick={() => setShowRivalManager(true)}
                   />
@@ -1149,7 +1231,7 @@ export default function MatchdayPosterModal({
                       {rivalName}
                     </span>
                     <span className="text-[9.5px] text-slate-400 block mt-0.5">
-                      {getRivalCrestSync(rivalName) ? '✓ Escudo cargado en el cartel' : 'Usando silueta estándar'}
+                      {getRivalCrestSync(rivalName) || rivalRffmCrest ? '✓ Escudo cargado en el cartel' : 'Usando silueta estándar'}
                     </span>
                   </div>
                 </div>
@@ -1162,7 +1244,7 @@ export default function MatchdayPosterModal({
                   title="Subir o cambiar el escudo del equipo rival"
                 >
                   <Upload className="w-3 h-3" />
-                  <span>{getRivalCrestSync(rivalName) ? 'Cambiar' : 'Subir'}</span>
+                  <span>{getRivalCrestSync(rivalName) || rivalRffmCrest ? 'Cambiar' : 'Subir'}</span>
                 </Button>
               </div>
             </div>
@@ -1230,9 +1312,9 @@ export default function MatchdayPosterModal({
                     setCharacterMode('captacion_player');
                     setTopHeadline('¡DÍA DE PARTIDO!');
                     setRibbonLine1(`${(teamName || 'SENIOR FEMENINO').toUpperCase()} • ${(matchCompeticion || 'AMISTOSO').toUpperCase()}`);
-                    setRibbonLine2(`${formattedDate.bannerDate} • ${matchHora} H`);
-                    setImpactLine1(isLocal ? 'FUNDACION. AFE' : rivalName.toUpperCase());
-                    setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : 'VS FUNDACION. AFE');
+                    setRibbonLine2(`${formattedDate.bannerDate} • ${matchHoraLabel}`);
+                    setImpactLine1(isLocal ? ourClubLabel : rivalName.toUpperCase());
+                    setImpactLine2(isLocal ? `VS ${rivalName.toUpperCase()}` : `VS ${ourClubLabel}`);
                     setBodyMessage('¡Ven al campo a animar a nuestro equipo! Tu aliento desde la grada es fundamental para conseguir la victoria.');
                     setActionBannerText('¡ENTRADA GENERAL LIBRE!');
                     setSloganLine2('¡CONFIANZA, ENTREGA Y VICTORIA! ¡A POR TODAS!');
@@ -2090,7 +2172,7 @@ export default function MatchdayPosterModal({
                         </span>
                         <div className="mt-1 pt-1 border-t border-[#8b1e1e]/30">
                           <span className="text-[9px] sm:text-[10px] font-black text-[#8b1e1e] block">
-                            {matchHora} H.
+                            {hasHora ? `${matchHora} H.` : 'HORA PND.'}
                           </span>
                           <span className="text-[7px] font-serif text-stone-600 block">
                             EN PUNTO
@@ -2255,10 +2337,11 @@ export default function MatchdayPosterModal({
                               : ''
                           }`}>
                             {isLocal ? (
-                              <UDLaPovedaLogo className="w-full h-full drop-shadow-xs" />
+                              <MatchClubCrest crestUrl={ourRffmCrest} alt={ourClubLabel} />
                             ) : (
                               <RivalBadge 
                                 rivalName={rivalName} 
+                                fallbackCrestUrl={rivalRffmCrest}
                                 size="custom" 
                                 className="w-11 h-11 sm:w-13 sm:h-13 ring-2 ring-cyan-500/20 shadow-lg"
                                 onUploadClick={() => setShowRivalManager(true)}
@@ -2269,7 +2352,7 @@ export default function MatchdayPosterModal({
                             LOCAL
                           </span>
                           <p className="text-[11px] sm:text-xs md:text-sm font-black text-white uppercase tracking-tight leading-tight mt-0.5 line-clamp-2">
-                            {isLocal ? 'FUNDACION. AFE' : rivalName.toUpperCase()}
+                            {isLocal ? ourClubLabel : rivalName.toUpperCase()}
                           </p>
                         </div>
 
@@ -2279,7 +2362,7 @@ export default function MatchdayPosterModal({
                             VS
                           </div>
                           <div className="mt-1 bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 px-2 py-0.5 rounded-full text-[8px] sm:text-[9px] font-black tracking-wider whitespace-nowrap">
-                            {matchHora} H
+                            {matchHoraLabel}
                           </div>
                         </div>
 
@@ -2293,19 +2376,20 @@ export default function MatchdayPosterModal({
                             {isLocal ? (
                               <RivalBadge 
                                 rivalName={rivalName} 
+                                fallbackCrestUrl={rivalRffmCrest}
                                 size="custom" 
                                 className="w-11 h-11 sm:w-13 sm:h-13 ring-2 ring-amber-500/20 shadow-lg"
                                 onUploadClick={() => setShowRivalManager(true)}
                               />
                             ) : (
-                              <UDLaPovedaLogo className="w-full h-full drop-shadow-xs" />
+                              <MatchClubCrest crestUrl={ourRffmCrest} alt={ourClubLabel} />
                             )}
                           </div>
                           <span className="text-[7.5px] sm:text-[8px] font-black text-amber-400 uppercase tracking-widest block">
                             VISITANTE
                           </span>
                           <p className="text-[11px] sm:text-xs md:text-sm font-black text-white uppercase tracking-tight leading-tight mt-0.5 line-clamp-2">
-                            {isLocal ? rivalName.toUpperCase() : 'FUNDACION. AFE'}
+                            {isLocal ? rivalName.toUpperCase() : ourClubLabel}
                           </p>
                         </div>
                       </div>
@@ -2345,7 +2429,7 @@ export default function MatchdayPosterModal({
                         </div>
                         <div className="min-w-0">
                           <span className="text-[7px] sm:text-[7.5px] text-sky-300 font-extrabold uppercase block leading-none mb-0.5">⚽ HORA PARTIDO</span>
-                          <span className="font-black text-white text-[11px] sm:text-xs leading-tight">{matchHora} h</span>
+                          <span className="font-black text-white text-[11px] sm:text-xs leading-tight">{matchHoraShort}</span>
                         </div>
                       </div>
 
@@ -2601,7 +2685,7 @@ export default function MatchdayPosterModal({
                           <div className="flex flex-col items-center justify-center px-1">
                             <Clock className="w-4 h-4 text-[#0c44b8] mb-0.5" />
                             <span className="text-[8px] sm:text-[9px] font-black uppercase text-[#051d4d] tracking-tight">
-                              {matchHora} H
+                              {matchHoraLabel}
                             </span>
                           </div>
 
@@ -2727,13 +2811,13 @@ export default function MatchdayPosterModal({
                     <div className="w-full max-w-sm bg-gradient-to-r from-slate-950/85 via-blue-950/90 to-slate-950/85 border border-blue-500/40 rounded-2xl p-3 shadow-2xl backdrop-blur-md">
                       <div className="flex items-center justify-around">
                         
-                        {/* Club 1: FUNDACION. AFE */}
+                        {/* Club 1: Nuestro Club */}
                         <div className="flex flex-col items-center text-center max-w-[120px]">
                           <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-white p-1 shadow-lg shadow-blue-500/30 border-2 border-emerald-600 flex items-center justify-center">
-                            <UDLaPovedaLogo className="w-full h-full" />
+                            <MatchClubCrest crestUrl={ourRffmCrest} alt={ourClubLabel} />
                           </div>
-                          <span className="mt-1.5 text-xs sm:text-sm font-black text-white uppercase tracking-tight leading-tight">
-                            FUNDACION. AFE
+                          <span className="mt-1.5 text-xs sm:text-sm font-black text-white uppercase tracking-tight leading-tight line-clamp-2">
+                            {ourClubLabel}
                           </span>
                           <span className="text-[9px] font-extrabold text-emerald-300 uppercase">
                             {isLocal ? 'LOCAL' : 'VISITANTE'}
@@ -2754,6 +2838,7 @@ export default function MatchdayPosterModal({
                         <div className="flex flex-col items-center text-center max-w-[120px]">
                           <RivalBadge 
                             rivalName={rivalName} 
+                            fallbackCrestUrl={rivalRffmCrest}
                             size="custom" 
                             className="w-14 h-14 sm:w-16 sm:h-16 rounded-full ring-2 ring-amber-400/50 shadow-lg shadow-amber-500/20"
                             onUploadClick={() => setShowRivalManager(true)}
@@ -2793,7 +2878,7 @@ export default function MatchdayPosterModal({
                           <div>
                             <span className="block text-[9px] uppercase font-bold text-amber-300 leading-none">HORA DE PARTIDO</span>
                             <span className="text-base sm:text-lg font-black text-amber-300 leading-none">
-                              {matchHora} H
+                              {matchHoraLabel}
                             </span>
                           </div>
                           <Clock className="w-5 h-5 text-amber-300 shrink-0" />
@@ -2915,7 +3000,7 @@ export default function MatchdayPosterModal({
                     {/* Date and Time pill */}
                     <div className="mt-2 text-center">
                       <span className="inline-block bg-blue-950 text-amber-300 font-black text-xs sm:text-sm px-4 py-1 rounded-full uppercase tracking-wider shadow">
-                        {formattedDate.bannerDate} • {matchHora} H
+                        {formattedDate.bannerDate} • {matchHoraLabel}
                       </span>
                     </div>
 
@@ -2930,9 +3015,9 @@ export default function MatchdayPosterModal({
                         {isLocal ? 'PARTIDO EN NUESTRO FEUDO' : 'PARTIDO A DOMICILIO'}
                       </div>
                       <div className="text-base sm:text-lg font-black uppercase tracking-tight text-white flex items-center justify-center gap-2">
-                        <span>FUNDACION. AFE</span>
+                        <span className="truncate max-w-[130px]">{ourClubLabel}</span>
                         <span className="text-amber-400 font-black text-sm">VS</span>
-                        <span className="text-yellow-200">{rivalName}</span>
+                        <span className="text-yellow-200 truncate max-w-[130px]">{rivalName}</span>
                       </div>
                       <div className="text-[10px] text-blue-100 font-semibold mt-1 flex items-center justify-center gap-1">
                         <MapPin className="w-3 h-3 text-amber-300" />
@@ -3071,9 +3156,9 @@ export default function MatchdayPosterModal({
                     <div className="my-2 bg-black/40 backdrop-blur-md border border-white/20 rounded-2xl p-3 sm:p-3.5 shadow-2xl flex items-center justify-around">
                       <div className="text-center flex flex-col items-center">
                         <div className="w-8 h-8 rounded-full bg-white p-0.5 mb-1 shadow">
-                          <UDLaPovedaLogo className="w-full h-full" />
+                          <MatchClubCrest crestUrl={ourRffmCrest} alt={ourClubLabel} />
                         </div>
-                        <span className="block text-base sm:text-lg font-black text-white uppercase">FUNDACION. AFE</span>
+                        <span className="block text-sm sm:text-base font-black text-white uppercase truncate max-w-[130px]">{ourClubLabel}</span>
                         <span className="text-[9px] font-bold text-emerald-300 uppercase">{isLocal ? 'LOCAL' : 'VISITANTE'}</span>
                       </div>
                       <div className="w-9 h-9 rounded-xl bg-amber-400 text-slate-950 font-black text-sm flex items-center justify-center shadow">
@@ -3082,11 +3167,12 @@ export default function MatchdayPosterModal({
                       <div className="text-center flex flex-col items-center">
                         <RivalBadge 
                           rivalName={rivalName} 
+                          fallbackCrestUrl={rivalRffmCrest}
                           size="sm" 
                           className="mb-1"
                           onUploadClick={() => setShowRivalManager(true)}
                         />
-                        <span className="block text-base sm:text-lg font-black text-amber-300 uppercase truncate max-w-[130px]">{rivalName}</span>
+                        <span className="block text-sm sm:text-base font-black text-amber-300 uppercase truncate max-w-[130px]">{rivalName}</span>
                         <span className="text-[9px] font-bold text-slate-400 uppercase">{isLocal ? 'VISITANTE' : 'LOCAL'}</span>
                       </div>
                     </div>
@@ -3106,7 +3192,7 @@ export default function MatchdayPosterModal({
                         <div className="h-6 w-px bg-slate-300" />
                         <div className="text-left">
                           <span className="block text-[9px] font-bold text-slate-500 uppercase">HORA</span>
-                          <span className="text-base sm:text-lg font-black text-blue-700 leading-none">{matchHora} H</span>
+                          <span className="text-base sm:text-lg font-black text-blue-700 leading-none">{matchHoraLabel}</span>
                         </div>
                       </div>
 

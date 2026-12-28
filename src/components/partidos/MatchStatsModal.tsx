@@ -1856,17 +1856,41 @@ export default function MatchStatsModal({
                   {durationConfig.categoryName}: {durationConfig.totalMinutes}' ({durationConfig.partsLabel})
                 </span>
                 <span className="text-[10px] text-slate-400 font-semibold">
-                  {match.fecha} • {match.hora}
+                  {match.fecha === 'Pendiente' ? 'Fecha pendiente' : match.fecha} • {match.hora ? `${match.hora} h` : 'Hora por definir'}
                 </span>
               </div>
+              {(() => {
+                const statsMeta = (match.estadisticas as any)?.rffm_meta;
+                const isRffmMatch = statsMeta?.source === 'rffm_calendar';
+                const ourCrestUrl = isRffmMatch
+                  ? String(match.tipo === 'Local' ? statsMeta?.escudoLocal || '' : statsMeta?.escudoVisitante || '').trim()
+                  : '';
+                const rivalCrestUrl = isRffmMatch
+                  ? String(match.tipo === 'Local' ? statsMeta?.escudoVisitante || '' : statsMeta?.escudoLocal || '').trim()
+                  : '';
+                const renderOurCrest = () => (
+                  <div className="w-5 h-5 bg-white p-0.5 rounded-lg shrink-0 shadow-xs border border-slate-700 flex items-center justify-center overflow-hidden">
+                    {ourCrestUrl ? (
+                      <img
+                        src={ourCrestUrl}
+                        alt={teamName}
+                        className="w-full h-full object-contain"
+                        crossOrigin="anonymous"
+                        referrerPolicy="no-referrer"
+                      />
+                    ) : (
+                      <UDLaPovedaLogo className="w-full h-full" />
+                    )}
+                  </div>
+                );
+
+                return (
               <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap mt-0.5">
                 <div className="flex items-center gap-1.5 min-w-0">
                   {match.tipo === 'Local' ? (
-                    <div className="w-5 h-5 bg-white p-0.5 rounded-lg shrink-0 shadow-xs border border-slate-700 flex items-center justify-center">
-                      <UDLaPovedaLogo className="w-full h-full" />
-                    </div>
+                    renderOurCrest()
                   ) : (
-                    <RivalBadge rivalName={match.rival} size="xs" className="w-5 h-5" />
+                    <RivalBadge rivalName={match.rival} fallbackCrestUrl={rivalCrestUrl} size="xs" className="w-5 h-5" />
                   )}
                   <span className="text-xs sm:text-sm md:text-base font-black text-white uppercase tracking-tight truncate max-w-[120px] sm:max-w-[180px]">
                     {match.tipo === 'Local' ? teamName : match.rival}
@@ -1921,11 +1945,9 @@ export default function MatchStatsModal({
                     {match.tipo === 'Local' ? match.rival : teamName}
                   </span>
                   {match.tipo === 'Local' ? (
-                    <RivalBadge rivalName={match.rival} size="xs" className="w-5 h-5" />
+                    <RivalBadge rivalName={match.rival} fallbackCrestUrl={rivalCrestUrl} size="xs" className="w-5 h-5" />
                   ) : (
-                    <div className="w-5 h-5 bg-white p-0.5 rounded-lg shrink-0 shadow-xs border border-slate-700 flex items-center justify-center">
-                      <UDLaPovedaLogo className="w-full h-full" />
-                    </div>
+                    renderOurCrest()
                   )}
                 </div>
 
@@ -1941,6 +1963,8 @@ export default function MatchStatsModal({
                   </button>
                 )}
               </div>
+                );
+              })()}
             </div>
           </div>
 
