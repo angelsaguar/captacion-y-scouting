@@ -294,8 +294,8 @@ afterEach(() => {
   resetRffmIndexedDbConnectionForTests();
 });
 
-test('1. Supports all 10 required position codes, assigns, updates, clears, and stays compatible with ClubRffmStorageDB v2', async () => {
-  assert.equal(RFFM_IDB_VERSION, 2);
+test('1. Supports all 10 required position codes, assigns, updates, clears, and stays compatible with ClubRffmStorageDB', async () => {
+  assert.ok(RFFM_IDB_VERSION >= 2);
   assert.equal(PLAYER_POSITIONS_STORE, 'player_positions');
   assert.deepEqual(
     PLAYER_POSITION_OPTIONS.map((o) => o.code),

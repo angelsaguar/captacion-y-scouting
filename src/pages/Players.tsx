@@ -26,6 +26,12 @@ import {
 } from 'lucide-react';
 import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
 import { filterScoutingPlayers } from '@/lib/playersFilter';
+import {
+  deleteScoutingLocalPlayer,
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+} from '@/lib/scoutingPlayersStore';
 import { Badge } from '@/components/ui/badge';
 import { 
   DropdownMenu, 
@@ -127,29 +133,28 @@ export default function Players() {
       if (fetchId !== latestFetchIdRef.current) return;
       let rawList: Player[] = data || [];
 
-      // Merge local scouting players
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      if (localScoutingSaved) {
-        try {
-          const localScoutingList: Player[] = JSON.parse(localScoutingSaved);
-          localScoutingList.forEach(lp => {
-            const idx = rawList.findIndex(r => isPlayerMatch(r, lp));
-            if (idx >= 0) {
-              const mergedAttributes =
-                Array.isArray(lp.attributes) && lp.attributes.length > 0
-                  ? lp.attributes
-                  : rawList[idx].attributes;
-              rawList[idx] = { 
-                ...rawList[idx], 
-                ...lp,
-                attributes: mergedAttributes,
-                foto_url: lp.foto_url ? cleanPhotoUrl(lp.foto_url) : cleanPhotoUrl(rawList[idx].foto_url)
-              };
-            } else {
-              rawList.push(lp);
-            }
-          });
-        } catch {}
+      // Merge IndexedDB-backed local scouting players (hydrating if needed)
+      await ensureScoutingPlayersHydrated().catch(() => []);
+      if (fetchId !== latestFetchIdRef.current) return;
+      const localScoutingList = getScoutingLocalPlayers();
+      if (localScoutingList.length > 0) {
+        localScoutingList.forEach(lp => {
+          const idx = rawList.findIndex(r => isPlayerMatch(r, lp));
+          if (idx >= 0) {
+            const mergedAttributes =
+              Array.isArray(lp.attributes) && lp.attributes.length > 0
+                ? lp.attributes
+                : rawList[idx].attributes;
+            rawList[idx] = { 
+              ...rawList[idx], 
+              ...lp,
+              attributes: mergedAttributes,
+              foto_url: lp.foto_url ? cleanPhotoUrl(lp.foto_url) : cleanPhotoUrl(rawList[idx].foto_url)
+            };
+          } else {
+            rawList.push(lp);
+          }
+        });
       }
 
       // Check team rosters for any updated photo or attributes
@@ -309,9 +314,11 @@ export default function Players() {
       fetchPlayers();
     };
     window.addEventListener('player-updated', handleSync);
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleSync);
     window.addEventListener('storage', handleSync);
     return () => {
       window.removeEventListener('player-updated', handleSync);
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleSync);
       window.removeEventListener('storage', handleSync);
     };
   }, [search, filterStatus, filterPosition, filterLateralidad, filterBirthYear, filterEquipoAsignado, filterEquipoActual, filterObservador]);
@@ -363,6 +370,13 @@ export default function Players() {
           } catch {}
         }
       }
+
+      // Remove from active IndexedDB scouting store & memory cache (tombstones stay intact)
+      await deleteScoutingLocalPlayer({
+        id: playerToDelete,
+        nombre: target?.nombre,
+        apellidos: target?.apellidos,
+      }).catch(() => {});
 
       // Delete from Supabase
       await supabase.from('players').delete().eq('id', playerToDelete);

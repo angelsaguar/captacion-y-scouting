@@ -1,6 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { CLUB_TEAMS } from '@/types';
 import { getCategoryMatchDuration, normalizeMatchMinutesForTeam, migrateAllStoredMatches } from '@/lib/matchDuration';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+} from '@/lib/scoutingPlayersStore';
 import { toast } from 'sonner';
 import { 
   BarChart, 
@@ -224,11 +229,10 @@ export default function Estadisticas() {
     const savedRoster = localStorage.getItem(rosterKey);
     let playersList: TeamPlayer[] = savedRoster ? JSON.parse(savedRoster) : [];
 
-    // Reconcile with signed players from scouting assigned to this team
+    // Reconcile with signed players from scouting assigned to this team (IndexedDB-backed)
     try {
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      if (localScoutingSaved) {
-        const scList: any[] = JSON.parse(localScoutingSaved);
+      const scList = getScoutingLocalPlayers();
+      if (scList.length > 0) {
         scList.forEach((sp: any) => {
           const matchTeam = sp.equipo_asignado ? sp.equipo_asignado.toUpperCase() === selectedTeam.toUpperCase() : false;
           if (matchTeam) {
@@ -674,6 +678,7 @@ export default function Estadisticas() {
   useEffect(() => {
     migrateAllStoredMatches();
     loadAllData();
+    ensureScoutingPlayersHydrated().catch(() => []);
 
     const syncCloudMatches = async () => {
       if (!isFirebaseAuthReady()) return;
@@ -734,6 +739,7 @@ export default function Estadisticas() {
     window.addEventListener('lapoveda_firebase_auth_ready', handleFbAuthReady);
     window.addEventListener(ACTAS_DATA_UPDATED, handleUpdate);
     window.addEventListener(COMPETITION_UPDATED_EVENT, handleUpdate);
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleUpdate);
     return () => {
       unsubLive();
       window.removeEventListener('storage', handleUpdate);
@@ -742,6 +748,7 @@ export default function Estadisticas() {
       window.removeEventListener('lapoveda_firebase_auth_ready', handleFbAuthReady);
       window.removeEventListener(ACTAS_DATA_UPDATED, handleUpdate);
       window.removeEventListener(COMPETITION_UPDATED_EVENT, handleUpdate);
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleUpdate);
     };
   }, [selectedTeam, actasVersion]);
 

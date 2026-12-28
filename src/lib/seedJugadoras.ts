@@ -2,16 +2,21 @@ import { supabase } from '@/lib/supabase';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { CLUB_TEAMS } from '@/types';
 import { cleanPhotoUrl, isDummyUnsplashPhoto } from '@/lib/utils';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  saveScoutingLocalPlayers,
+} from '@/lib/scoutingPlayersStore';
 
 export async function syncJugadorasToDatabaseAndLocalStorage() {
   try {
-    // 1. Purge legacy dummy unsplash avatar photos from local storage
+    // 1. Purge legacy dummy unsplash avatar photos from IndexedDB / local storage
     try {
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      if (localScoutingSaved) {
-        const scList: any[] = JSON.parse(localScoutingSaved);
+      await ensureScoutingPlayersHydrated();
+      const scList = getScoutingLocalPlayers();
+      if (scList.length > 0) {
         let scChanged = false;
-        const cleanedScList = scList.map(p => {
+        const cleanedScList = scList.map((p) => {
           if (p.foto_url && isDummyUnsplashPhoto(p.foto_url)) {
             scChanged = true;
             return { ...p, foto_url: '' };
@@ -19,7 +24,7 @@ export async function syncJugadorasToDatabaseAndLocalStorage() {
           return p;
         });
         if (scChanged) {
-          localStorage.setItem('scouting_local_players', JSON.stringify(cleanedScList));
+          await saveScoutingLocalPlayers(cleanedScList);
         }
       }
 

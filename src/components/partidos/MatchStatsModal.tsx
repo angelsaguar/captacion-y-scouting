@@ -43,6 +43,11 @@ import {
   ChevronUp
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+} from '@/lib/scoutingPlayersStore';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { toast } from 'sonner';
 import { isPlayerMatch, normalizePlayerNameKey, cleanPhotoUrl } from '@/lib/utils';
@@ -928,24 +933,21 @@ export default function MatchStatsModal({
       let fichaDorsal = '';
       let fichaFoto = '';
 
-      // 1. Scouting local players (Ficha oficial del jugador)
+      // 1. Scouting local players (Ficha oficial del jugador, IndexedDB-backed)
       try {
-        const scSaved = localStorage.getItem('scouting_local_players');
-        if (scSaved) {
-          const scList: any[] = JSON.parse(scSaved);
-          if (Array.isArray(scList)) {
-            const scP = scList.find(sp => 
-              String(sp.id) === pIdStr || 
-              isPlayerMatch(sp, p) || 
-              normalizePlayerNameKey(sp.nombre, sp.apellidos) === pNormKey
-            );
-            if (scP) {
-              if (scP.posicion && scP.posicion !== 'Campo' && scP.posicion !== 'Jugadora') fichaPos = scP.posicion;
-              if (scP.lateralidad) fichaLat = scP.lateralidad;
-              if (scP.apodo) fichaApodo = scP.apodo;
-              if (scP.dorsal) fichaDorsal = scP.dorsal;
-              if (scP.foto_url) fichaFoto = scP.foto_url;
-            }
+        const scList = getScoutingLocalPlayers();
+        if (Array.isArray(scList) && scList.length > 0) {
+          const scP = scList.find(sp => 
+            String(sp.id) === pIdStr || 
+            isPlayerMatch(sp, p) || 
+            normalizePlayerNameKey(sp.nombre, sp.apellidos) === pNormKey
+          );
+          if (scP) {
+            if (scP.posicion && scP.posicion !== 'Campo' && scP.posicion !== 'Jugadora') fichaPos = scP.posicion;
+            if (scP.lateralidad) fichaLat = scP.lateralidad;
+            if (scP.apodo) fichaApodo = scP.apodo;
+            if (scP.dorsal) fichaDorsal = scP.dorsal;
+            if (scP.foto_url) fichaFoto = scP.foto_url;
           }
         }
       } catch {}
@@ -1156,6 +1158,72 @@ export default function MatchStatsModal({
     }));
     setSubstitutions(initialCambios);
   }, [match, allPlayers, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+
+    const refreshPlayerStatsFromScouting = () => {
+      if (cancelled) return;
+      const scList = getScoutingLocalPlayers();
+      if (!Array.isArray(scList) || scList.length === 0) return;
+
+      setPlayerStats((prev) => {
+        if (prev.length === 0) return prev;
+        let changed = false;
+        const next = prev.map((st) => {
+          const pNormKey = normalizePlayerNameKey(st.nombre, st.apellidos);
+          const scP = scList.find(
+            (sp) =>
+              String(sp.id) === String(st.playerId) ||
+              isPlayerMatch(sp, st) ||
+              normalizePlayerNameKey(sp.nombre, sp.apellidos) === pNormKey
+          );
+          if (!scP) return st;
+
+          const nextFoto = scP.foto_url ? cleanPhotoUrl(scP.foto_url) : st.foto_url;
+          const nextApodo = scP.apodo !== undefined ? String(scP.apodo || '').trim() : st.apodo;
+          const nextDorsal = scP.dorsal ? String(scP.dorsal) : st.dorsal;
+          const nextPos =
+            scP.posicion && scP.posicion !== 'Campo' && scP.posicion !== 'Jugadora'
+              ? scP.posicion
+              : st.posicion;
+
+          if (
+            nextFoto !== st.foto_url ||
+            nextApodo !== st.apodo ||
+            nextDorsal !== st.dorsal ||
+            nextPos !== st.posicion
+          ) {
+            changed = true;
+            return {
+              ...st,
+              foto_url: nextFoto,
+              apodo: nextApodo,
+              dorsal: nextDorsal,
+              posicion: nextPos,
+            };
+          }
+          return st;
+        });
+        return changed ? next : prev;
+      });
+    };
+
+    ensureScoutingPlayersHydrated()
+      .then(() => {
+        refreshPlayerStatsFromScouting();
+      })
+      .catch(() => {});
+
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, refreshPlayerStatsFromScouting);
+    window.addEventListener('player-updated', refreshPlayerStatsFromScouting);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, refreshPlayerStatsFromScouting);
+      window.removeEventListener('player-updated', refreshPlayerStatsFromScouting);
+    };
+  }, [isOpen]);
 
   // Handler to switch player active position on field
   const handlePositionChange = (playerId: string, newPos: string) => {

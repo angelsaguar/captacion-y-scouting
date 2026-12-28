@@ -18,6 +18,12 @@ import {
 } from '@/lib/firestoreMatches';
 import { CLUB_TEAMS } from '@/types';
 import { getCategoryMatchDuration } from '@/lib/matchDuration';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+  upsertScoutingLocalPlayer,
+} from '@/lib/scoutingPlayersStore';
 import UDLaPovedaLogo from '@/components/layout/UDLaPovedaLogo';
 import { 
   Trophy, 
@@ -230,13 +236,37 @@ export default function Partidos() {
         setCloudReloadNonce(n => n + 1);
       }
     };
+    const handleScoutingPlayersUpdated = () => {
+      const scList = getScoutingLocalPlayers();
+      setPlayers(prev =>
+        prev.map(p => {
+          const scPlayer = scList.find(
+            sp =>
+              isPlayerMatch(sp, p) ||
+              normalizePlayerNameKey(sp.nombre, sp.apellidos) === normalizePlayerNameKey(p.nombre, p.apellidos)
+          );
+          if (!scPlayer) return p;
+          return {
+            ...p,
+            foto_url: scPlayer.foto_url ? cleanPhotoUrl(scPlayer.foto_url) : cleanPhotoUrl(p.foto_url),
+            dorsal: p.dorsal || scPlayer.dorsal || '',
+            apodo: scPlayer.apodo !== undefined ? scPlayer.apodo : p.apodo,
+            posicion: p.posicion && p.posicion !== 'Jugadora' ? p.posicion : (scPlayer.posicion || p.posicion),
+          };
+        })
+      );
+    };
     window.addEventListener(COMPETITION_UPDATED_EVENT, handleCompUpdated);
     window.addEventListener('lapoveda_firebase_auth_ready', handleFbAuthReady);
     window.addEventListener('lapoveda_matches_updated', handleGlobalMatchesUpdated);
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingPlayersUpdated);
+    window.addEventListener('player-updated', handleScoutingPlayersUpdated);
     return () => {
       window.removeEventListener(COMPETITION_UPDATED_EVENT, handleCompUpdated);
       window.removeEventListener('lapoveda_firebase_auth_ready', handleFbAuthReady);
       window.removeEventListener('lapoveda_matches_updated', handleGlobalMatchesUpdated);
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingPlayersUpdated);
+      window.removeEventListener('player-updated', handleScoutingPlayersUpdated);
     };
   }, []);
 
@@ -348,16 +378,15 @@ export default function Partidos() {
       const rosterKey = `team_roster_${selectedTeam}`;
       localStorage.setItem(rosterKey, JSON.stringify(updated));
 
-      const savedSc = localStorage.getItem('scouting_local_players');
-      if (savedSc) {
-        const scList: any[] = JSON.parse(savedSc);
-        const updatedSc = scList.map(sp => {
-          if (sp.id === playerId || normalizePlayerNameKey(sp.nombre, sp.apellidos) === normalizePlayerNameKey(updated.find(u => u.id === playerId)?.nombre || '', updated.find(u => u.id === playerId)?.apellidos || '')) {
-            return { ...sp, apodo: trimmed };
-          }
-          return sp;
-        });
-        localStorage.setItem('scouting_local_players', JSON.stringify(updatedSc));
+      await ensureScoutingPlayersHydrated().catch(() => []);
+      const scList = getScoutingLocalPlayers();
+      const targetMeta = updated.find(u => u.id === playerId);
+      const matchedSc = scList.find(sp =>
+        sp.id === playerId ||
+        (targetMeta && normalizePlayerNameKey(sp.nombre, sp.apellidos) === normalizePlayerNameKey(targetMeta.nombre || '', targetMeta.apellidos || ''))
+      );
+      if (matchedSc) {
+        await upsertScoutingLocalPlayer({ ...matchedSc, apodo: trimmed }).catch(() => {});
       }
 
       if (playerId && !playerId.startsWith('mock-') && playerId.length > 20) {
@@ -842,11 +871,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       const savedRoster = localStorage.getItem(rosterKey);
       const localList: any[] = savedRoster ? JSON.parse(savedRoster) : [];
       
-      let scList: any[] = [];
-      try {
-        const savedSc = localStorage.getItem('scouting_local_players');
-        if (savedSc) scList = JSON.parse(savedSc);
-      } catch {}
+      const scList = getScoutingLocalPlayers();
 
       const updated = currentPlayers.map(p => {
         let bestFoto = cleanPhotoUrl(p.foto_url);
@@ -1213,25 +1238,23 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         }
       });
 
-      // Sync photos and details from local scouting players
+      // Sync photos and details from IndexedDB-backed local scouting players
       try {
-        const savedSc = localStorage.getItem('scouting_local_players');
-        if (savedSc) {
-          const scList: any[] = JSON.parse(savedSc);
-          if (Array.isArray(scList)) {
-            currentRoster = currentRoster.map(p => {
-              const scPlayer = scList.find(sp => isPlayerMatch(sp, p) || normalizePlayerNameKey(sp.nombre, sp.apellidos) === normalizePlayerNameKey(p.nombre, p.apellidos));
-              if (scPlayer) {
-                return {
-                  ...p,
-                  foto_url: scPlayer.foto_url ? cleanPhotoUrl(scPlayer.foto_url) : cleanPhotoUrl(p.foto_url),
-                  dorsal: p.dorsal || scPlayer.dorsal || '',
-                  posicion: p.posicion && p.posicion !== 'Jugadora' ? p.posicion : (scPlayer.posicion || p.posicion)
-                };
-              }
-              return p;
-            });
-          }
+        await ensureScoutingPlayersHydrated().catch(() => []);
+        const scList = getScoutingLocalPlayers();
+        if (Array.isArray(scList) && scList.length > 0) {
+          currentRoster = currentRoster.map(p => {
+            const scPlayer = scList.find(sp => isPlayerMatch(sp, p) || normalizePlayerNameKey(sp.nombre, sp.apellidos) === normalizePlayerNameKey(p.nombre, p.apellidos));
+            if (scPlayer) {
+              return {
+                ...p,
+                foto_url: scPlayer.foto_url ? cleanPhotoUrl(scPlayer.foto_url) : cleanPhotoUrl(p.foto_url),
+                dorsal: p.dorsal || scPlayer.dorsal || '',
+                posicion: p.posicion && p.posicion !== 'Jugadora' ? p.posicion : (scPlayer.posicion || p.posicion)
+              };
+            }
+            return p;
+          });
         }
       } catch {}
 

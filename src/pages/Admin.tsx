@@ -1,6 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { supabase } from '@/lib/supabase';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+} from '@/lib/scoutingPlayersStore';
 import { User, Observer, CLUB_TEAMS } from '@/types';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
@@ -526,10 +530,10 @@ export default function Admin() {
       }
 
       // Sync Scouting Local Players
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      if (localScoutingSaved) {
+      await ensureScoutingPlayersHydrated().catch(() => []);
+      const scoutingList = getScoutingLocalPlayers();
+      if (scoutingList.length > 0) {
         try {
-          const scoutingList = JSON.parse(localScoutingSaved);
           for (const sp of scoutingList) {
             const isUuid =
               /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(

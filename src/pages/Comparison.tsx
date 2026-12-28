@@ -25,7 +25,12 @@ import {
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Star, Swords, TrendingUp, Users, Filter, RotateCcw } from 'lucide-react';
-import { cn, isPlayerMatch } from '@/lib/utils';
+import { cn, isPlayerMatch, normalizePlayerNameKey } from '@/lib/utils';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+} from '@/lib/scoutingPlayersStore';
 
 export default function Comparison() {
   const [players, setPlayers] = useState<Player[]>([]);
@@ -39,30 +44,31 @@ export default function Comparison() {
   const [filterEquipoAsignado, setFilterEquipoAsignado] = useState<string>('');
 
   useEffect(() => {
+    let cancelled = false;
     async function fetchPlayers() {
       const { data } = await supabase.from('players').select('*, attributes:player_attributes(*)');
+      if (cancelled) return;
       let list: Player[] = data || [];
 
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      if (localScoutingSaved) {
-        try {
-          const localList: Player[] = JSON.parse(localScoutingSaved);
-          localList.forEach((lp) => {
-            const idx = list.findIndex((r) => isPlayerMatch(r, lp));
-            if (idx >= 0) {
-              list[idx] = {
-                ...list[idx],
-                ...lp,
-                attributes:
-                  Array.isArray(lp.attributes) && lp.attributes.length > 0
-                    ? lp.attributes
-                    : list[idx].attributes,
-              };
-            } else {
-              list.push(lp);
-            }
-          });
-        } catch {}
+      await ensureScoutingPlayersHydrated().catch(() => []);
+      if (cancelled) return;
+      const localList = getScoutingLocalPlayers();
+      if (localList.length > 0) {
+        localList.forEach((lp) => {
+          const idx = list.findIndex((r) => isPlayerMatch(r, lp));
+          if (idx >= 0) {
+            list[idx] = {
+              ...list[idx],
+              ...lp,
+              attributes:
+                Array.isArray(lp.attributes) && lp.attributes.length > 0
+                  ? lp.attributes
+                  : list[idx].attributes,
+            };
+          } else {
+            list.push(lp);
+          }
+        });
       }
 
       try {
@@ -99,11 +105,49 @@ export default function Comparison() {
         }
       } catch {}
 
-      const scoutingOnly = list.filter(p => !(p as any).es_plantilla && (p as any).origen !== 'plantilla');
+      let deletedSet = new Set<string>();
+      try {
+        const delRaw = localStorage.getItem('scouting_deleted_players');
+        const delList: string[] = delRaw ? JSON.parse(delRaw) : [];
+        if (Array.isArray(delList)) {
+          deletedSet = new Set(delList.map((d) => String(d).trim().toLowerCase()).filter(Boolean));
+        }
+      } catch {}
+
+      const isDeletedScouting = (p: any) => {
+        const idLower = String(p?.id ?? '').trim().toLowerCase();
+        const normKey = normalizePlayerNameKey(p?.nombre, p?.apellidos).toLowerCase();
+        const simpleName = `${(p?.nombre || '').trim()} ${(p?.apellidos || '').trim()}`.trim().toLowerCase();
+        return (
+          (idLower && deletedSet.has(idLower)) ||
+          (normKey && deletedSet.has(normKey)) ||
+          (simpleName && deletedSet.has(simpleName))
+        );
+      };
+
+      const scoutingOnly = list.filter(
+        p => !isDeletedScouting(p) && !(p as any).es_plantilla && (p as any).origen !== 'plantilla'
+      );
+      if (cancelled) return;
       setPlayers(scoutingOnly);
+      setPlayerA(prev => (prev ? scoutingOnly.find(p => p.id === prev.id) || null : null));
+      setPlayerB(prev => (prev ? scoutingOnly.find(p => p.id === prev.id) || null : null));
       setLoading(false);
     }
     fetchPlayers();
+
+    const handleScoutingSync = () => {
+      if (!cancelled) {
+        fetchPlayers();
+      }
+    };
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingSync);
+    window.addEventListener('player-updated', handleScoutingSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingSync);
+      window.removeEventListener('player-updated', handleScoutingSync);
+    };
   }, []);
 
   // Filter computations

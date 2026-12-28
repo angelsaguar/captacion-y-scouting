@@ -39,6 +39,11 @@ import {
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
 import { supabase } from '@/lib/supabase';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+} from '@/lib/scoutingPlayersStore';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
@@ -739,16 +744,15 @@ export default function Campograma() {
       }
     } catch {}
 
-    // Include local scouting players assigned to this team
-    const localScoutingSaved = localStorage.getItem('scouting_local_players');
-    if (localScoutingSaved) {
+    // Include IndexedDB-backed local scouting players assigned to this team
+    const scList = getScoutingLocalPlayers();
+    if (scList.length > 0) {
       try {
-        const scList: any[] = JSON.parse(localScoutingSaved);
         scList.forEach(sp => {
-          const matchTeam = sp.equipo_asignado ? (sp.equipo_asignado.toUpperCase() === teamName.toUpperCase()) : (teamName === 'SENIOR FEMENINO' && (sp.es_plantilla || sp.estado === 'Fichado'));
+          const matchTeam = sp.equipo_asignado ? (sp.equipo_asignado.toUpperCase() === teamName.toUpperCase()) : (teamName === 'SENIOR FEMENINO' && ((sp as any).es_plantilla || sp.estado === 'Fichado'));
           if (matchTeam && !isDeletedPlayer(sp.id, sp.nombre || '', sp.apellidos || '')) {
             const exists = currentList.some(p => isPlayerMatch(p, sp));
-            if (!exists && (sp.estado === 'Fichado' || sp.es_plantilla)) {
+            if (!exists && (sp.estado === 'Fichado' || (sp as any).es_plantilla)) {
               currentList.push({
                 id: sp.id,
                 nombre: sp.nombre,
@@ -786,11 +790,10 @@ export default function Campograma() {
         }
       } catch {}
 
-      // 2. Scouting local players
+      // 2. Scouting local players (IndexedDB-backed)
       try {
-        const scSaved = localStorage.getItem('scouting_local_players');
-        if (scSaved) {
-          const scList: any[] = JSON.parse(scSaved);
+        const scList = getScoutingLocalPlayers();
+        if (scList.length > 0) {
           const found = scList.find(sp => isPlayerMatch(sp, p));
           if (found) {
             if (!truePos && found.posicion && found.posicion !== 'JUGADORA' && found.posicion !== 'Campo' && found.posicion !== 'MEDIOCENTRO') truePos = found.posicion;
@@ -1020,12 +1023,16 @@ export default function Campograma() {
       setSelectedFormation(availableFormations[0]);
     }
 
+    ensureScoutingPlayersHydrated().catch(() => []);
+
     // Listen to real-time events from Plantilla or other tabs
     window.addEventListener('player-updated', syncCurrentTeamRoster);
     window.addEventListener('storage', syncCurrentTeamRoster);
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, syncCurrentTeamRoster);
     return () => {
       window.removeEventListener('player-updated', syncCurrentTeamRoster);
       window.removeEventListener('storage', syncCurrentTeamRoster);
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, syncCurrentTeamRoster);
     };
   }, [selectedSeason, selectedTeam]);
 

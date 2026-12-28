@@ -16,6 +16,7 @@ import { supabase } from '@/lib/supabase';
 import { getObservers } from '@/lib/observers';
 import { toast } from 'sonner';
 import { useNavigate } from 'react-router-dom';
+import { upsertScoutingLocalPlayer } from '@/lib/scoutingPlayersStore';
 
 interface CreatePlayerModalProps {
   isOpen: boolean;
@@ -143,22 +144,14 @@ export function CreatePlayerModal({ isOpen, onClose, onPlayerCreated }: CreatePl
       console.warn('DB insert error in CreatePlayerModal, saving locally:', dbErr);
     }
 
-    // 2. Always persist locally in scouting_local_players
-    const localScoutingSaved = localStorage.getItem('scouting_local_players');
-    let localScoutingList: any[] = localScoutingSaved ? JSON.parse(localScoutingSaved) : [];
-    
-    // Check if player already exists locally
+    // 2. Always persist locally in IndexedDB-backed scouting store
     const normKey = `${playerPayload.nombre} ${playerPayload.apellidos}`.toLowerCase();
-    const existingIdx = localScoutingList.findIndex((p: any) => 
-      p.id === newId || `${p.nombre} ${p.apellidos}`.toLowerCase() === normKey
-    );
-
-    if (existingIdx >= 0) {
-      localScoutingList[existingIdx] = { ...localScoutingList[existingIdx], ...playerPayload };
-    } else {
-      localScoutingList.unshift(playerPayload);
+    const scoutingRes = await upsertScoutingLocalPlayer(playerPayload, { prependIfNew: true });
+    if (!scoutingRes.ok) {
+      setLoading(false);
+      toast.error(scoutingRes.error || 'No se pudo guardar la jugadora en el almacenamiento local');
+      return;
     }
-    localStorage.setItem('scouting_local_players', JSON.stringify(localScoutingList));
 
     // 3. Clean any scouting deletion flags
     const scoutingDelSaved = localStorage.getItem('scouting_deleted_players');

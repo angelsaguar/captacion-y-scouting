@@ -48,6 +48,10 @@ import {
   setCalendarMatchesInMemoryCache,
 } from './teamCompetitions';
 import { isRffmIndexedDbAvailable } from './fileStorage';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+} from './scoutingPlayersStore';
 
 /**
  * Pure session merge & isolation filter for a target team:
@@ -812,8 +816,8 @@ async function runSyncAllClubDataInternal(
         if (data.category === 'scouting_players' && Array.isArray(items) && hasScope('scouting')) {
           const existingRaw = localStorage.getItem('ud_lapoveda_table_players');
           const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
-          const localScoutingRaw = localStorage.getItem('scouting_local_players');
-          const localScouting: any[] = localScoutingRaw ? JSON.parse(localScoutingRaw) : [];
+          await ensureScoutingPlayersHydrated().catch(() => []);
+          const localScouting: any[] = getScoutingLocalPlayers();
           const byId = new Map<string, any>();
           items.forEach((p: any) => {
             if (p && p.id) byId.set(String(p.id), p);
@@ -1110,8 +1114,8 @@ async function runSyncAllClubDataInternal(
         const playersData = await activeClubSyncDriver.fetchSupabaseTable('players');
         const localTablePlayersRaw = localStorage.getItem('ud_lapoveda_table_players');
         const localTablePlayers: any[] = localTablePlayersRaw ? JSON.parse(localTablePlayersRaw) : [];
-        const localScoutingRaw = localStorage.getItem('scouting_local_players');
-        const localScoutingPlayers: any[] = localScoutingRaw ? JSON.parse(localScoutingRaw) : [];
+        await ensureScoutingPlayersHydrated().catch(() => []);
+        const localScoutingPlayers: any[] = getScoutingLocalPlayers();
 
         const playersById = new Map<string, any>();
         (Array.isArray(playersData) ? playersData : []).forEach((p: any) => {

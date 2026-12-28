@@ -46,6 +46,11 @@ import {
   safeLocalStorageSetSessions 
 } from '@/lib/fileStorage';
 import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+} from '@/lib/scoutingPlayersStore';
+import {
   DeletedSessionTombstone,
   createPersistentSessionId,
   doesRecordBelongToTeam,
@@ -238,11 +243,10 @@ export const loadCompleteTeamRoster = (teamName: string): TeamPlayer[] => {
     }
   } catch {}
 
-  // Reconcile with local scouting players for latest custom edits
-  const localScoutingSaved = localStorage.getItem('scouting_local_players');
-  if (localScoutingSaved) {
+  // Reconcile with IndexedDB-backed local scouting players for latest custom edits
+  const scList = getScoutingLocalPlayers();
+  if (scList.length > 0) {
     try {
-      const scList: any[] = JSON.parse(localScoutingSaved);
       currentList = currentList.map(p => {
         const scPlayer = scList.find((sp: any) => isPlayerMatch(sp, p));
         if (scPlayer) {
@@ -700,12 +704,16 @@ export default function Asistencia() {
       }
     };
 
+    ensureScoutingPlayersHydrated().catch(() => []);
+
     window.addEventListener('player-updated', handlePlayerUpdate);
     window.addEventListener('storage', handlePlayerUpdate);
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handlePlayerUpdate);
     return () => {
       isCancelled = true;
       window.removeEventListener('player-updated', handlePlayerUpdate);
       window.removeEventListener('storage', handlePlayerUpdate);
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handlePlayerUpdate);
     };
   }, [selectedTeam]);
 

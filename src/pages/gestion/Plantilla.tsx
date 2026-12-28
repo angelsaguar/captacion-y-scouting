@@ -22,6 +22,13 @@ import {
 } from '@/lib/trainingAttendance';
 import { PLAYER_STATS_UPDATED_EVENT } from '@/lib/rffmPlayerStatsStore';
 import {
+  deleteScoutingLocalPlayer,
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+  upsertScoutingLocalPlayer,
+} from '@/lib/scoutingPlayersStore';
+import {
   getLastRffmRosterImportSummary,
   importRayoVallecanoBActasToSeniorFemenino,
   RffmRosterImportResult,
@@ -712,23 +719,21 @@ function DetailedPerformanceDossier({ player, stats, allPlayers = [] }: { player
         // 1. Embedded attributes on roster player if present
         addAttrList((player as any).attributes);
 
-        // 2. Match in scouting_local_players by ID or normalized name
+        // 2. Match in IndexedDB-backed scouting_local_players by ID or normalized name
         const candidateIds = new Set<string>([String(player.id)]);
         const normTarget = normalizePlayerNameKey(player.nombre, player.apellidos);
         try {
-          const rawScouting = localStorage.getItem('scouting_local_players');
-          if (rawScouting) {
-            const scoutingList = JSON.parse(rawScouting);
-            if (Array.isArray(scoutingList)) {
-              const matchedScouting = scoutingList.find(
-                (sp: any) =>
-                  String(sp?.id ?? '') === String(player.id) ||
-                  normalizePlayerNameKey(sp?.nombre, sp?.apellidos) === normTarget
-              );
-              if (matchedScouting) {
-                if (matchedScouting.id) candidateIds.add(String(matchedScouting.id));
-                addAttrList(matchedScouting.attributes);
-              }
+          await ensureScoutingPlayersHydrated().catch(() => []);
+          const scoutingList = getScoutingLocalPlayers();
+          if (Array.isArray(scoutingList) && scoutingList.length > 0) {
+            const matchedScouting = scoutingList.find(
+              (sp: any) =>
+                String(sp?.id ?? '') === String(player.id) ||
+                normalizePlayerNameKey(sp?.nombre, sp?.apellidos) === normTarget
+            );
+            if (matchedScouting) {
+              if (matchedScouting.id) candidateIds.add(String(matchedScouting.id));
+              addAttrList(matchedScouting.attributes);
             }
           }
         } catch {}
@@ -3142,43 +3147,42 @@ export default function Plantilla() {
       estado_fisico: editRosterFormData.estado_fisico || 'Disponible'
     };
 
-    // 1. Sync to local scouting storage FIRST so that any reload/listener sees the updated position immediately
-    const localScoutingSaved = localStorage.getItem('scouting_local_players');
-    let scList: any[] = localScoutingSaved ? JSON.parse(localScoutingSaved) : [];
+    // 1. Sync to IndexedDB-backed local scouting storage FIRST so that any reload/listener sees the updated position immediately
+    await ensureScoutingPlayersHydrated().catch(() => []);
+    const scList = getScoutingLocalPlayers();
     const scNormKey = normalizePlayerNameKey(updatedPlayer.nombre, updatedPlayer.apellidos);
-    const scIdx = scList.findIndex((p: any) => 
-      (p.id && (p.id === updatedPlayer.id || p.id === editingRosterPlayer.id)) || 
+    const matchedSc = scList.find((p: any) =>
+      (p.id && (p.id === updatedPlayer.id || p.id === editingRosterPlayer.id)) ||
       normalizePlayerNameKey(p.nombre, p.apellidos) === scNormKey ||
       isPlayerMatch(p, updatedPlayer) ||
       isPlayerMatch(p, editingRosterPlayer)
     );
-    if (scIdx >= 0) {
-      scList[scIdx] = {
-        ...scList[scIdx],
-        nombre: updatedPlayer.nombre,
-        apellidos: updatedPlayer.apellidos,
-        apodo: updatedPlayer.apodo || scList[scIdx].apodo,
-        dorsal: updatedPlayer.dorsal,
-        posicion: updatedPlayer.posicion,
-        posicion_secundaria: updatedPlayer.posicion_secundaria || null,
-        foto_url: updatedPlayer.foto_url || '',
-        telefono: updatedPlayer.telefono,
-        email: updatedPlayer.email,
-        anio_nacimiento: updatedPlayer.anio_nacimiento,
-        lateralidad: updatedPlayer.lateralidad,
-        estado_fisico: updatedPlayer.estado_fisico
-      };
-    } else {
-      scList.push({
-        ...updatedPlayer,
-        posicion: updatedPlayer.posicion,
-        posicion_secundaria: updatedPlayer.posicion_secundaria || null,
-        foto_url: updatedPlayer.foto_url || '',
-        estado: 'Fichado',
-        equipo_asignado: selectedTeam
-      });
-    }
-    localStorage.setItem('scouting_local_players', JSON.stringify(scList));
+    const scPayload = matchedSc
+      ? {
+          ...matchedSc,
+          nombre: updatedPlayer.nombre,
+          apellidos: updatedPlayer.apellidos,
+          apodo: updatedPlayer.apodo || matchedSc.apodo,
+          dorsal: updatedPlayer.dorsal,
+          posicion: updatedPlayer.posicion,
+          posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
+          foto_url: updatedPlayer.foto_url || '',
+          telefono: updatedPlayer.telefono,
+          email: updatedPlayer.email,
+          anio_nacimiento: updatedPlayer.anio_nacimiento,
+          lateralidad: updatedPlayer.lateralidad,
+          estado_fisico: updatedPlayer.estado_fisico,
+        }
+      : {
+          ...updatedPlayer,
+          posicion: updatedPlayer.posicion,
+          posicion_secundaria: updatedPlayer.posicion_secundaria || undefined,
+          foto_url: updatedPlayer.foto_url || '',
+          estado: 'Fichado' as const,
+          equipo_asignado: selectedTeam,
+          potencial: (updatedPlayer as any).potencial || 3,
+        };
+    await upsertScoutingLocalPlayer(scPayload).catch(() => {});
 
     // 2. Sync to all other local team rosters
     for (let i = 0; i < localStorage.length; i++) {
@@ -3326,11 +3330,10 @@ export default function Plantilla() {
       }
     });
 
-    // Reconcile with local scouting players for latest custom edits (e.g. photo changes)
-    const localScoutingSaved = localStorage.getItem('scouting_local_players');
-    if (localScoutingSaved) {
+    // Reconcile with IndexedDB-backed local scouting players for latest custom edits (e.g. photo changes)
+    const scList = getScoutingLocalPlayers();
+    if (scList.length > 0) {
       try {
-        const scList: any[] = JSON.parse(localScoutingSaved);
         currentRoster = currentRoster.map(p => {
           const scPlayer = scList.find((sp: any) => isPlayerMatch(sp, p));
           if (scPlayer) {
@@ -3409,9 +3412,11 @@ export default function Plantilla() {
 
     window.addEventListener('player-updated', handleSync);
     window.addEventListener('storage', handleSync);
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleSync);
     window.addEventListener('session-updated', handleSessionSync);
 
     let cancelled = false;
+    ensureScoutingPlayersHydrated().catch(() => []);
     const runSeniorRffmImport = () => {
       if (selectedTeam !== SENIOR_FEMENINO_TARGET_TEAM) return;
       importRayoVallecanoBActasToSeniorFemenino()
@@ -3436,6 +3441,7 @@ export default function Plantilla() {
       cancelled = true;
       window.removeEventListener('player-updated', handleSync);
       window.removeEventListener('storage', handleSync);
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleSync);
       window.removeEventListener('session-updated', handleSessionSync);
       window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, runSeniorRffmImport);
     };
@@ -3572,21 +3578,19 @@ export default function Plantilla() {
 
           let localScoutingAttrs: any[] = [];
           try {
-            const rawScouting = localStorage.getItem('scouting_local_players');
-            if (rawScouting) {
-              const scoutingList = JSON.parse(rawScouting);
-              if (Array.isArray(scoutingList)) {
-                const matchedLocal = scoutingList.find(
-                  (sp: any) =>
-                    String(sp?.id ?? '') === String(selectedPlayerProfile.id) ||
-                    String(sp?.id ?? '') === String(dbPlayerId) ||
-                    normalizePlayerNameKey(sp?.nombre, sp?.apellidos) === targetNorm
-                );
-                if (matchedLocal) {
-                  if (matchedLocal.id) candidateIds.add(String(matchedLocal.id));
-                  if (Array.isArray(matchedLocal.attributes)) {
-                    localScoutingAttrs = matchedLocal.attributes;
-                  }
+            await ensureScoutingPlayersHydrated().catch(() => []);
+            const scoutingList = getScoutingLocalPlayers();
+            if (Array.isArray(scoutingList) && scoutingList.length > 0) {
+              const matchedLocal = scoutingList.find(
+                (sp: any) =>
+                  String(sp?.id ?? '') === String(selectedPlayerProfile.id) ||
+                  String(sp?.id ?? '') === String(dbPlayerId) ||
+                  normalizePlayerNameKey(sp?.nombre, sp?.apellidos) === targetNorm
+              );
+              if (matchedLocal) {
+                if (matchedLocal.id) candidateIds.add(String(matchedLocal.id));
+                if (Array.isArray(matchedLocal.attributes)) {
+                  localScoutingAttrs = matchedLocal.attributes;
                 }
               }
             }
@@ -3751,25 +3755,22 @@ export default function Plantilla() {
         dataList = data;
       }
 
-      // Merge local scouting players into dataList
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      let localList: any[] = [];
-      if (localScoutingSaved) {
-        try {
-          localList = JSON.parse(localScoutingSaved);
-          localList.forEach(lp => {
-            const idx = dataList.findIndex(d => isPlayerMatch(d, lp));
-            if (idx >= 0) {
-              dataList[idx] = {
-                ...dataList[idx],
-                ...lp,
-                foto_url: lp.foto_url ? cleanPhotoUrl(lp.foto_url) : cleanPhotoUrl(dataList[idx].foto_url)
-              };
-            } else {
-              dataList.push(lp);
-            }
-          });
-        } catch {}
+      // Merge IndexedDB-backed local scouting players into dataList
+      await ensureScoutingPlayersHydrated().catch(() => []);
+      const localList: any[] = getScoutingLocalPlayers();
+      if (localList.length > 0) {
+        localList.forEach(lp => {
+          const idx = dataList.findIndex(d => isPlayerMatch(d, lp));
+          if (idx >= 0) {
+            dataList[idx] = {
+              ...dataList[idx],
+              ...lp,
+              foto_url: lp.foto_url ? cleanPhotoUrl(lp.foto_url) : cleanPhotoUrl(dataList[idx].foto_url)
+            };
+          } else {
+            dataList.push(lp);
+          }
+        });
       }
 
       // Filter scouting-only signed players
@@ -4427,7 +4428,15 @@ export default function Plantilla() {
       localStorage.setItem(deletedKey, JSON.stringify(deletedPlayers));
     }
 
-    // 3. Clear selected profile if matches
+    // 3. Remove from active IndexedDB scouting store & memory cache (tombstones stay intact)
+    await deleteScoutingLocalPlayer({
+      id: player.id,
+      nombre: player.nombre,
+      apellidos: player.apellidos,
+      equipo_asignado: selectedTeam,
+    }).catch(() => {});
+
+    // 4. Clear selected profile if matches
     if (selectedPlayerProfile && (selectedPlayerProfile.id === player.id || normalizePlayerNameKey(selectedPlayerProfile.nombre, selectedPlayerProfile.apellidos) === playerNormKey)) {
       setSelectedPlayerProfile(null);
     }

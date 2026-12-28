@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { cn } from '@/lib/utils';
+import { cn, normalizePlayerNameKey } from '@/lib/utils';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+} from '@/lib/scoutingPlayersStore';
 import { 
   Users, 
   Target, 
@@ -136,26 +141,51 @@ export default function Dashboard() {
           }
         }
 
-        const localScoutingSaved = localStorage.getItem('scouting_local_players');
-        if (localScoutingSaved) {
-          try {
-            const localList: Player[] = JSON.parse(localScoutingSaved);
-            localList.forEach(lp => {
-              if (
-                !(lp as any).es_plantilla && 
-                (lp as any).origen !== 'plantilla' && 
-                !plantillaPlayerIds.has(lp.id) &&
-                !rawDashboardList.some(r => r.id === lp.id || (r.nombre === lp.nombre && r.apellidos === lp.apellidos))
-              ) {
-                rawDashboardList.push(lp);
-              }
-            });
-          } catch {}
+        let deletedSet = new Set<string>();
+        try {
+          const delRaw = localStorage.getItem('scouting_deleted_players');
+          const delList: string[] = delRaw ? JSON.parse(delRaw) : [];
+          if (Array.isArray(delList)) {
+            deletedSet = new Set(delList.map((d) => String(d).trim().toLowerCase()).filter(Boolean));
+          }
+        } catch {}
+
+        const isDeletedScouting = (p: any) => {
+          const idLower = String(p?.id ?? '').trim().toLowerCase();
+          const normKey = normalizePlayerNameKey(p?.nombre, p?.apellidos).toLowerCase();
+          const simpleName = `${(p?.nombre || '').trim()} ${(p?.apellidos || '').trim()}`.trim().toLowerCase();
+          return (
+            (idLower && deletedSet.has(idLower)) ||
+            (normKey && deletedSet.has(normKey)) ||
+            (simpleName && deletedSet.has(simpleName))
+          );
+        };
+
+        await ensureScoutingPlayersHydrated().catch(() => []);
+        if (cancelled) return;
+        const localList = getScoutingLocalPlayers();
+        if (localList.length > 0) {
+          localList.forEach(lp => {
+            if (
+              !isDeletedScouting(lp) &&
+              !(lp as any).es_plantilla && 
+              (lp as any).origen !== 'plantilla' && 
+              !plantillaPlayerIds.has(lp.id) &&
+              !rawDashboardList.some(r => r.id === lp.id || (r.nombre === lp.nombre && r.apellidos === lp.apellidos))
+            ) {
+              rawDashboardList.push(lp);
+            }
+          });
         }
 
         const scoutingOnly = rawDashboardList.filter(
-          p => !(p as any).es_plantilla && (p as any).origen !== 'plantilla' && !plantillaPlayerIds.has(p.id)
+          p =>
+            !isDeletedScouting(p) &&
+            !(p as any).es_plantilla &&
+            (p as any).origen !== 'plantilla' &&
+            !plantillaPlayerIds.has(p.id)
         );
+        if (cancelled) return;
         setAllPlayers(scoutingOnly);
         if (observersResp) {
           setObservers(observersResp);
@@ -163,11 +193,25 @@ export default function Dashboard() {
       } catch (error) {
         console.error('Error fetching dashboard data:', error);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
+    let cancelled = false;
     loadDataAndObservers();
+
+    const handleScoutingSync = () => {
+      if (!cancelled) {
+        loadDataAndObservers();
+      }
+    };
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingSync);
+    window.addEventListener('player-updated', handleScoutingSync);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingSync);
+      window.removeEventListener('player-updated', handleScoutingSync);
+    };
   }, []);
 
   // Recalculate stats dynamically when selected scouter changes or players list is loaded

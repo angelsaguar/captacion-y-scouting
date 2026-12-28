@@ -52,6 +52,11 @@ import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/
 import { getObservers, addObserver } from '@/lib/observers';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { syncAllClubDataWithFirestore } from '@/lib/clubAccessAndSync';
+import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  upsertScoutingLocalPlayer,
+} from '@/lib/scoutingPlayersStore';
 
 const playerSchema = z.object({
   nombre: z.string().min(1, 'Nombre requerido'),
@@ -169,20 +174,18 @@ export default function PlayerForm() {
             console.warn('Could not fetch player from remote Supabase:', e);
           }
 
-          // Check local scouting players for latest edits
-          const localScoutingSaved = localStorage.getItem('scouting_local_players');
+          // Check IndexedDB-backed local scouting players for latest edits
+          await ensureScoutingPlayersHydrated().catch(() => []);
+          const localScoutingList = getScoutingLocalPlayers();
           let localPlayerRecord: any = null;
-          if (localScoutingSaved) {
-            try {
-              const list = JSON.parse(localScoutingSaved);
-              const loadedKey = loadedPlayer ? normalizePlayerNameKey(loadedPlayer.nombre, loadedPlayer.apellidos) : '';
-              localPlayerRecord = list.find((p: any) => 
-                p.id === id || 
-                (p.id && id && String(p.id).toLowerCase() === String(id).toLowerCase()) ||
-                (loadedKey && normalizePlayerNameKey(p.nombre, p.apellidos) === loadedKey) ||
-                normalizePlayerNameKey(p.nombre, p.apellidos) === normalizePlayerNameKey(id, '')
-              );
-            } catch {}
+          if (localScoutingList.length > 0) {
+            const loadedKey = loadedPlayer ? normalizePlayerNameKey(loadedPlayer.nombre, loadedPlayer.apellidos) : '';
+            localPlayerRecord = localScoutingList.find((p: any) => 
+              p.id === id || 
+              (p.id && id && String(p.id).toLowerCase() === String(id).toLowerCase()) ||
+              (loadedKey && normalizePlayerNameKey(p.nombre, p.apellidos) === loadedKey) ||
+              normalizePlayerNameKey(p.nombre, p.apellidos) === normalizePlayerNameKey(id, '')
+            );
           }
 
           if (localPlayerRecord) {
@@ -537,7 +540,7 @@ export default function PlayerForm() {
         valor: typeof attributes[attr] === 'number' ? attributes[attr] : Number(attributes[attr]) || 0,
       }));
 
-      // Ensure local scouting storage includes this player AND its 0-5 technical/tactical attributes
+      // Ensure IndexedDB-backed local scouting storage includes this player AND its 0-5 technical/tactical attributes
       const finalPlayerRecord = {
         id: targetId,
         ...playerPayload,
@@ -545,32 +548,27 @@ export default function PlayerForm() {
         attributes: attributePayloads,
         created_at: new Date().toISOString()
       };
-      
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      let localScoutingList: any[] = localScoutingSaved ? JSON.parse(localScoutingSaved) : [];
       const normKey = normalizePlayerNameKey(finalPlayerRecord.nombre, finalPlayerRecord.apellidos);
-      const localIdx = localScoutingList.findIndex((p: any) => 
-        (targetId && p.id === targetId) || 
-        (id && p.id === id) || 
+      await ensureScoutingPlayersHydrated().catch(() => []);
+      const existingScouting = getScoutingLocalPlayers().find((p: any) =>
+        (targetId && p.id === targetId) ||
+        (id && p.id === id) ||
         normalizePlayerNameKey(p.nombre, p.apellidos) === normKey
       );
-      if (localIdx >= 0) {
-        const preservedId = localScoutingList[localIdx].id || targetId;
-        const normalizedAttrs = attributePayloads.map((a) => ({
-          ...a,
-          id: `attr_${preservedId}_${a.atributo}`,
-          player_id: preservedId,
-        }));
-        localScoutingList[localIdx] = { 
-          ...localScoutingList[localIdx], 
-          ...finalPlayerRecord, 
-          id: preservedId,
-          attributes: normalizedAttrs,
-        };
-      } else {
-        localScoutingList.push(finalPlayerRecord);
+      const preservedId = existingScouting?.id || targetId;
+      const normalizedAttrs = attributePayloads.map((a) => ({
+        ...a,
+        id: `attr_${preservedId}_${a.atributo}`,
+        player_id: preservedId,
+      }));
+      const scoutingWriteRes = await upsertScoutingLocalPlayer({
+        ...finalPlayerRecord,
+        id: preservedId,
+        attributes: normalizedAttrs,
+      });
+      if (!scoutingWriteRes.ok) {
+        throw new Error(scoutingWriteRes.error || 'No se pudo guardar la ficha en IndexedDB');
       }
-      localStorage.setItem('scouting_local_players', JSON.stringify(localScoutingList));
 
       // Mirror player record into local fallback table ud_lapoveda_table_players
       try {

@@ -1,16 +1,18 @@
 // Robust file & RFFM data storage utility using IndexedDB:
 // 1. ClubGestionFilesDB (v1): session_files (kept at v1 for backward compatibility with encryptedBackup.ts)
-// 2. ClubRffmStorageDB (v2): rffm_player_stats + competition_matches + player_positions
+// 2. ClubRffmStorageDB (v3): rffm_player_stats + competition_matches + player_positions + scouting_players + scouting_players_meta
 
 const DB_NAME = 'ClubGestionFilesDB';
 const DB_VERSION = 1;
 const STORE_NAME = 'session_files';
 
 export const RFFM_IDB_NAME = 'ClubRffmStorageDB';
-export const RFFM_IDB_VERSION = 2;
+export const RFFM_IDB_VERSION = 3;
 export const RFFM_PLAYER_STATS_STORE = 'rffm_player_stats';
 export const COMPETITION_MATCHES_STORE = 'competition_matches';
 export const PLAYER_POSITIONS_STORE = 'player_positions';
+export const SCOUTING_PLAYERS_STORE = 'scouting_players';
+export const SCOUTING_PLAYERS_META_STORE = 'scouting_players_meta';
 
 export interface StoredSessionFile {
   id: string;
@@ -22,12 +24,20 @@ export interface StoredSessionFile {
   createdAt: number;
 }
 
+export interface RffmIdbTxBatchOp {
+  storeName: string;
+  type: 'put' | 'delete';
+  record?: any;
+  key?: string;
+}
+
 export interface RffmIndexedDbDriver {
   isAvailable: () => boolean;
   get: <T = any>(storeName: string, key: string) => Promise<T | null>;
   getAll: <T = any>(storeName: string) => Promise<T[]>;
   put: <T = any>(storeName: string, record: T) => Promise<void>;
   delete: (storeName: string, key: string) => Promise<void>;
+  runBatchTransaction?: (storeNames: string[], ops: RffmIdbTxBatchOp[]) => Promise<void>;
 }
 
 let rffmDbPromise: Promise<IDBDatabase> | null = null;
@@ -85,6 +95,12 @@ function openRffmDB(): Promise<IDBDatabase> {
         }
         if (!db.objectStoreNames.contains(PLAYER_POSITIONS_STORE)) {
           db.createObjectStore(PLAYER_POSITIONS_STORE, { keyPath: 'positionScopeKey' });
+        }
+        if (!db.objectStoreNames.contains(SCOUTING_PLAYERS_STORE)) {
+          db.createObjectStore(SCOUTING_PLAYERS_STORE, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(SCOUTING_PLAYERS_META_STORE)) {
+          db.createObjectStore(SCOUTING_PLAYERS_META_STORE, { keyPath: 'metaKey' });
         }
       };
 
@@ -216,6 +232,49 @@ const defaultRffmIdbDriver: RffmIndexedDbDriver = {
       }
     });
   },
+  runBatchTransaction: async (storeNames: string[], ops: RffmIdbTxBatchOp[]): Promise<void> => {
+    if (!ops || ops.length === 0) return;
+    // Clone records synchronously before opening IDB transaction (Safari/iPadOS safety)
+    const clonedOps = ops.map((op) =>
+      op.type === 'put'
+        ? { ...op, record: JSON.parse(JSON.stringify(op.record)) }
+        : { ...op }
+    );
+    const db = await openRffmDB();
+    return new Promise<void>((resolve, reject) => {
+      try {
+        const tx = db.transaction(storeNames, 'readwrite');
+        let settled = false;
+        const fail = (err: any) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
+        };
+        tx.oncomplete = () => {
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
+        };
+        tx.onerror = () => fail(tx.error || new Error('IndexedDB batch transaction error'));
+        tx.onabort = () => fail(tx.error || new Error('IndexedDB batch transaction aborted'));
+
+        for (const op of clonedOps) {
+          const store = tx.objectStore(op.storeName);
+          if (op.type === 'put') {
+            const req = store.put(op.record);
+            req.onerror = () => fail(req.error || new Error(`IndexedDB put failed on ${op.storeName}`));
+          } else if (op.type === 'delete' && op.key !== undefined) {
+            const req = store.delete(op.key);
+            req.onerror = () => fail(req.error || new Error(`IndexedDB delete failed on ${op.storeName}`));
+          }
+        }
+      } catch (err) {
+        reject(err);
+      }
+    });
+  },
 };
 
 let activeRffmIdbDriver: RffmIndexedDbDriver = defaultRffmIdbDriver;
@@ -258,6 +317,22 @@ export async function rffmIdbPutAndVerify<T = any>(
 
 export async function rffmIdbDelete(storeName: string, key: string): Promise<void> {
   return activeRffmIdbDriver.delete(storeName, key);
+}
+
+export async function rffmIdbRunBatchTransaction(
+  storeNames: string[],
+  ops: RffmIdbTxBatchOp[]
+): Promise<void> {
+  if (activeRffmIdbDriver.runBatchTransaction) {
+    return activeRffmIdbDriver.runBatchTransaction(storeNames, ops);
+  }
+  for (const op of ops) {
+    if (op.type === 'put') {
+      await activeRffmIdbDriver.put(op.storeName, op.record);
+    } else if (op.type === 'delete' && op.key !== undefined) {
+      await activeRffmIdbDriver.delete(op.storeName, op.key);
+    }
+  }
 }
 
 export function markRffmIndexedDbTemporarilyUnavailable(): void {

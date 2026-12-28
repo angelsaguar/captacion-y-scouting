@@ -30,6 +30,10 @@ import {
   runWeeklyCompetitionSyncIfNeeded,
 } from '@/lib/rffmPlayerStatsStore';
 import { hydrateCompetitionMatchesFromIndexedDb } from '@/lib/teamCompetitions';
+import {
+  hydrateScoutingLocalPlayersFromIndexedDb,
+  resetScoutingPlayersMemoryCacheOnLogout,
+} from '@/lib/scoutingPlayersStore';
 import { importRayoVallecanoBActasToSeniorFemenino } from '@/lib/rffmRosterImporter';
 import Layout from '@/components/layout/Layout';
 import Login from '@/pages/Login';
@@ -164,21 +168,29 @@ export default function App() {
     if (loading) return;
     if (!user) {
       clearAllRffmPlayerStatsLocalCache();
+      resetScoutingPlayersMemoryCacheOnLogout();
       clearClubSyncHashCache();
       return;
     }
     if (!isStrictAdminEmail(user.email) && !isStrictAlejandroEmail(user.email)) return;
 
     let cancelled = false;
-    syncJugadorasToDatabaseAndLocalStorage();
     migrateAllStoredMatches();
 
     Promise.all([
       hydrateCompetitionMatchesFromIndexedDb().catch(() => ({ hydratedCount: 0, migratedCount: 0 })),
       hydrateRffmPlayerStatsFromIndexedDb().catch(() => ({ hydratedCount: 0, migratedCount: 0 })),
+      hydrateScoutingLocalPlayersFromIndexedDb().catch(() => ({
+        hydratedCount: 0,
+        migratedCount: 0,
+        verified: false,
+        legacyRemoved: false,
+        checksum: '',
+      })),
     ])
       .then(() => {
         if (cancelled) return;
+        syncJugadorasToDatabaseAndLocalStorage();
         return syncAllClubDataWithFirestore({ direction: 'bidirectional' });
       })
       .then(() => {

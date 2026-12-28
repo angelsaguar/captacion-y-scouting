@@ -58,6 +58,13 @@ import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { useAuthStore } from '@/store/useAuthStore';
 import { syncAllClubDataWithFirestore } from '@/lib/clubAccessAndSync';
 import {
+  ensureScoutingPlayersHydrated,
+  getScoutingLocalPlayers,
+  SCOUTING_PLAYERS_UPDATED_EVENT,
+  updateScoutingPlayerStatus,
+  upsertScoutingLocalPlayer,
+} from '@/lib/scoutingPlayersStore';
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -110,40 +117,32 @@ export default function PlayerDetail() {
 
   const handleQuickStatusChange = async (newStatus: PlayerStatus) => {
     if (!player) return;
+    const previousPlayer = player;
     try {
-      const payload = { estado: newStatus };
+      const writeResult = await updateScoutingPlayerStatus(player, newStatus);
+      if (!writeResult.ok || !writeResult.player) {
+        toast.error(
+          writeResult.error ||
+            'No se pudo guardar el cambio de estado en el almacenamiento local. Los datos anteriores siguen intactos.'
+        );
+        return;
+      }
+
+      const updatedObj: Player = {
+        ...player,
+        ...writeResult.player,
+        estado: newStatus,
+      };
+      setPlayer(updatedObj);
 
       try {
         await supabase
           .from('players')
-          .update(payload)
+          .update({ estado: newStatus })
           .eq('id', player.id);
       } catch (e) {
         console.warn('DB status update failover:', e);
       }
-
-      const updatedObj = { ...player, estado: newStatus };
-      setPlayer(updatedObj);
-
-      // Update local scouting storage
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      let localScoutingList: any[] = localScoutingSaved ? JSON.parse(localScoutingSaved) : [];
-      const normKey = normalizePlayerNameKey(updatedObj.nombre, updatedObj.apellidos);
-      const localIdx = localScoutingList.findIndex((p: any) => 
-        p.id === updatedObj.id || 
-        normalizePlayerNameKey(p.nombre, p.apellidos) === normKey
-      );
-
-      if (localIdx >= 0) {
-        localScoutingList[localIdx] = {
-          ...localScoutingList[localIdx],
-          estado: newStatus,
-          attributes: updatedObj.attributes || localScoutingList[localIdx].attributes,
-        };
-      } else {
-        localScoutingList.push(updatedObj);
-      }
-      localStorage.setItem('scouting_local_players', JSON.stringify(localScoutingList));
 
       // Sync to team roster if applicable
       const team = updatedObj.equipo_asignado || 'SENIOR FEMENINO';
@@ -162,6 +161,7 @@ export default function PlayerDetail() {
         } catch {}
       }
 
+      window.dispatchEvent(new CustomEvent('player-updated', { detail: updatedObj }));
       syncAllClubDataWithFirestore({
         direction: 'push',
         scopes: savedRoster ? ['scouting', 'rosters'] : ['scouting'],
@@ -169,6 +169,7 @@ export default function PlayerDetail() {
       }).catch(() => {});
       toast.success(`Estado actualizado a "${newStatus}"`);
     } catch (err: any) {
+      setPlayer(previousPlayer);
       toast.error('Error al actualizar estado');
     }
   };
@@ -234,28 +235,17 @@ export default function PlayerDetail() {
         posicion_secundaria: payload.posicion_secundaria || undefined,
         foto_url: payload.foto_url || ''
       };
-      setPlayer(updatedObj);
 
-      // Save to local scouting storage so changes persist reliably
-      const localScoutingSaved = localStorage.getItem('scouting_local_players');
-      let localScoutingList: any[] = localScoutingSaved ? JSON.parse(localScoutingSaved) : [];
-      const normKey = normalizePlayerNameKey(updatedObj.nombre, updatedObj.apellidos);
-      const localIdx = localScoutingList.findIndex((p: any) => 
-        p.id === updatedObj.id || 
-        normalizePlayerNameKey(p.nombre, p.apellidos) === normKey
-      );
-
-      if (localIdx >= 0) {
-        localScoutingList[localIdx] = { 
-          ...localScoutingList[localIdx], 
-          ...updatedObj, 
-          foto_url: payload.foto_url || '',
-          attributes: updatedObj.attributes || localScoutingList[localIdx].attributes,
-        };
-      } else {
-        localScoutingList.push(updatedObj);
+      // Save to IndexedDB-backed local scouting storage first so changes persist reliably
+      const writeResult = await upsertScoutingLocalPlayer({
+        ...updatedObj,
+        foto_url: payload.foto_url || '',
+      });
+      if (!writeResult.ok) {
+        toast.error(writeResult.error || 'No se pudieron guardar los cambios en el almacenamiento local');
+        return;
       }
-      localStorage.setItem('scouting_local_players', JSON.stringify(localScoutingList));
+      setPlayer(writeResult.player || updatedObj);
 
       // Sync to ALL local team rosters
       const affectedRosterTeams: string[] = [];
@@ -337,20 +327,18 @@ export default function PlayerDetail() {
           console.warn('Supabase fetch error:', e);
         }
 
-        // Check local scouting storage
-        const localScoutingSaved = localStorage.getItem('scouting_local_players');
+        // Check IndexedDB-backed local scouting storage (hydrating if needed)
+        await ensureScoutingPlayersHydrated().catch(() => []);
+        const localScoutingList = getScoutingLocalPlayers();
         let localPlayerRecord: any = null;
-        if (localScoutingSaved) {
-          try {
-            const list = JSON.parse(localScoutingSaved);
-            const loadedKey = loaded ? normalizePlayerNameKey(loaded.nombre, loaded.apellidos) : '';
-            localPlayerRecord = list.find((p: any) => 
-              p.id === id || 
-              (p.id && id && String(p.id).toLowerCase() === String(id).toLowerCase()) ||
-              (loadedKey && normalizePlayerNameKey(p.nombre, p.apellidos) === loadedKey) ||
-              normalizePlayerNameKey(p.nombre, p.apellidos) === normalizePlayerNameKey(id, '')
-            );
-          } catch {}
+        if (localScoutingList.length > 0) {
+          const loadedKey = loaded ? normalizePlayerNameKey(loaded.nombre, loaded.apellidos) : '';
+          localPlayerRecord = localScoutingList.find((p: any) => 
+            p.id === id || 
+            (p.id && id && String(p.id).toLowerCase() === String(id).toLowerCase()) ||
+            (loadedKey && normalizePlayerNameKey(p.nombre, p.apellidos) === loadedKey) ||
+            normalizePlayerNameKey(p.nombre, p.apellidos) === normalizePlayerNameKey(id, '')
+          );
         }
 
         if (localPlayerRecord) {
@@ -470,6 +458,13 @@ export default function PlayerDetail() {
       }
     }
     fetchPlayer();
+    const handleScoutingUpdated = () => {
+      fetchPlayer();
+    };
+    window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingUpdated);
+    return () => {
+      window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleScoutingUpdated);
+    };
   }, [id]);
 
   useEffect(() => {
