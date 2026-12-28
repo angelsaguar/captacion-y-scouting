@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabase';
 import { Player, PlayerStatus, CLUB_TEAMS, Observer } from '@/types';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
@@ -25,6 +25,7 @@ import {
   Users
 } from 'lucide-react';
 import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
+import { filterScoutingPlayers } from '@/lib/playersFilter';
 import { Badge } from '@/components/ui/badge';
 import { 
   DropdownMenu, 
@@ -61,14 +62,30 @@ export default function Players() {
   const [players, setPlayers] = useState<Player[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
-  const [search, setSearch] = useState(() => sessionStorage.getItem('players_search') || '');
-  const [filterStatus, setFilterStatus] = useState<string>(() => sessionStorage.getItem('players_filterStatus') || '');
-  const [filterPosition, setFilterPosition] = useState<string>(() => sessionStorage.getItem('players_filterPosition') || '');
-  const [filterLateralidad, setFilterLateralidad] = useState<string>(() => sessionStorage.getItem('players_filterLateralidad') || '');
-  const [filterBirthYear, setFilterBirthYear] = useState<string>(() => sessionStorage.getItem('players_filterBirthYear') || '');
-  const [filterEquipoAsignado, setFilterEquipoAsignado] = useState<string>(() => sessionStorage.getItem('players_filterEquipoAsignado') || '');
-  const [filterEquipoActual, setFilterEquipoActual] = useState<string>(() => sessionStorage.getItem('players_filterEquipoActual') || '');
-  const [filterObservador, setFilterObservador] = useState<string>(() => sessionStorage.getItem('players_filterObservador') || '');
+  const readSessionFilter = (key: string) => {
+    const val = sessionStorage.getItem(key) || '';
+    return val === 'null' || val === 'undefined' ? '' : val;
+  };
+  const [search, setSearch] = useState(() => readSessionFilter('players_search'));
+  const [filterStatus, setFilterStatus] = useState<string>(() => readSessionFilter('players_filterStatus'));
+  const [filterPosition, setFilterPosition] = useState<string>(() => readSessionFilter('players_filterPosition'));
+  const [filterLateralidad, setFilterLateralidad] = useState<string>(() => readSessionFilter('players_filterLateralidad'));
+  const [filterBirthYear, setFilterBirthYear] = useState<string>(() => readSessionFilter('players_filterBirthYear'));
+  const [filterEquipoAsignado, setFilterEquipoAsignado] = useState<string>(() => readSessionFilter('players_filterEquipoAsignado'));
+  const [filterEquipoActual, setFilterEquipoActual] = useState<string>(() => readSessionFilter('players_filterEquipoActual'));
+  const [filterObservador, setFilterObservador] = useState<string>(() => readSessionFilter('players_filterObservador'));
+  const latestFetchIdRef = useRef(0);
+
+  const clearAllFilters = () => {
+    setSearch('');
+    setFilterStatus('');
+    setFilterPosition('');
+    setFilterLateralidad('');
+    setFilterBirthYear('');
+    setFilterEquipoAsignado('');
+    setFilterEquipoActual('');
+    setFilterObservador('');
+  };
 
   useEffect(() => {
     sessionStorage.setItem('players_search', search);
@@ -99,42 +116,15 @@ export default function Players() {
   }, []);
 
   const fetchPlayers = async () => {
+    const fetchId = ++latestFetchIdRef.current;
     setLoading(true);
     try {
-      let query = supabase.from('players').select('*, attributes:player_attributes(*)');
-
-      if (filterStatus) {
-        query = query.eq('estado', filterStatus);
-      }
-      if (filterPosition) {
-        query = query.eq('posicion', filterPosition);
-      }
-      if (filterLateralidad) {
-        query = query.eq('lateralidad', filterLateralidad);
-      }
-      if (filterBirthYear) {
-        query = query.eq('anio_nacimiento', parseInt(filterBirthYear));
-      }
-      if (filterEquipoAsignado) {
-        if (filterEquipoAsignado === 'SIN_ASIGNAR') {
-          query = query.or('equipo_asignado.is.null,equipo_asignado.eq.""');
-        } else {
-          query = query.eq('equipo_asignado', filterEquipoAsignado);
-        }
-      }
-      if (filterEquipoActual) {
-        query = query.ilike('equipo_actual', `%${filterEquipoActual}%`);
-      }
-      if (filterObservador) {
-        if (filterObservador === 'SIN_ASIGNAR') {
-          query = query.or('observador.is.null,observador.eq.""');
-        } else {
-          query = query.eq('observador', filterObservador);
-        }
-      }
-
-      const { data, error } = await query.order('created_at', { ascending: false });
+      const { data, error } = await supabase
+        .from('players')
+        .select('*, attributes:player_attributes(*)')
+        .order('created_at', { ascending: false });
       if (error) throw error;
+      if (fetchId !== latestFetchIdRef.current) return;
       let rawList: Player[] = data || [];
 
       // Merge local scouting players
@@ -207,10 +197,12 @@ export default function Players() {
         const k = normalizePlayerNameKey(p.nombre, p.apellidos);
         if (!seenKeys.has(k)) {
           seenKeys.add(k);
+          const cleanNombre = (p.nombre || '').trim();
+          const cleanApellidos = (p.apellidos || '').trim();
           deduped.push({
             ...p,
-            nombre: p.nombre.trim(),
-            apellidos: p.apellidos.trim() === 'Marta Pulido' ? 'Pulido' : p.apellidos.trim(),
+            nombre: cleanNombre,
+            apellidos: cleanApellidos === 'Marta Pulido' ? 'Pulido' : cleanApellidos,
             foto_url: cleanPhotoUrl(p.foto_url)
           });
         }
@@ -286,31 +278,28 @@ export default function Players() {
         }
       } catch {}
 
-      // Apply robust client-side search filtering (name, nickname, club)
-      if (search.trim()) {
-        const normalizeText = (str: string) =>
-          (str || '')
-            .toLowerCase()
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "")
-            .trim();
+      // Apply all filters uniformly after merging all sources using strict AND conditions
+      const filteredList = filterScoutingPlayers(currentList, {
+        search,
+        status: filterStatus,
+        position: filterPosition,
+        lateralidad: filterLateralidad,
+        birthYear: filterBirthYear,
+        equipoAsignado: filterEquipoAsignado,
+        equipoActual: filterEquipoActual,
+        observador: filterObservador,
+      });
 
-        const searchClean = normalizeText(search);
-        const searchWords = searchClean.split(/\s+/).filter(Boolean);
-
-        if (searchWords.length > 0) {
-          currentList = currentList.filter(p => {
-            const playerStr = normalizeText(`${p.nombre} ${p.apellidos} ${p.apodo || ''} ${p.equipo_actual || ''} ${p.posicion || ''}`);
-            return searchWords.every(word => playerStr.includes(word));
-          });
-        }
-      }
-
-      setPlayers(currentList);
+      if (fetchId !== latestFetchIdRef.current) return;
+      setPlayers(filteredList);
     } catch (error: any) {
-      toast.error('Error al cargar jugadores');
+      if (fetchId === latestFetchIdRef.current) {
+        toast.error('Error al cargar jugadores');
+      }
     } finally {
-      setLoading(false);
+      if (fetchId === latestFetchIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -430,14 +419,7 @@ export default function Players() {
           <Button 
             variant="outline" 
             onClick={() => {
-              setSearch(''); 
-              setFilterStatus(''); 
-              setFilterPosition(''); 
-              setFilterLateralidad('');
-              setFilterBirthYear('');
-              setFilterEquipoAsignado('');
-              setFilterEquipoActual('');
-              setFilterObservador('');
+              clearAllFilters();
               toast.info('Se han restablecido todos los filtros para mostrar el total');
             }}
             className="bg-blue-600/15 hover:bg-blue-600/25 text-blue-400 border-blue-500/40 rounded-full font-extrabold text-sm md:text-base h-12 md:h-14 px-5 md:px-7 flex items-center gap-3 self-start sm:self-center shadow-lg shadow-blue-955/20 transition-all duration-300 transform hover:scale-[1.02]"
@@ -506,7 +488,7 @@ export default function Players() {
 
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs font-bold text-slate-400 uppercase tracking-wider">Estado de Captación</Label>
-              <Select value={filterStatus} onValueChange={setFilterStatus}>
+              <Select value={filterStatus} onValueChange={(val) => setFilterStatus(val ?? '')}>
                 <SelectTrigger className="bg-slate-800/50 border-slate-700 rounded-xl h-10">
                   <SelectValue placeholder="TODOS LOS ESTADOS" />
                 </SelectTrigger>
@@ -523,7 +505,7 @@ export default function Players() {
 
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs font-bold text-slate-400 uppercase tracking-wider">Demarcación</Label>
-              <Select value={filterPosition} onValueChange={setFilterPosition}>
+              <Select value={filterPosition} onValueChange={(val) => setFilterPosition(val ?? '')}>
                 <SelectTrigger className="bg-slate-800/50 border-slate-700 rounded-xl h-10">
                   <SelectValue placeholder="TODAS LAS DEMARCACIONES" />
                 </SelectTrigger>
@@ -543,7 +525,7 @@ export default function Players() {
 
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs font-bold text-slate-400 uppercase tracking-wider">Lateralidad</Label>
-              <Select value={filterLateralidad} onValueChange={setFilterLateralidad}>
+              <Select value={filterLateralidad} onValueChange={(val) => setFilterLateralidad(val ?? '')}>
                 <SelectTrigger className="bg-slate-800/50 border-slate-700 rounded-xl h-10">
                   <SelectValue placeholder="TODAS LAS LATERALIDADES" />
                 </SelectTrigger>
@@ -558,7 +540,7 @@ export default function Players() {
 
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs font-bold text-slate-400 uppercase tracking-wider">Año de Nacimiento</Label>
-              <Select value={filterBirthYear} onValueChange={setFilterBirthYear}>
+              <Select value={filterBirthYear} onValueChange={(val) => setFilterBirthYear(val ?? '')}>
                 <SelectTrigger className="bg-slate-800/50 border-slate-700 rounded-xl h-10">
                   <SelectValue placeholder="TODOS LOS AÑOS" />
                 </SelectTrigger>
@@ -573,7 +555,7 @@ export default function Players() {
 
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs font-bold text-slate-400 uppercase tracking-wider">Equipo Asignado</Label>
-              <Select value={filterEquipoAsignado} onValueChange={setFilterEquipoAsignado}>
+              <Select value={filterEquipoAsignado} onValueChange={(val) => setFilterEquipoAsignado(val ?? '')}>
                 <SelectTrigger className="bg-slate-800/50 border-slate-700 rounded-xl h-10">
                   <SelectValue placeholder="TODOS LOS EQUIPOS" />
                 </SelectTrigger>
@@ -589,7 +571,7 @@ export default function Players() {
 
             <div className="flex flex-col gap-1.5">
               <Label className="text-xs font-bold text-slate-400 uppercase tracking-wider">Observador / Scout</Label>
-              <Select value={filterObservador} onValueChange={setFilterObservador}>
+              <Select value={filterObservador} onValueChange={(val) => setFilterObservador(val ?? '')}>
                 <SelectTrigger className="bg-slate-800/50 border-slate-700 rounded-xl h-10">
                   <SelectValue placeholder="TODOS LOS OBSERVADORES" />
                 </SelectTrigger>
@@ -607,16 +589,7 @@ export default function Players() {
               <Button 
                 variant="outline" 
                 className="w-full h-10 border-slate-700 hover:bg-slate-800 text-slate-400 font-bold uppercase text-[10px] tracking-widest rounded-xl transition-all"
-                onClick={() => { 
-                  setSearch(''); 
-                  setFilterStatus(''); 
-                  setFilterPosition(''); 
-                  setFilterLateralidad('');
-                  setFilterBirthYear('');
-                  setFilterEquipoAsignado('');
-                  setFilterEquipoActual('');
-                  setFilterObservador('');
-                }}
+                onClick={clearAllFilters}
               >
                 Limpiar Filtros
               </Button>
