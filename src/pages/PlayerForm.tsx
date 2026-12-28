@@ -44,7 +44,6 @@ import {
   X
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { Slider } from '@/components/ui/slider';
 import { useAuthStore } from '@/store/useAuthStore';
 import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
 import { getObservers, addObserver } from '@/lib/observers';

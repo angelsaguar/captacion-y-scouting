@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { optimizePlayerPhotoFile } from '@/lib/playerPhoto';
+import { PlayerPhotoCropModal, PlayerPhotoCropResult } from '@/components/PlayerPhotoCropModal';
 import { cn } from '@/lib/utils';
 
 export interface PlayerPhotoSectionProps {
@@ -34,6 +34,7 @@ export function PlayerPhotoSection({
 }: PlayerPhotoSectionProps) {
   const [objectPreviewUrl, setObjectPreviewUrl] = useState<string | null>(null);
   const [imageError, setImageError] = useState(false);
+  const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -55,21 +56,28 @@ export function PlayerPhotoSection({
     setImageError(false);
   }, [previewSrc]);
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Allow re-selecting the same file later even if user cancels
+    e.target.value = '';
     if (!file) return;
 
-    onPhotoChange(file);
-    try {
-      const optimizedDataUrl = await optimizePlayerPhotoFile(file);
-      onFotoUrlChange(optimizedDataUrl);
-    } catch (err) {
-      console.error('Canvas processing error', err);
-      toast.error('No se pudo procesar la fotografía seleccionada');
-    } finally {
-      // Allow re-selecting the same file if needed
-      e.target.value = '';
+    if (file.type && !file.type.startsWith('image/')) {
+      toast.error('Por favor, selecciona un archivo de imagen válido.');
+      return;
     }
+
+    setPendingCropFile(file);
+  };
+
+  const handleCropCancel = () => {
+    setPendingCropFile(null);
+  };
+
+  const handleCropConfirm = ({ dataUrl, file }: PlayerPhotoCropResult) => {
+    setPendingCropFile(null);
+    onPhotoChange(file);
+    onFotoUrlChange(dataUrl);
   };
 
   const handleRemovePhoto = () => {
@@ -184,38 +192,34 @@ export function PlayerPhotoSection({
     </div>
   );
 
-  if (isCompact) {
-    return (
-      <div
-        className={cn(
-          'bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3',
-          className
-        )}
-      >
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
-            Perfil · Fotografía
+  const content = isCompact ? (
+    <div
+      className={cn(
+        'bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3',
+        className
+      )}
+    >
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-bold uppercase tracking-wider text-slate-300">
+          Perfil · Fotografía
+        </span>
+        {hasPhoto && (
+          <span className="text-[10px] font-semibold text-emerald-400">
+            Imagen cargada
           </span>
-          {hasPhoto && (
-            <span className="text-[10px] font-semibold text-emerald-400">
-              Imagen cargada
-            </span>
-          )}
-        </div>
-
-        <div className="flex flex-col sm:flex-row items-center gap-4">
-          {circularPreview}
-          <div className="flex-1 w-full min-w-0 space-y-3">
-            {galleryControls}
-          </div>
-        </div>
-
-        {urlSection}
+        )}
       </div>
-    );
-  }
 
-  return (
+      <div className="flex flex-col sm:flex-row items-center gap-4">
+        {circularPreview}
+        <div className="flex-1 w-full min-w-0 space-y-3">
+          {galleryControls}
+        </div>
+      </div>
+
+      {urlSection}
+    </div>
+  ) : (
     <div className={cn('space-y-4', className)}>
       <div className="flex flex-col items-center gap-4">
         {circularPreview}
@@ -223,5 +227,16 @@ export function PlayerPhotoSection({
       </div>
       {urlSection}
     </div>
+  );
+
+  return (
+    <>
+      {content}
+      <PlayerPhotoCropModal
+        file={pendingCropFile}
+        onCancel={handleCropCancel}
+        onConfirm={handleCropConfirm}
+      />
+    </>
   );
 }

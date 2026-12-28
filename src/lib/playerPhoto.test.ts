@@ -8,8 +8,18 @@ import {
   setRffmIndexedDbDriverForTests,
 } from './fileStorage';
 import {
+  clampPhotoCropTransform,
+  computeCoverRatios,
+  computeSquareCropDrawRect,
+  createDefaultPhotoCropTransform,
+  getMaxPhotoPanOffsets,
+  panOffsetToSliderPercent,
+  PLAYER_PHOTO_MAX_ZOOM,
+  PLAYER_PHOTO_MIN_ZOOM,
+  PLAYER_PHOTO_OUTPUT_SIZE,
   resizeDimensionsProportionally,
   resolvePlayerPhotoUrlForSave,
+  sliderPercentToPanOffset,
 } from './playerPhoto';
 import {
   ensureScoutingPlayersHydrated,
@@ -276,3 +286,150 @@ test('scoutingPlayersStore + IndexedDB persists photo upload, substitution, unre
   assert.equal(save5.ok, true);
   assert.equal(playersStore.get('pl-photo-1')?.foto_url, '');
 });
+
+test('square crop geometry maintains aspect ratio, clamps pan/zoom without empty borders, and scales 1:1 to 350x350 output', () => {
+  assert.equal(PLAYER_PHOTO_OUTPUT_SIZE, 350);
+
+  // Portrait image (800x1200 -> 2:3)
+  const portrait = { width: 800, height: 1200 };
+  assert.deepEqual(computeCoverRatios(portrait.width, portrait.height), {
+    ratioW: 1,
+    ratioH: 1.5,
+  });
+
+  // At default zoom=1, horizontal pan is 0 and vertical pan allows sliding up/down +-0.25 of square side
+  const bounds1x = getMaxPhotoPanOffsets(1, portrait);
+  assert.equal(bounds1x.maxPanX, 0);
+  assert.equal(bounds1x.maxPanY, 0.25);
+
+  // Clamping excessive pan/zoom keeps image inside square frame with zero empty borders
+  const clampedOver = clampPhotoCropTransform(
+    { zoom: 5, panX: -99, panY: 99 },
+    portrait
+  );
+  assert.equal(clampedOver.zoom, PLAYER_PHOTO_MAX_ZOOM);
+  const boundsMax = getMaxPhotoPanOffsets(PLAYER_PHOTO_MAX_ZOOM, portrait);
+  assert.equal(clampedOver.panX, -boundsMax.maxPanX);
+  assert.equal(clampedOver.panY, boundsMax.maxPanY);
+
+  const clampedUnder = clampPhotoCropTransform(
+    { zoom: 0.2, panX: 0.5, panY: 0.5 },
+    portrait
+  );
+  assert.equal(clampedUnder.zoom, PLAYER_PHOTO_MIN_ZOOM);
+  assert.equal(clampedUnder.panX, 0);
+  assert.equal(clampedUnder.panY, 0.25);
+
+  // Shifting down (positive panY) brings the head into the upper visible frame without cutting it off
+  const framed = { zoom: 1.6, panX: -0.1, panY: 0.35 };
+  const previewRect = computeSquareCropDrawRect(framed, portrait, 100);
+  const exportRect = computeSquareCropDrawRect(framed, portrait, PLAYER_PHOTO_OUTPUT_SIZE);
+
+  // Aspect ratio preserved (no distortion)
+  const previewAspect = previewRect.width / previewRect.height;
+  const exportAspect = exportRect.width / exportRect.height;
+  assert.ok(Math.abs(previewAspect - portrait.width / portrait.height) < 1e-9);
+  assert.ok(Math.abs(exportAspect - portrait.width / portrait.height) < 1e-9);
+
+  // Preview (0..100) and 350x350 canvas export match proportionally
+  const scaleFactor = PLAYER_PHOTO_OUTPUT_SIZE / 100;
+  assert.ok(Math.abs(exportRect.x - previewRect.x * scaleFactor) < 1e-6);
+  assert.ok(Math.abs(exportRect.y - previewRect.y * scaleFactor) < 1e-6);
+  assert.ok(Math.abs(exportRect.width - previewRect.width * scaleFactor) < 1e-6);
+  assert.ok(Math.abs(exportRect.height - previewRect.height * scaleFactor) < 1e-6);
+
+  // Square coverage invariant: rect always spans [0..350] completely (no blank margins)
+  assert.ok(exportRect.x <= 1e-6);
+  assert.ok(exportRect.y <= 1e-6);
+  assert.ok(exportRect.x + exportRect.width >= PLAYER_PHOTO_OUTPUT_SIZE - 1e-6);
+  assert.ok(exportRect.y + exportRect.height >= PLAYER_PHOTO_OUTPUT_SIZE - 1e-6);
+
+  // Reset restores centered 1x framing
+  const reset = createDefaultPhotoCropTransform();
+  assert.deepEqual(reset, { zoom: 1, panX: 0, panY: 0 });
+});
+
+test('normalized horizontal/vertical slider helpers support full [-100, 100] movement, tiny zoom, axis independence, and zero empty margins', () => {
+  // Portrait photo at tiny zoom (1.01x -> maxPanX = 0.005, previously snapped/stuck with step=0.005)
+  const portrait = { width: 800, height: 1200 };
+  const tinyZoom = 1.01;
+  const boundsTiny = getMaxPhotoPanOffsets(tinyZoom, portrait);
+  assert.ok(boundsTiny.maxPanX > 0.004 && boundsTiny.maxPanX < 0.006);
+
+  // Moving horizontal slider across [-100, -50, 0, +50, +100] yields distinct panX values without snapping
+  const sampledOffsets = [-100, -50, 0, 50, 100].map((pct) => {
+    const panX = sliderPercentToPanOffset(pct, boundsTiny.maxPanX);
+    assert.equal(panOffsetToSliderPercent(panX, boundsTiny.maxPanX), pct);
+    return panX;
+  });
+  assert.ok(sampledOffsets[0] < sampledOffsets[1]);
+  assert.ok(sampledOffsets[1] < sampledOffsets[2]);
+  assert.equal(sampledOffsets[2], 0);
+  assert.ok(sampledOffsets[2] < sampledOffsets[3]);
+  assert.ok(sampledOffsets[3] < sampledOffsets[4]);
+
+  // Landscape photo (1200x800) at zoom=1 can pan horizontally from left edge to right edge
+  const landscape = { width: 1200, height: 800 };
+  const boundsLandscape1x = getMaxPhotoPanOffsets(1, landscape);
+  assert.equal(boundsLandscape1x.maxPanX, 0.25);
+  assert.equal(boundsLandscape1x.maxPanY, 0);
+
+  const leftRect = computeSquareCropDrawRect(
+    { zoom: 1, panX: sliderPercentToPanOffset(-100, boundsLandscape1x.maxPanX), panY: 0 },
+    landscape,
+    100
+  );
+  const centerRect = computeSquareCropDrawRect(
+    { zoom: 1, panX: sliderPercentToPanOffset(0, boundsLandscape1x.maxPanX), panY: 0 },
+    landscape,
+    100
+  );
+  const rightRect = computeSquareCropDrawRect(
+    { zoom: 1, panX: sliderPercentToPanOffset(100, boundsLandscape1x.maxPanX), panY: 0 },
+    landscape,
+    100
+  );
+
+  assert.equal(leftRect.x, -50);
+  assert.equal(centerRect.x, -25);
+  assert.equal(rightRect.x, 0);
+
+  // Horizontal & vertical pan remain completely independent at zoom=1.5
+  const boundsZoomed = getMaxPhotoPanOffsets(1.5, portrait);
+  const initial = clampPhotoCropTransform(
+    { zoom: 1.5, panX: 0, panY: sliderPercentToPanOffset(40, boundsZoomed.maxPanY) },
+    portrait
+  );
+  const afterHorizontalChange = clampPhotoCropTransform(
+    { ...initial, panX: sliderPercentToPanOffset(-80, boundsZoomed.maxPanX) },
+    portrait
+  );
+  assert.equal(afterHorizontalChange.panY, initial.panY);
+  assert.equal(panOffsetToSliderPercent(afterHorizontalChange.panX, boundsZoomed.maxPanX), -80);
+  assert.equal(panOffsetToSliderPercent(afterHorizontalChange.panY, boundsZoomed.maxPanY), 40);
+
+  // Coverage check at horizontal extremes guarantees zero empty margins
+  const rectMinX = computeSquareCropDrawRect(
+    { zoom: 1.5, panX: -boundsZoomed.maxPanX, panY: boundsZoomed.maxPanY },
+    portrait,
+    PLAYER_PHOTO_OUTPUT_SIZE
+  );
+  const rectMaxX = computeSquareCropDrawRect(
+    { zoom: 1.5, panX: boundsZoomed.maxPanX, panY: -boundsZoomed.maxPanY },
+    portrait,
+    PLAYER_PHOTO_OUTPUT_SIZE
+  );
+  for (const r of [rectMinX, rectMaxX, leftRect, rightRect]) {
+    const target = r === leftRect || r === rightRect ? 100 : PLAYER_PHOTO_OUTPUT_SIZE;
+    assert.ok(r.x <= 1e-6);
+    assert.ok(r.y <= 1e-6);
+    assert.ok(r.x + r.width >= target - 1e-6);
+    assert.ok(r.y + r.height >= target - 1e-6);
+  }
+
+  // Portrait photo at zoom=1 locks horizontal pan at 0 so no blank side border can appear
+  assert.equal(panOffsetToSliderPercent(0.5, 0), 0);
+  assert.equal(sliderPercentToPanOffset(100, 0), 0);
+});
+
+
