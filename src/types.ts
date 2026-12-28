@@ -16,6 +16,7 @@ export type Lateralidad = 'Izquierdo' | 'Derecho' | 'Ambidiestro';
 
 export interface Player {
   id: string;
+  codjugador?: string;
   nombre: string;
   apellidos: string;
   apodo?: string;

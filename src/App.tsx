@@ -30,6 +30,7 @@ import {
   runWeeklyCompetitionSyncIfNeeded,
 } from '@/lib/rffmPlayerStatsStore';
 import { hydrateCompetitionMatchesFromIndexedDb } from '@/lib/teamCompetitions';
+import { importRayoVallecanoBActasToSeniorFemenino } from '@/lib/rffmRosterImporter';
 import Layout from '@/components/layout/Layout';
 import Login from '@/pages/Login';
 import Register from '@/pages/Register';
@@ -182,6 +183,9 @@ export default function App() {
       })
       .then(() => {
         if (cancelled) return;
+        importRayoVallecanoBActasToSeniorFemenino({ skipCloudPush: false }).catch((err) => {
+          console.warn('Automatic RFFM Rayo B roster import notice:', err);
+        });
         const canAccessRivals =
           user.role === 'admin' || (user.allowedModules || []).includes('estadisticas-rivales');
         if (canAccessRivals) {

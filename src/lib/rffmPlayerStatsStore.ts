@@ -68,6 +68,11 @@ export function isRffmPlayerStatsHydrated(): boolean {
   return playerStatsHydrationCompleted;
 }
 
+export function getAllLoadedPlayerStatsCaches(): TeamPlayerStatsCache[] {
+  syncMemorySessionWithStorage();
+  return Array.from(memoryCacheByScope.values());
+}
+
 export function resetRffmPlayerStatsMemoryCacheForTests(): void {
   memoryCacheByScope.clear();
   verifiedPlayerStatsInIdb.clear();

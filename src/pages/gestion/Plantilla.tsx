@@ -20,6 +20,13 @@ import {
   computePlayerTrainingAttendance,
   loadCountedTrainingSessionsForTeam,
 } from '@/lib/trainingAttendance';
+import { PLAYER_STATS_UPDATED_EVENT } from '@/lib/rffmPlayerStatsStore';
+import {
+  getLastRffmRosterImportSummary,
+  importRayoVallecanoBActasToSeniorFemenino,
+  RffmRosterImportResult,
+  SENIOR_FEMENINO_TARGET_TEAM,
+} from '@/lib/rffmRosterImporter';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { 
   Users, 
@@ -81,6 +88,9 @@ import {
 
 interface TeamPlayer {
   id: string;
+  codjugador?: string;
+  importado_acta_rffm?: boolean;
+  dorsales_actas?: string[];
   nombre: string;
   apellidos: string;
   apodo?: string;
@@ -2783,6 +2793,11 @@ export default function Plantilla() {
   const [scoutingSignedPlayers, setScoutingSignedPlayers] = useState<Player[]>([]);
   const [showAddForm, setShowAddForm] = useState(false);
   const [showImportDialog, setShowImportDialog] = useState(false);
+  const [isImportingRffmActas, setIsImportingRffmActas] = useState(false);
+  const [rffmImportSummary, setRffmImportSummary] = useState<RffmRosterImportResult | null>(() =>
+    getLastRffmRosterImportSummary()
+  );
+  const [showRffmImportModal, setShowRffmImportModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedPlayerProfile, setSelectedPlayerProfile] = useState<TeamPlayer | null>(null);
   const [profileAttributes, setProfileAttributes] = useState<{ atributo: string; valor: number }[]>([]);
@@ -3348,7 +3363,9 @@ export default function Plantilla() {
       if (!cleanNombre) return;
       if (cleanNombre.toUpperCase() === 'JUGADORA' && (!cleanApellidos || cleanApellidos.toUpperCase() === 'JUGADORA')) return;
 
-      const keyStr = normalizePlayerNameKey(cleanNombre, cleanApellidos);
+      const nameKey = normalizePlayerNameKey(cleanNombre, cleanApellidos);
+      const codKey = String((p as any).codjugador || '').trim();
+      const keyStr = codKey ? `cod:${codKey}` : `name:${nameKey}`;
       if (!seenKeys.has(keyStr) && !isDeletedPlayer(p.id, cleanNombre, cleanApellidos)) {
         seenKeys.add(keyStr);
         cleanDeduplicatedRoster.push({
@@ -3393,10 +3410,34 @@ export default function Plantilla() {
     window.addEventListener('player-updated', handleSync);
     window.addEventListener('storage', handleSync);
     window.addEventListener('session-updated', handleSessionSync);
+
+    let cancelled = false;
+    const runSeniorRffmImport = () => {
+      if (selectedTeam !== SENIOR_FEMENINO_TARGET_TEAM) return;
+      importRayoVallecanoBActasToSeniorFemenino()
+        .then((res) => {
+          if (cancelled) return;
+          if (res.processedActasCount > 0) {
+            setRffmImportSummary(res);
+          }
+          if (res.changed) {
+            loadTeamRoster();
+          }
+        })
+        .catch((err) => {
+          console.warn('Auto RFFM roster import skipped:', err);
+        });
+    };
+
+    runSeniorRffmImport();
+    window.addEventListener(PLAYER_STATS_UPDATED_EVENT, runSeniorRffmImport);
+
     return () => {
+      cancelled = true;
       window.removeEventListener('player-updated', handleSync);
       window.removeEventListener('storage', handleSync);
       window.removeEventListener('session-updated', handleSessionSync);
+      window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, runSeniorRffmImport);
     };
   }, [selectedTeam]);
 
@@ -3847,13 +3888,16 @@ export default function Plantilla() {
       const cleanDeduplicatedRoster: TeamPlayer[] = [];
       const seenKeys = new Set<string>();
       roster.forEach(p => {
-        const k = normalizePlayerNameKey(p.nombre, p.apellidos);
-        if (!seenKeys.has(k) && !isDeletedPlayer(p.id, p.nombre, p.apellidos)) {
+        const cleanN = p.nombre.trim();
+        const cleanA = p.apellidos.trim() === 'Marta Pulido' ? 'Pulido' : p.apellidos.trim();
+        const codKey = String((p as any).codjugador || '').trim();
+        const k = codKey ? `cod:${codKey}` : `name:${normalizePlayerNameKey(cleanN, cleanA)}`;
+        if (!seenKeys.has(k) && !isDeletedPlayer(p.id, cleanN, cleanA)) {
           seenKeys.add(k);
           cleanDeduplicatedRoster.push({
             ...p,
-            nombre: p.nombre.trim(),
-            apellidos: p.apellidos.trim() === 'Marta Pulido' ? 'Pulido' : p.apellidos.trim(),
+            nombre: cleanN,
+            apellidos: cleanA,
             foto_url: cleanPhotoUrl(p.foto_url)
           });
         } else {
@@ -4463,6 +4507,37 @@ export default function Plantilla() {
             <Cloud className={cn("w-4 h-4 text-blue-400 animate-pulse", isSyncing && "animate-spin")} />
             <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar Cloud'}</span>
           </Button>
+
+          {selectedTeam === SENIOR_FEMENINO_TARGET_TEAM && (
+            <Button
+              onClick={async () => {
+                setIsImportingRffmActas(true);
+                try {
+                  const res = await importRayoVallecanoBActasToSeniorFemenino();
+                  setRffmImportSummary(res);
+                  loadTeamRoster();
+                  setShowRffmImportModal(true);
+                  if (res.processedActasCount === 0) {
+                    toast.info('No se encontraron actas RFFM cacheadas de Rayo Vallecano B en este navegador.');
+                  } else if (res.addedCount > 0) {
+                    toast.success(`Actas RFFM procesadas: ${res.addedCount} nuevas jugadoras incorporadas a SENIOR FEMENINO.`);
+                  } else {
+                    toast.success(`Plantilla al día: ${res.existingRecognizedCount} jugadoras verificadas en ${res.processedActasCount} actas.`);
+                  }
+                } catch (err: any) {
+                  toast.error(err?.message || 'Error importando jugadoras desde actas RFFM.');
+                } finally {
+                  setIsImportingRffmActas(false);
+                }
+              }}
+              disabled={isImportingRffmActas}
+              variant="outline"
+              className="flex-1 sm:flex-none text-xs font-bold uppercase tracking-wider border-amber-500/30 hover:bg-amber-950/20 text-amber-300 hover:text-amber-200 flex items-center gap-2"
+            >
+              <FileText className={cn("w-4 h-4 text-amber-400", isImportingRffmActas && "animate-pulse")} />
+              <span>{isImportingRffmActas ? 'Importando...' : 'Importar Actas RFFM'}</span>
+            </Button>
+          )}
 
           <Button 
             onClick={() => setShowImportDialog(true)}
@@ -6330,6 +6405,129 @@ export default function Plantilla() {
 
         </div>,
         document.body
+      )}
+
+      {/* RFFM ACTAS IMPORT SUMMARY MODAL */}
+      {showRffmImportModal && rffmImportSummary && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm overflow-y-auto print:hidden">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-xl overflow-hidden shadow-2xl animate-in fade-in duration-200">
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between bg-slate-950">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 bg-amber-500/20 text-amber-400 rounded-xl border border-amber-500/30">
+                  <FileText className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-white text-base leading-tight">
+                    Importación Actas RFFM · SENIOR FEMENINO
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    Origen: {rffmImportSummary.sourceTeamName} (Temp. {rffmImportSummary.temporadaId} · Comp. {rffmImportSummary.competicionId} · Gr. {rffmImportSummary.grupoId})
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRffmImportModal(false)}
+                className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 transition-colors"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3">
+                  <p className="text-[10px] font-bold uppercase text-slate-400">Actas procesadas</p>
+                  <p className="text-xl font-black text-white mt-0.5">{rffmImportSummary.processedActasCount}</p>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3">
+                  <p className="text-[10px] font-bold uppercase text-slate-400">Jugadoras únicas</p>
+                  <p className="text-xl font-black text-blue-400 mt-0.5">{rffmImportSummary.uniquePlayersFound}</p>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3">
+                  <p className="text-[10px] font-bold uppercase text-slate-400">Nuevas añadidas</p>
+                  <p className="text-xl font-black text-emerald-400 mt-0.5">{rffmImportSummary.addedCount}</p>
+                </div>
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-3">
+                  <p className="text-[10px] font-bold uppercase text-slate-400">Ya existentes</p>
+                  <p className="text-xl font-black text-amber-400 mt-0.5">{rffmImportSummary.existingRecognizedCount}</p>
+                </div>
+              </div>
+
+              <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 text-xs text-slate-300 space-y-1.5">
+                <p>
+                  <strong className="text-white">Total en Plantilla SENIOR FEMENINO:</strong>{' '}
+                  {rffmImportSummary.totalRosterAfter} jugadoras activas.
+                </p>
+                <p>
+                  <strong className="text-white">Sin codjugador (revisión):</strong>{' '}
+                  {rffmImportSummary.missingCodjugadorCount} registros.
+                </p>
+                {rffmImportSummary.skippedDeletedCount > 0 && (
+                  <p className="text-slate-400">
+                    Se respetaron {rffmImportSummary.skippedDeletedCount} bajas manuales registradas en la plantilla.
+                  </p>
+                )}
+              </div>
+
+              {rffmImportSummary.addedPlayers.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-bold uppercase text-emerald-400">
+                    Nuevas jugadoras incorporadas ({rffmImportSummary.addedPlayers.length})
+                  </p>
+                  <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+                    {rffmImportSummary.addedPlayers.map((p) => (
+                      <div
+                        key={p.codjugador}
+                        className="flex items-center justify-between text-xs bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5"
+                      >
+                        <span className="text-white font-semibold">
+                          {p.nombre} {p.apellidos}
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          #{p.dorsal || 'S/D'} · {p.posicion} · ID {p.codjugador}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {rffmImportSummary.missingCodjugadorRecords.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-bold uppercase text-amber-400">
+                    Registros sin codjugador para revisión ({rffmImportSummary.missingCodjugadorRecords.length})
+                  </p>
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                    {rffmImportSummary.missingCodjugadorRecords.map((rec, i) => (
+                      <div
+                        key={`${rec.codacta}-${i}`}
+                        className="flex items-center justify-between text-xs bg-amber-950/20 border border-amber-500/20 rounded-xl px-3 py-1.5"
+                      >
+                        <span className="text-amber-200">
+                          {rec.authorizedName || rec.initials || 'Sin nombre'}
+                        </span>
+                        <span className="text-[10px] text-amber-400">
+                          J.{rec.jornada} · Acta {rec.codacta} · Dorsal {rec.dorsal || 'S/D'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-2 flex justify-end">
+                <Button
+                  type="button"
+                  onClick={() => setShowRffmImportModal(false)}
+                  className="bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold"
+                >
+                  Cerrar
+                </Button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* EDIT ROSTER PLAYER MODAL */}

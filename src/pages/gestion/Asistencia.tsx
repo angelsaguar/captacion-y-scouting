@@ -67,6 +67,7 @@ import { isAttendedStatus } from '@/lib/trainingAttendance';
 
 interface TeamPlayer {
   id: string;
+  codjugador?: string;
   nombre: string;
   apellidos: string;
   dorsal: string;
@@ -271,11 +272,14 @@ export const loadCompleteTeamRoster = (teamName: string): TeamPlayer[] => {
     if (cleanNombre.toUpperCase() === 'JUGADORA' && (!cleanApellidos || cleanApellidos.toUpperCase() === 'JUGADORA')) return;
 
     const keyStr = normalizePlayerNameKey(cleanNombre, cleanApellidos);
+    const cod = String(p.codjugador || '').trim();
+    const dedupKey = cod ? `cod:${cod}` : `name:${keyStr}`;
 
-    if (!seenKeys.has(keyStr) && !isDeletedPlayer(p.id, cleanNombre, cleanApellidos)) {
-      seenKeys.add(keyStr);
+    if (!seenKeys.has(dedupKey) && !isDeletedPlayer(p.id, cleanNombre, cleanApellidos)) {
+      seenKeys.add(dedupKey);
       cleanDeduplicated.push({
         id: p.id,
+        ...(cod ? { codjugador: cod } : {}),
         nombre: cleanNombre,
         apellidos: cleanApellidos,
         dorsal: p.dorsal !== undefined && p.dorsal !== null ? String(p.dorsal) : '',
