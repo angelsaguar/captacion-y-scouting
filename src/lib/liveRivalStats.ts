@@ -379,7 +379,7 @@ export function computeLiveTeamCollectiveStats(
   const maxJornada = Math.max(
     1,
     ...(config.jornadasDisputadas || []),
-    ...liveMatches.map((m) => m.jornada || 0)
+    ...liveMatches.filter((m) => m.jugado).map((m) => m.jornada || 0)
   );
   const computed = computeAllCollectiveStats(liveMatches, 'all', maxJornada, rivals, duration.totalMinutes);
 
@@ -501,7 +501,9 @@ export async function syncTeamWithFederationFull(
   const latestJornada =
     jornadas.length > 0
       ? Math.max(...jornadas)
-      : (updatedConfig.matches || []).reduce((max, m) => Math.max(max, m.jornada || 0), 0) || 1;
+      : (updatedConfig.matches || [])
+          .filter((m) => m.disputado || (m.golesLocal !== '' && m.golesLocal !== null && m.golesLocal !== undefined))
+          .reduce((max, m) => Math.max(max, m.jornada || 0), 0) || 1;
 
   return {
     config: updatedConfig,

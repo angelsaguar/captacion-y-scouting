@@ -77,7 +77,9 @@ export const RivalGeneralTable: React.FC<RivalGeneralTableProps> = ({
   const latestJornada =
     jornadas.length > 0
       ? Math.max(...jornadas)
-      : (competitionConfig?.matches || []).reduce((max, m) => Math.max(max, m.jornada || 0), 0) ||
+      : (competitionConfig?.matches || [])
+          .filter((m) => m.disputado || (m.golesLocal !== '' && m.golesLocal !== null && m.golesLocal !== undefined))
+          .reduce((max, m) => Math.max(max, m.jornada || 0), 0) ||
         syncedInfo?.jornada ||
         (isGrupo50 ? 5 : 0);
 

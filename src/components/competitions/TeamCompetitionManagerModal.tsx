@@ -77,8 +77,12 @@ export default function TeamCompetitionManagerModal({
       config.jornadasDisputadas.forEach(j => list.add(j));
     }
     (config.matches || []).forEach(m => {
-      const hasScore = m.golesLocal !== '' && m.golesLocal !== null && m.golesLocal !== undefined;
-      if (hasScore || m.disputado || m.codacta) {
+      const hasScore =
+        m.golesLocal !== '' &&
+        m.golesLocal !== null &&
+        m.golesLocal !== undefined &&
+        Number.isFinite(Number(m.golesLocal));
+      if (hasScore || m.disputado) {
         list.add(m.jornada);
       }
     });

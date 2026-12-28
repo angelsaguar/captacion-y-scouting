@@ -341,7 +341,7 @@ export function isDummyRivalTeam(team: Partial<RivalTeam> | null | undefined): b
 }
 
 export const SENIOR_FEMENINO_DEFAULT_URL =
-  'https://www.rffm.es/competicion/calendario?temporada=22&competicion=27786100&grupo=27786685&jornada=12&tipojuego=1';
+  'https://www.rffm.es/competicion/calendario?temporada=22&competicion=27786100&grupo=27786685&tipojuego=1';
 
 export function isInfantilGrupo50Team(teamName: string): boolean {
   return String(teamName || '').trim().toUpperCase() === 'INFANTIL B';
@@ -829,7 +829,7 @@ export async function extractAndSyncFromCalendarUrl(
     matches: data.matches || [],
     jornadasDisputadas: data.jornadasDisputadas || [],
     lastSync: data.lastSync || new Date().toISOString(),
-    notes: `Extraído automáticamente del calendario oficial: ${data.categoryName} (${sanitizedRivals.length} equipos, ${data.matches?.length || 0} partidos con actas).`,
+    notes: `Extraído automáticamente del calendario oficial: ${data.categoryName} (${sanitizedRivals.length} equipos, ${data.matches?.length || 0} partidos en calendario).`,
     updatedAt: new Date().toISOString()
   };
 

@@ -242,8 +242,12 @@ export default function CompeticionesRivales() {
     
     // Also from matches that have scores or are marked as disputed
     (config.matches || []).forEach(m => {
-      const hasScore = m.golesLocal !== '' && m.golesLocal !== null && m.golesLocal !== undefined;
-      if (hasScore || m.disputado || m.codacta) {
+      const hasScore =
+        m.golesLocal !== '' &&
+        m.golesLocal !== null &&
+        m.golesLocal !== undefined &&
+        Number.isFinite(Number(m.golesLocal));
+      if (hasScore || m.disputado) {
         list.add(m.jornada);
       }
     });

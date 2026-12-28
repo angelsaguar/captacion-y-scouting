@@ -532,3 +532,95 @@ test('7. Enforces strict isolation across teams and competitions and integrates 
   assert.equal(report.probableLineup.nextMatch.found, true);
   assert.equal(report.probableLineup.nextMatch.jornada, 11);
 });
+
+test('8. Detects J15 scheduled match for SENIOR FEMENINO even when future RFFM rounds carry pre-assigned codacta', () => {
+  const rayo: RivalTeam = {
+    id: 'rffm-team-24214439',
+    codequipo: '24214439',
+    name: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+    shortName: "FUNDACION RAYO VALLECA",
+    crestUrl: '',
+    isMyTeam: true,
+    position: 3,
+    matchesPlayed: 13,
+  };
+  const sanse: RivalTeam = {
+    id: 'rffm-team-526558',
+    codequipo: '526558',
+    name: 'JUVENTUD SANSE',
+    shortName: 'JUVENTUD SANSE',
+    crestUrl: '',
+    isMyTeam: false,
+    position: 8,
+    matchesPlayed: 14,
+  };
+
+  const cfg: TeamCompetitionConfig = {
+    ...makeBaseConfig(),
+    teamName: 'SENIOR FEMENINO',
+    categoryName: 'TERCERA FEDERACION FEMENINA - GRUPO 7',
+    competicionId: '27786100',
+    grupoId: '27786685',
+    rivals: [rayo, sanse],
+    jornadasDisputadas: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+    matches: [
+      {
+        id: 'acta-5688838',
+        jornada: 14,
+        fecha: '20-12-2026',
+        hora: '12:00',
+        campo: 'DEHESA VIEJA',
+        local: 'JUVENTUD SANSE',
+        visitante: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+        codEquipoLocal: '526558',
+        codEquipoVisitante: '24214439',
+        golesLocal: '1',
+        golesVisitante: '3',
+        codacta: '5688838',
+        actaUrl: 'https://www.rffm.es/acta-partido/5688838',
+        disputado: true,
+      },
+      {
+        id: 'acta-5688845',
+        jornada: 15,
+        fecha: '10-01-2027',
+        hora: '11:00',
+        campo: 'CIUDAD DPTVA. FUND. RAYO VALLECANO 4 (HA)(HA)',
+        local: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+        visitante: 'JUVENTUD SANSE',
+        codEquipoLocal: '24214439',
+        codEquipoVisitante: '526558',
+        golesLocal: '',
+        golesVisitante: '',
+        codacta: '5688845',
+        actaUrl: 'https://www.rffm.es/acta-partido/5688845',
+        disputado: false,
+      },
+      {
+        id: 'acta-5688855',
+        jornada: 16,
+        fecha: '17-01-2027',
+        hora: '12:30',
+        campo: 'MUNICIPAL HORTALEZA',
+        local: "A.D. SPORTING HORTALEZA 'A'",
+        visitante: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+        codEquipoLocal: '999999',
+        codEquipoVisitante: '24214439',
+        golesLocal: '',
+        golesVisitante: '',
+        codacta: '5688855',
+        actaUrl: 'https://www.rffm.es/acta-partido/5688855',
+        disputado: false,
+      },
+    ],
+  };
+
+  const next = findNextScheduledMatch(rayo, cfg);
+  assert.equal(next.found, true);
+  assert.equal(next.jornada, 15);
+  assert.equal(next.fecha, '10-01-2027');
+  assert.equal(next.hora, '11:00');
+  assert.equal(next.rivalName, 'JUVENTUD SANSE');
+  assert.equal(next.esLocal, true);
+  assert.equal(next.status, 'pendiente');
+});

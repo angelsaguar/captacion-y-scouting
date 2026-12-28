@@ -36,6 +36,7 @@ export function isValidSelectableRivalTeam(team: Partial<RivalTeam> | null | und
 const CACHE_KEY_PREFIX = 'rffm_player_stats_v1::';
 const CACHE_INDEX_KEY = 'rffm_player_stats_index_v1';
 const WEEKLY_CHECK_TS_KEY = 'rffm_weekly_sync_last_check_ms_v1';
+const FULL_CALENDAR_CHECKED_KEY = 'rffm_full_calendar_checked_v1';
 export const WEEKLY_SYNC_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const AUTO_CHECK_THROTTLE_MS = 15 * 60 * 1000;
 
@@ -2046,10 +2047,44 @@ export async function runWeeklyCompetitionSyncIfNeeded(options?: {
   }
 }
 
+function hasValidMatchScore(m: Partial<MatchActaRecord> | null | undefined): boolean {
+  if (!m) return false;
+  const g1 = m.golesLocal === null || m.golesLocal === undefined ? '' : String(m.golesLocal).trim();
+  const g2 = m.golesVisitante === null || m.golesVisitante === undefined ? '' : String(m.golesVisitante).trim();
+  return g1 !== '' && g2 !== '' && Number.isFinite(Number(g1)) && Number.isFinite(Number(g2));
+}
+
+function readFullCalendarCheckedSet(): Set<string> {
+  if (typeof localStorage === 'undefined') return new Set();
+  try {
+    const raw = localStorage.getItem(FULL_CALENDAR_CHECKED_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function isFullCalendarAlreadyChecked(markerKey: string): boolean {
+  return readFullCalendarCheckedSet().has(markerKey);
+}
+
+function markFullCalendarChecked(markerKey: string): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const set = readFullCalendarCheckedSet();
+    set.add(markerKey);
+    localStorage.setItem(FULL_CALENDAR_CHECKED_KEY, JSON.stringify(Array.from(set)));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 /**
  * Carga bajo demanda el calendario (matches[]) de un único equipo si está configurado
  * pero aún no existe ni en RAM ni en IndexedDB ni en localStorage.
- * Evita reconstruir masivamente los 17 equipos al iniciar sesión.
+ * Si detecta un calendario legado truncado (sin ninguna jornada futura programada),
+ * realiza una única actualización controlada para incorporar las jornadas futuras publicadas.
  */
 export async function ensureTeamCompetitionMatchesLoaded(teamName: string): Promise<boolean> {
   syncMemorySessionWithStorage();
@@ -2060,11 +2095,62 @@ export async function ensureTeamCompetitionMatchesLoaded(teamName: string): Prom
   if (!cfg || !cfg.urlCalendario || !cfg.competicionId || !cfg.grupoId) {
     return false;
   }
-  if (Array.isArray(cfg.matches) && cfg.matches.length > 0) {
-    return true;
-  }
 
   const scopeKey = `${cfg.temporadaId || '22'}::${cfg.competicionId}::${cfg.grupoId}`;
+  const matchesList = Array.isArray(cfg.matches) ? cfg.matches : [];
+  if (matchesList.length > 0) {
+    const validRivalsCount = Array.isArray(cfg.rivals)
+      ? cfg.rivals.filter((r) => isValidSelectableRivalTeam(r)).length
+      : 0;
+    const maxDisputedJornada = (cfg.jornadasDisputadas || []).reduce(
+      (max, j) => Math.max(max, Number(j) || 0),
+      0
+    );
+    const hasFutureScheduledMatch = matchesList.some((m) => {
+      if (!m) return false;
+      const j = Number(m.jornada) || 0;
+      return !m.disputado && !hasValidMatchScore(m) && (maxDisputedJornada === 0 || j > maxDisputedJornada);
+    });
+
+    const markerKey = `${scopeKey}::${matchesList.length}`;
+    if (
+      hasFutureScheduledMatch ||
+      validRivalsCount < 4 ||
+      isFullCalendarAlreadyChecked(markerKey)
+    ) {
+      return true;
+    }
+
+    const existingUpgrade = inFlightCalendarOnDemand.get(scopeKey);
+    if (existingUpgrade) return existingUpgrade;
+
+    const upgradeTask = (async () => {
+      try {
+        const res = await runWeeklyCompetitionSyncIfNeeded({
+          force: true,
+          teamNames: [teamName],
+          maxMissingGroups: 1,
+        });
+        if (res.syncedGroups > 0) {
+          markFullCalendarChecked(markerKey);
+          const refreshed = getAllTeamCompetitionConfigs()[teamName];
+          const refreshedLen = Array.isArray(refreshed?.matches) ? refreshed.matches.length : 0;
+          if (refreshedLen > 0) {
+            markFullCalendarChecked(`${scopeKey}::${refreshedLen}`);
+          }
+        }
+        return true;
+      } catch {
+        return true;
+      } finally {
+        inFlightCalendarOnDemand.delete(scopeKey);
+      }
+    })();
+
+    inFlightCalendarOnDemand.set(scopeKey, upgradeTask);
+    return upgradeTask;
+  }
+
   const existing = inFlightCalendarOnDemand.get(scopeKey);
   if (existing) return existing;
 

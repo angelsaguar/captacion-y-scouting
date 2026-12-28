@@ -16,6 +16,7 @@ import {
   validateRffmMatchDuration,
   validateRffmTeamCode,
 } from "./rffmValidation";
+import { extractCalendarData } from "./rffmCollectiveEngine";
 import {
   aggregateTeamPlayerStats,
   buildRffmPlayerScopeKey,
@@ -1061,6 +1062,153 @@ test("doesMatchBelongToTeam prioritizes codEquipoLocal/Visitante, avoids truncat
     assert.equal(capturedPayload.teamCodequipo, "225");
   } finally {
     (globalThis as any).localStorage = prevStorage;
+  }
+});
+
+test("extractCalendarData includes all future scheduled RFFM rounds (J15-J30) without marking pre-assigned codactas as disputed and deduplicates matches", async () => {
+  const prevFetch = globalThis.fetch;
+  const wrapNext = (pageProps: any) =>
+    `<html><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({ props: { pageProps } })}</script></html>`;
+
+  const standingsPayload = {
+    standings: {
+      competicion: "TERCERA FEDERACION FEMENINA",
+      grupo: "GRUPO 7",
+      clasificacion: [
+        { codequipo: "24214439", nombre: "S.A.D. FUNDACION RAYO VALLECANO 'B'", posicion: "3", puntos: "28", jugados: "14", ganados: "9", empatados: "1", perdidos: "4", goles_a_favor: "30", goles_en_contra: "14" },
+        { codequipo: "526558", nombre: "JUVENTUD SANSE", posicion: "8", puntos: "19", jugados: "14", ganados: "5", empatados: "4", perdidos: "5", goles_a_favor: "20", goles_en_contra: "21" },
+      ],
+    },
+  };
+
+  const calendarPayload = {
+    calendar: {
+      competicion: "TERCERA FEDERACION FEMENINA",
+      grupo: "GRUPO 7",
+      temporada: "2026-2027",
+      rounds: [
+        {
+          codjornada: "14",
+          jornada: "14 (20-12-2026)",
+          equipos: [
+            {
+              codacta: "5688838",
+              codigo_equipo_local: "526558",
+              equipo_local: "JUVENTUD SANSE",
+              codigo_equipo_visitante: "24214439",
+              equipo_visitante: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+              goles_casa: "1",
+              goles_visitante: "3",
+              fecha: "20-12-2026",
+              hora: "12:00",
+              campo: "DEHESA VIEJA",
+            },
+          ],
+        },
+        {
+          codjornada: "15",
+          jornada: "15 (10-01-2027)",
+          equipos: [
+            {
+              codacta: "5688845",
+              codigo_equipo_local: "24214439",
+              equipo_local: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+              codigo_equipo_visitante: "526558",
+              equipo_visitante: "JUVENTUD SANSE",
+              goles_casa: "",
+              goles_visitante: "",
+              fecha: "10-01-2027",
+              hora: "11:00",
+              campo: "CIUDAD DPTVA. FUND. RAYO VALLECANO 4 (HA)(HA)",
+            },
+            {
+              // Duplicate slot & BYE slot must be filtered/deduped cleanly
+              codacta: "5688845",
+              codigo_equipo_local: "24214439",
+              equipo_local: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+              codigo_equipo_visitante: "526558",
+              equipo_visitante: "JUVENTUD SANSE",
+              goles_casa: "",
+              goles_visitante: "",
+              fecha: "10-01-2027",
+              hora: "11:00",
+            },
+            {
+              codacta: "5688846",
+              codigo_equipo_local: "-1",
+              equipo_local: "Equipo Fuera (No asignado)",
+              codigo_equipo_visitante: "999",
+              equipo_visitante: "RIVAL DESCANSA",
+              goles_casa: "",
+              goles_visitante: "",
+            },
+          ],
+        },
+        {
+          codjornada: "30",
+          jornada: "30 (09-05-2027)",
+          equipos: [
+            {
+              codacta: "5688999",
+              codigo_equipo_local: "526558",
+              equipo_local: "JUVENTUD SANSE",
+              codigo_equipo_visitante: "24214439",
+              equipo_visitante: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+              goles_casa: "",
+              goles_visitante: "",
+              fecha: "",
+              hora: "",
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const resultsPayload = {
+    results: {
+      jornada: "14",
+      partidos: [],
+      listado_jornadas: [{ jornadas: [{ codjornada: "14" }, { codjornada: "15" }, { codjornada: "30" }] }],
+    },
+  };
+
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.includes("/clasificaciones")) return new Response(wrapNext(standingsPayload), { status: 200 });
+    if (u.includes("/calendario")) return new Response(wrapNext(calendarPayload), { status: 200 });
+    return new Response(wrapNext(resultsPayload), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const res = await extractCalendarData({
+      calendarUrl: "https://www.rffm.es/competicion/calendario?temporada=22&competicion=27786100&grupo=27786685&tipojuego=1",
+      teamName: "SENIOR FEMENINO",
+    });
+
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.jornadasDisputadas, [14]);
+    assert.equal(res.matches.length, 3);
+
+    const j14 = res.matches.find((m: any) => m.jornada === 14)!;
+    const j15 = res.matches.find((m: any) => m.jornada === 15)!;
+    const j30 = res.matches.find((m: any) => m.jornada === 30)!;
+
+    assert.equal(j14.disputado, true);
+    assert.equal(j14.golesLocal, "1");
+    assert.equal(j14.golesVisitante, "3");
+
+    assert.equal(j15.disputado, false);
+    assert.equal(j15.codacta, "5688845");
+    assert.equal(j15.golesLocal, "");
+    assert.equal(j15.golesVisitante, "");
+    assert.equal(j15.fecha, "10-01-2027");
+    assert.equal(j15.hora, "11:00");
+
+    assert.equal(j30.disputado, false);
+    assert.equal(j30.fecha, "09-05-2027");
+  } finally {
+    globalThis.fetch = prevFetch;
   }
 });
 

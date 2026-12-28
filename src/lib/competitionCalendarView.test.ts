@@ -350,3 +350,116 @@ test('Team/competition isolation and empty-state when a team has no calendar mat
   assert.equal(emptyView.matches.length, 0);
   assert.equal(emptyView.jornadas.length, 0);
 });
+
+test('Legacy J14-truncated IndexedDB cache upgrades once to include J15-J30 without Firestore writes or repeat fetches', async () => {
+  setupInMemoryIdb();
+
+  const rivals: RivalTeam[] = [
+    makeRival('sf-rayo', "S.A.D. FUNDACION RAYO VALLECANO 'B'", 'RAYO B', '24214439', true),
+    makeRival('sf-sanse', 'JUVENTUD SANSE', 'SANSE', '526558', false),
+    makeRival('sf-hort', "A.D. SPORTING HORTALEZA 'A'", 'HORTALEZA', '301', false),
+    makeRival('sf-col', "A.D. COLMENAR VIEJO 'A'", 'COLMENAR', '302', false),
+  ];
+
+  const legacyMatches: MatchActaRecord[] = [
+    {
+      jornada: 14,
+      fecha: '20-12-2026',
+      hora: '12:00',
+      campo: 'DEHESA VIEJA',
+      local: 'JUVENTUD SANSE',
+      visitante: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+      codEquipoLocal: '526558',
+      codEquipoVisitante: '24214439',
+      golesLocal: '1',
+      golesVisitante: '3',
+      disputado: true,
+      codacta: '5688838',
+      actaUrl: 'https://www.rffm.es/acta-partido/5688838',
+      estado: '1',
+    },
+  ];
+
+  const seniorConfig: TeamCompetitionConfig = {
+    ...getTeamCompetitionConfig('SENIOR FEMENINO'),
+    temporadaId: '22',
+    competicionId: '27786100',
+    grupoId: '27786685',
+    rivals,
+    matches: legacyMatches,
+    jornadasDisputadas: [14],
+    lastSync: new Date().toISOString(),
+  };
+
+  await persistCalendarMatchesToIndexedDb(seniorConfig, legacyMatches);
+  saveTeamCompetitionConfig(seniorConfig, { skipCloudPush: true });
+
+  const upgradedMatches: MatchActaRecord[] = [
+    ...legacyMatches,
+    {
+      jornada: 15,
+      fecha: '10-01-2027',
+      hora: '11:00',
+      campo: 'CIUDAD DPTVA. FUND. RAYO VALLECANO 4',
+      local: "S.A.D. FUNDACION RAYO VALLECANO 'B'",
+      visitante: 'JUVENTUD SANSE',
+      codEquipoLocal: '24214439',
+      codEquipoVisitante: '526558',
+      golesLocal: '',
+      golesVisitante: '',
+      disputado: false,
+      codacta: '5688845',
+      actaUrl: 'https://www.rffm.es/acta-partido/5688845',
+      estado: '1',
+    },
+  ];
+
+  let fetchCount = 0;
+  globalThis.fetch = (async () => {
+    fetchCount += 1;
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        categoryName: seniorConfig.categoryName,
+        temporada: seniorConfig.temporada,
+        temporadaId: '22',
+        competicionId: '27786100',
+        grupoId: '27786685',
+        rivals,
+        matches: upgradedMatches,
+        jornadasDisputadas: [14],
+        lastSync: seniorConfig.lastSync,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  let firestoreWrites = 0;
+  setClubSyncDriverForTests({
+    getCurrentUser: () => ({
+      uid: 'admin-1',
+      email: ADMIN_EMAIL,
+      emailVerified: true,
+      getIdToken: async () => 'token',
+    }),
+    writeClubSyncDoc: async () => {
+      firestoreWrites += 1;
+    },
+  });
+
+  resetCompetitionMatchesMemoryCacheForTests();
+  await hydrateCompetitionMatchesFromIndexedDb();
+
+  // First call upgrades the truncated cache once
+  await ensureTeamCompetitionMatchesLoaded('SENIOR FEMENINO');
+  assert.equal(fetchCount, 1);
+  assert.equal(firestoreWrites, 0);
+  assert.equal(getTeamCompetitionConfig('SENIOR FEMENINO').matches.length, 2);
+
+  // Subsequent calls (even across cold reload) see future match and make 0 requests
+  resetCompetitionMatchesMemoryCacheForTests();
+  await hydrateCompetitionMatchesFromIndexedDb();
+  await ensureTeamCompetitionMatchesLoaded('SENIOR FEMENINO');
+  assert.equal(fetchCount, 1);
+  assert.equal(firestoreWrites, 0);
+});

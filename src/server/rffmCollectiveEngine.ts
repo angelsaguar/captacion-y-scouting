@@ -419,6 +419,13 @@ export async function extractCalendarData(input: {
   const todayEnd = new Date();
   todayEnd.setHours(23, 59, 59, 999);
 
+function isValidScoreValue(raw: unknown): boolean {
+  if (raw === null || raw === undefined) return false;
+  const str = String(raw).trim();
+  if (!str) return false;
+  return Number.isFinite(Number(str));
+}
+
   const activeResJornada = parseInt(resultsPageData?.jornada || '0', 10) || 0;
   const maxStandingsJugados = rawTeams.reduce(
     (max: number, t: any) => Math.max(max, parseInt(t.jugados, 10) || 0),
@@ -439,9 +446,7 @@ export async function extractCalendarData(input: {
       if (resultsByJornada.has(jNum)) continue;
       const eqs = round.equipos || [];
       const hasAnyScore = eqs.some(
-        (p: any) =>
-          (p.goles_casa !== '' && p.goles_casa !== null && p.goles_casa !== undefined) ||
-          (p.goles_visitante !== '' && p.goles_visitante !== null && p.goles_visitante !== undefined)
+        (p: any) => isValidScoreValue(p.goles_casa) || isValidScoreValue(p.goles_visitante)
       );
       if (!hasAnyScore) {
         missingJornadas.push(jNum);
@@ -472,6 +477,8 @@ export async function extractCalendarData(input: {
       const jNum = parseInt(round.codjornada, 10);
       if (isNaN(jNum)) continue;
       const roundDate = parseSpanishDate(round.jornada);
+      const roundDateStrMatch = String(round.jornada || '').match(/(\d{1,2}[-/]\d{1,2}[-/]\d{4})/);
+      const roundDateStr = roundDateStrMatch ? roundDateStrMatch[1] : '';
       const liveRoundPartidos = resultsByJornada.get(jNum) || [];
 
       const roundMatches = (round.equipos || [])
@@ -490,24 +497,19 @@ export async function extractCalendarData(input: {
                 (lp.Nombre_equipo_visitante || '').trim().toUpperCase() === calVisit)
           );
 
-          const rawGl =
-            p.goles_casa !== '' && p.goles_casa !== null && p.goles_casa !== undefined
-              ? p.goles_casa
-              : liveMatch?.Goles_casa ?? '';
-          const rawGv =
-            p.goles_visitante !== '' && p.goles_visitante !== null && p.goles_visitante !== undefined
-              ? p.goles_visitante
-              : liveMatch?.Goles_visitante ?? '';
+          const rawGl = isValidScoreValue(p.goles_casa)
+            ? p.goles_casa
+            : isValidScoreValue(liveMatch?.Goles_casa)
+              ? liveMatch.Goles_casa
+              : '';
+          const rawGv = isValidScoreValue(p.goles_visitante)
+            ? p.goles_visitante
+            : isValidScoreValue(liveMatch?.Goles_visitante)
+              ? liveMatch.Goles_visitante
+              : '';
 
-          const hasScore =
-            rawGl !== '' &&
-            rawGl !== null &&
-            rawGl !== undefined &&
-            rawGv !== '' &&
-            rawGv !== null &&
-            rawGv !== undefined;
-
-          const matchDate = parseSpanishDate(liveMatch?.fecha || p.fecha) || roundDate;
+          const hasScore = isValidScoreValue(rawGl) && isValidScoreValue(rawGv);
+          const matchDate = parseSpanishDate(liveMatch?.fecha || p.fecha || roundDateStr) || roundDate;
           const isPastOrPlayed =
             hasScore ||
             liveMatch?.acta_cerrada === '1' ||
@@ -518,7 +520,7 @@ export async function extractCalendarData(input: {
           return {
             id: `acta-${codacta || `${jNum}-${p.codigo_equipo_local}-${p.codigo_equipo_visitante}`}`,
             jornada: jNum,
-            fecha: liveMatch?.fecha || p.fecha || '',
+            fecha: liveMatch?.fecha || p.fecha || roundDateStr || '',
             hora: liveMatch?.hora || p.hora || '',
             campo: liveMatch?.campojuego || p.campo || '',
             codigoCampo: liveMatch?.codigo_campo || p.codigo_campo || '',
@@ -529,8 +531,8 @@ export async function extractCalendarData(input: {
             codEquipoVisitante: p.codigo_equipo_visitante || liveMatch?.CodEquipo_visitante || '',
             escudoLocal: prefixRffmImg(p.escudo_equipo_local || liveMatch?.url_img_local),
             escudoVisitante: prefixRffmImg(p.escudo_equipo_visitante || liveMatch?.url_img_visitante),
-            golesLocal: rawGl,
-            golesVisitante: rawGv,
+            golesLocal: hasScore ? rawGl : '',
+            golesVisitante: hasScore ? rawGv : '',
             codacta,
             actaUrl: codacta ? `https://www.rffm.es/acta-partido/${codacta}` : '',
             actaOficialUrl: codacta
@@ -538,74 +540,42 @@ export async function extractCalendarData(input: {
               : '',
             estado: liveMatch?.estado || '1',
             disputado: hasScore || liveMatch?.acta_cerrada === '1',
-            _include: isPastOrPlayed,
+            _isPastOrPlayed: isPastOrPlayed,
           };
         });
 
-      const includedInRound = roundMatches.filter((m: any) => m._include);
-      if (includedInRound.length > 0) {
-        disputedSet.add(jNum);
-        allMatches.push(...includedInRound);
+      if (roundMatches.length > 0) {
+        if (roundMatches.some((m: any) => m._isPastOrPlayed)) {
+          disputedSet.add(jNum);
+        }
+        allMatches.push(...roundMatches);
       }
     }
-
-    if (allMatches.length === 0 && calendar.rounds[0]?.equipos?.length > 0) {
-      const r0 = calendar.rounds[0];
-      const jNum = parseInt(r0.codjornada, 10) || 1;
-      disputedSet.add(jNum);
-      allMatches = r0.equipos
-        .filter(
-          (p: any) =>
-            !isDummyRffmTeam(p.codigo_equipo_local, p.equipo_local) &&
-            !isDummyRffmTeam(p.codigo_equipo_visitante, p.equipo_visitante)
-        )
-        .map((p: any) => ({
-          id: `acta-${p.codacta || `${jNum}-${p.codigo_equipo_local}-${p.codigo_equipo_visitante}`}`,
-          jornada: jNum,
-          fecha: p.fecha || '',
-          hora: p.hora || '',
-          campo: p.campo || '',
-          codigoCampo: p.codigo_campo || '',
-          arbitro: '',
-          local: p.equipo_local || '',
-          visitante: p.equipo_visitante || '',
-          codEquipoLocal: p.codigo_equipo_local || '',
-          codEquipoVisitante: p.codigo_equipo_visitante || '',
-          escudoLocal: prefixRffmImg(p.escudo_equipo_local),
-          escudoVisitante: prefixRffmImg(p.escudo_equipo_visitante),
-          golesLocal: p.goles_casa ?? '',
-          golesVisitante: p.goles_visitante ?? '',
-          codacta: p.codacta || '',
-          actaUrl: p.codacta ? `https://www.rffm.es/acta-partido/${p.codacta}` : '',
-          actaOficialUrl: p.codacta
-            ? `https://appweb.rffm.es/pnfg/NPcd/NFG_CmpActa1?cod_primaria=1000122&CodActa=${p.codacta}`
-            : '',
-          estado: '1',
-          disputado: false,
-        }));
-    }
   } else if (resultsPageData) {
-    let pastJornadaNumbers: number[] = [];
+    let allJornadaNumbers: number[] = [];
+    const jDateMap = new Map<number, string>();
     const list = resultsPageData?.listado_jornadas?.[0]?.jornadas || [];
     if (list.length > 0) {
       for (const jItem of list) {
-        const jDate = parseSpanishDate(jItem.fecha_jornada);
         const jCod = parseInt(jItem.codjornada, 10);
-        if (!isNaN(jCod) && ((jDate && jDate <= todayEnd) || jCod <= latestTargetJornada)) {
-          pastJornadaNumbers.push(jCod);
+        if (!isNaN(jCod) && jCod > 0) {
+          allJornadaNumbers.push(jCod);
+          if (jItem.fecha_jornada) {
+            jDateMap.set(jCod, String(jItem.fecha_jornada));
+          }
         }
       }
-      if (pastJornadaNumbers.length === 0 && list[0]?.codjornada) {
-        pastJornadaNumbers = [parseInt(list[0].codjornada, 10) || 1];
+      if (allJornadaNumbers.length === 0 && list[0]?.codjornada) {
+        allJornadaNumbers = [parseInt(list[0].codjornada, 10) || 1];
       }
     } else {
-      pastJornadaNumbers =
+      allJornadaNumbers =
         latestTargetJornada > 0 ? Array.from({ length: latestTargetJornada }, (_, i) => i + 1) : [1];
     }
 
     const fetchedBatches: any[] = [];
-    for (let i = 0; i < pastJornadaNumbers.length; i += 8) {
-      const slice = pastJornadaNumbers.slice(i, i + 8);
+    for (let i = 0; i < allJornadaNumbers.length; i += 8) {
+      const slice = allJornadaNumbers.slice(i, i + 8);
       const batch = await Promise.all(
         slice.map(async (jNum) => {
           const cachedPartidos = resultsByJornada.get(jNum);
@@ -624,13 +594,18 @@ export async function extractCalendarData(input: {
                 !isDummyRffmTeam(p.CodEquipo_visitante, p.Nombre_equipo_visitante)
             )
             .map((p: any) => {
-              const hasScore =
-                p.Goles_casa !== '' && p.Goles_casa !== null && p.Goles_casa !== undefined;
-              if (hasScore || p.codacta) disputedSet.add(jNum);
+              const hasScore = isValidScoreValue(p.Goles_casa) && isValidScoreValue(p.Goles_visitante);
+              const matchDate = parseSpanishDate(p.fecha) || parseSpanishDate(jDateMap.get(jNum));
+              const isPastOrPlayed =
+                hasScore ||
+                p.acta_cerrada === '1' ||
+                jNum <= latestTargetJornada ||
+                (matchDate !== null && matchDate <= todayEnd);
+              if (isPastOrPlayed) disputedSet.add(jNum);
               return {
                 id: `acta-${p.codacta || `${jNum}-${p.CodEquipo_local}-${p.CodEquipo_visitante}`}`,
                 jornada: jNum,
-                fecha: p.fecha || '',
+                fecha: p.fecha || jDateMap.get(jNum) || '',
                 hora: p.hora || '',
                 campo: p.campojuego || '',
                 codigoCampo: p.codigo_campo || '',
@@ -641,8 +616,8 @@ export async function extractCalendarData(input: {
                 codEquipoVisitante: p.CodEquipo_visitante || '',
                 escudoLocal: prefixRffmImg(p.url_img_local),
                 escudoVisitante: prefixRffmImg(p.url_img_visitante),
-                golesLocal: p.Goles_casa ?? '',
-                golesVisitante: p.Goles_visitante ?? '',
+                golesLocal: hasScore ? p.Goles_casa : '',
+                golesVisitante: hasScore ? p.Goles_visitante : '',
                 codacta: p.codacta || '',
                 actaUrl: p.codacta ? `https://www.rffm.es/acta-partido/${p.codacta}` : '',
                 actaOficialUrl: p.codacta
@@ -692,8 +667,25 @@ export async function extractCalendarData(input: {
     rivals = Array.from(seenTeams.values());
   }
 
-  const cleanMatches = allMatches.map(
-    ({ _include: _c, ...rest }) => rest
+  const dedupedMatchesMap = new Map<string, any>();
+  for (const m of allMatches) {
+    const { _isPastOrPlayed: _p, _include: _c, ...clean } = m;
+    const dedupKey = clean.codacta
+      ? `cod:${String(clean.codacta).trim()}`
+      : `j${clean.jornada}::${String(clean.codEquipoLocal || clean.local || '').trim().toUpperCase()}::${String(clean.codEquipoVisitante || clean.visitante || '').trim().toUpperCase()}`;
+    const existing = dedupedMatchesMap.get(dedupKey);
+    if (!existing) {
+      dedupedMatchesMap.set(dedupKey, clean);
+    } else {
+      const existingHasScore = isValidScoreValue(existing.golesLocal) && isValidScoreValue(existing.golesVisitante);
+      const nextHasScore = isValidScoreValue(clean.golesLocal) && isValidScoreValue(clean.golesVisitante);
+      if ((!existingHasScore && nextHasScore) || (!existing.disputado && clean.disputado)) {
+        dedupedMatchesMap.set(dedupKey, clean);
+      }
+    }
+  }
+  const cleanMatches = Array.from(dedupedMatchesMap.values()).sort(
+    (a, b) => (Number(a.jornada) || 0) - (Number(b.jornada) || 0)
   );
 
   const jornadasDisputadas = Array.from(disputedSet).sort((a, b) => a - b);
