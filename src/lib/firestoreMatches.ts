@@ -1014,6 +1014,25 @@ export function mergeTwoMatches(a: any, b: any): any {
         : prefRffmMeta
       : prefRffmMeta || fallRffmMeta || undefined;
 
+  const prefMinControl = prefStats.minutos_control;
+  const fallMinControl = fallStats.minutos_control;
+  const mergedMinControl =
+    prefMinControl || fallMinControl
+      ? {
+          ...(fallMinControl || {}),
+          ...(prefMinControl || {}),
+          manualMinutesEnteredAtMs:
+            Math.max(
+              Number(prefMinControl?.manualMinutesEnteredAtMs || 0),
+              Number(fallMinControl?.manualMinutesEnteredAtMs || 0)
+            ) || undefined,
+          resolutions: {
+            ...(fallMinControl?.resolutions || {}),
+            ...(prefMinControl?.resolutions || {}),
+          },
+        }
+      : undefined;
+
   return {
     ...fallback,
     ...preferred,
@@ -1049,6 +1068,7 @@ export function mergeTwoMatches(a: any, b: any): any {
       mensaje_motivacional: mergedMotivacional,
       feedback_post_partido: mergedFeedback,
       ...(mergedRffmMeta ? { rffm_meta: mergedRffmMeta } : {}),
+      ...(mergedMinControl ? { minutos_control: mergedMinControl } : {}),
     }),
   };
 }

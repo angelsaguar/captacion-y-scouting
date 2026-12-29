@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { CLUB_TEAMS } from '@/types';
 import { getCategoryMatchDuration, normalizeMatchMinutesForTeam, migrateAllStoredMatches } from '@/lib/matchDuration';
 import {
@@ -53,7 +53,11 @@ import {
   getPlayerActaStats, 
   ACTAS_DATA_UPDATED
 } from '@/lib/actasArbitrales';
-import { getTeamCompetitionConfig, COMPETITION_UPDATED_EVENT } from '@/lib/teamCompetitions';
+import {
+  getTeamCompetitionConfig,
+  hydrateCompetitionMatchesFromIndexedDb,
+  COMPETITION_UPDATED_EVENT,
+} from '@/lib/teamCompetitions';
 import { syncTeamWithFederationFull } from '@/lib/liveRivalStats';
 import {
   fetchTeamMatchesFromFirestore,
@@ -62,10 +66,33 @@ import {
   isFirebaseAuthReady,
   isMatchMarkedDeleted,
   mergeMatchRecords,
+  sanitizeFirestoreId,
   subscribeToTeamMatchesFromFirestore,
   upsertTeamMatchesToFirestore
 } from '@/lib/firestoreMatches';
 import { computeTeamTrainingAttendanceSummary } from '@/lib/trainingAttendance';
+import {
+  hydrateRffmPlayerStatsFromIndexedDb,
+  PLAYER_STATS_UPDATED_EVENT,
+} from '@/lib/rffmPlayerStatsStore';
+import {
+  buildPlayerMinutesMatrix,
+  exportMinutesMatrixToExcel,
+  resolveTeamPlayerStatsCacheForClubTeam,
+  type ClubMatchInput,
+  type ConflictResolutionChoice,
+  type JornadaMatrixColumn,
+  type MinutesConflictRecord,
+  type PlayerMinutesMatrixRow,
+  type RosterPlayerInput,
+} from '@/lib/playerMinutesMatrix';
+import PlayerMinutesMatrixSection, {
+  buildManualMatchStubForColumn,
+  type JornadaFilterMode,
+  type MatrixSortTarget,
+} from '@/components/estadisticas/PlayerMinutesMatrixSection';
+import PlayerMinutesEvolutionChart from '@/components/estadisticas/PlayerMinutesEvolutionChart';
+import MatchStatsModal from '@/components/partidos/MatchStatsModal';
 
 interface TeamPlayer {
   id: string;
@@ -198,6 +225,22 @@ export default function Estadisticas() {
   const [goalkeepersConceded, setGoalkeepersConceded] = useState<AggregatedPlayerStat[]>([]);
   const [masterPlayerStats, setMasterPlayerStats] = useState<AggregatedPlayerStat[]>([]);
 
+  // Per-jornada minutes matrix, evolution & manual modal states
+  const [rawPlayersList, setRawPlayersList] = useState<RosterPlayerInput[]>([]);
+  const [rawMatchesList, setRawMatchesList] = useState<ClubMatchInput[]>([]);
+  const [matrixTemporada, setMatrixTemporada] = useState<string>('TODAS');
+  const [matrixJornadaFilterMode, setMatrixJornadaFilterMode] = useState<JornadaFilterMode>('all');
+  const [matrixJornadaFrom, setMatrixJornadaFrom] = useState<number>(1);
+  const [matrixJornadaTo, setMatrixJornadaTo] = useState<number>(30);
+  const [matrixSpecificJornadaKey, setMatrixSpecificJornadaKey] = useState<string>('TODAS');
+  const [matrixPlayerSearch, setMatrixPlayerSearch] = useState<string>('');
+  const [matrixOnlyWithMinutes, setMatrixOnlyWithMinutes] = useState<boolean>(false);
+  const [matrixSortTarget, setMatrixSortTarget] = useState<MatrixSortTarget>({ type: 'total' });
+  const [matrixSortDirection, setMatrixSortDirection] = useState<'asc' | 'desc'>('desc');
+  const [evolutionSelectedIds, setEvolutionSelectedIds] = useState<string[]>([]);
+  const [editingStatsMatch, setEditingStatsMatch] = useState<ClubMatchInput | null>(null);
+  const [matrixRevision, setMatrixRevision] = useState<number>(0);
+
   // Table filter and sort states
   const [tableSearch, setTableSearch] = useState('');
   const [tablePositionFilter, setTablePositionFilter] = useState('TODAS');
@@ -258,6 +301,7 @@ export default function Estadisticas() {
     } catch {}
 
     setTotalPlayers(playersList.length);
+    setRawPlayersList(playersList);
 
     // Derive position distribution
     const positions: Record<string, number> = {};
@@ -286,6 +330,7 @@ export default function Estadisticas() {
         localStorage.setItem(matchesKey, JSON.stringify(matchesList));
       } catch {}
     }
+    setRawMatchesList(matchesList as ClubMatchInput[]);
     
     // Consider games that are Finalized or have any live/scoreboard/team stats recorded
     const gamesWithData = matchesList.filter(m => 
@@ -473,9 +518,25 @@ export default function Estadisticas() {
       }
     });
 
-    // Merge Official Referee Match Reports (Actas RFFM)
+    // Merge Official Referee Match Reports (Actas RFFM) + RFFM IndexedDB Player Stats via Single Source of Truth
     const teamActasDb = getTeamActasData(selectedTeam);
     const teamCompConfig = getTeamCompetitionConfig(selectedTeam);
+    const playerStatsCache = resolveTeamPlayerStatsCacheForClubTeam(selectedTeam, teamCompConfig);
+
+    const unifiedMatrix = buildPlayerMinutesMatrix({
+      teamName: selectedTeam,
+      playersList,
+      matchesList: matchesList as ClubMatchInput[],
+      competitionConfig: teamCompConfig,
+      playerStatsCache,
+      actasDb: teamActasDb,
+      temporadaFilter: 'TODAS',
+    });
+
+    if (unifiedMatrix.columns.length > gamesWithData.length) {
+      setFinishedMatchesCount(unifiedMatrix.columns.length);
+    }
+
     const matchedActaKeys = new Set<string>();
 
     Object.keys(accumulatedStats).forEach(key => {
@@ -486,7 +547,6 @@ export default function Estadisticas() {
         p.amarillas = Math.max(p.amarillas, actaStats.amarillas);
         p.rojas = Math.max(p.rojas, actaStats.rojas);
         p.goles = Math.max(p.goles, actaStats.goles);
-        p.minutos = Math.max(p.minutos, actaStats.minutos);
         p.partidosJugados = Math.max(p.partidosJugados, actaStats.convocatorias);
         p.titularidades = Math.max(p.titularidades, actaStats.titularidades);
         p.estaSancionado = actaStats.estaSancionado;
@@ -496,65 +556,67 @@ export default function Estadisticas() {
       }
     });
 
-    // Include players from official RFFM actas even if local roster is empty/incomplete
-    Object.values(teamActasDb.playersSummary || {}).forEach((ap) => {
-      if (matchedActaKeys.has(ap.nombreCompleto)) return;
-      const parts = (ap.nombreCompleto || '').split(',');
-      const apellidos = parts.length > 1 ? parts[0].trim() : '';
-      const nombre = parts.length > 1 ? parts[1].trim() : (ap.nombreCorto || ap.nombreCompleto);
-      const actaKey = `acta-${ap.dorsal || ap.nombreCompleto}`;
-      accumulatedStats[actaKey] = {
-        id: actaKey,
-        nombre,
-        apellidos,
-        dorsal: ap.dorsal || '',
-        posicion: 'Campo',
-        partidosJugados: ap.convocatorias || 0,
-        titularidades: ap.titularidades || 0,
-        minutos: ap.minutos || 0,
-        goles: ap.goles || 0,
-        asistencias: 0,
-        goles_encajados: 0,
-        recuperaciones: 0,
-        perdidas: 0,
-        balanceBalon: 0,
-        amarillas: ap.amarillas || 0,
-        rojas: ap.rojas || 0,
-        corners_favor: 0,
-        corners_contra: 0,
-        faltas_favor: 0,
-        faltas_contra: 0,
-        estaSancionado: ap.estaSancionado,
-        partidosSancion: ap.partidosSancion,
-        motivoSancion: ap.motivoSancion,
-        esApercibido: ap.esApercibido
-      };
+    // Align master stats with unified single-source matrix rows (guarantees sum(jornadas) === total)
+    unifiedMatrix.rows.forEach((uRow) => {
+      const existing = accumulatedStats[uRow.playerId];
+      if (existing) {
+        existing.minutos = uRow.totalMinutos;
+        existing.partidosJugados = Math.max(existing.partidosJugados, uRow.partidosDisputados);
+        existing.titularidades = Math.max(existing.titularidades, uRow.titularidades);
+        existing.goles = Math.max(existing.goles, uRow.goles);
+        existing.amarillas = Math.max(existing.amarillas, uRow.amarillas);
+        existing.rojas = Math.max(existing.rojas, uRow.rojas);
+        if (uRow.estaSancionado !== undefined) existing.estaSancionado = uRow.estaSancionado;
+        if (uRow.partidosSancion !== undefined) existing.partidosSancion = uRow.partidosSancion;
+        if (uRow.motivoSancion !== undefined) existing.motivoSancion = uRow.motivoSancion;
+        if (uRow.esApercibido !== undefined) existing.esApercibido = uRow.esApercibido;
+      } else {
+        accumulatedStats[uRow.playerId] = {
+          id: uRow.playerId,
+          nombre: uRow.nombre,
+          apellidos: uRow.apellidos,
+          dorsal: uRow.dorsal,
+          posicion: uRow.posicion || 'Campo',
+          partidosJugados: uRow.partidosDisputados,
+          titularidades: uRow.titularidades,
+          minutos: uRow.totalMinutos,
+          goles: uRow.goles,
+          asistencias: uRow.asistencias,
+          goles_encajados: uRow.golesEncajados,
+          recuperaciones: uRow.recuperaciones,
+          perdidas: uRow.perdidas,
+          balanceBalon: uRow.recuperaciones - uRow.perdidas,
+          amarillas: uRow.amarillas,
+          rojas: uRow.rojas,
+          corners_favor: uRow.cornersFavor,
+          corners_contra: uRow.cornersContra,
+          faltas_favor: uRow.faltasFavor,
+          faltas_contra: uRow.faltasContra,
+          estaSancionado: uRow.estaSancionado,
+          partidosSancion: uRow.partidosSancion,
+          motivoSancion: uRow.motivoSancion,
+          esApercibido: uRow.esApercibido,
+        };
+      }
     });
 
     const accumulatedList = Object.values(accumulatedStats);
     setMasterPlayerStats(accumulatedList);
 
-    // Filter, sort and map for minutes played chart - includes full squad details
-    const minChartData = accumulatedList
-      .map(p => {
-        const cleanNombre = (p.nombre || '').trim();
-        const cleanApellidos = (p.apellidos || '').trim();
-        const dorsalPrefix = p.dorsal ? `#${p.dorsal} ` : '';
-        const shortName = cleanApellidos ? `${cleanNombre} ${cleanApellidos.charAt(0)}.` : cleanNombre;
-        const displayName = `${dorsalPrefix}${shortName || cleanNombre}`;
-        return {
-          id: p.id,
-          name: displayName,
-          nombre: cleanNombre,
-          apellidos: cleanApellidos,
-          fullName: `${cleanNombre} ${cleanApellidos}`.trim() || cleanNombre,
-          dorsal: p.dorsal || '',
-          posicion: p.posicion || 'Campo',
-          partidosJugados: p.partidosJugados,
-          titularidades: p.titularidades,
-          Minutos: p.minutos
-        };
-      })
+    // Filter, sort and map for minutes played chart using the EXACT same unified single source of truth
+    const minChartData = unifiedMatrix.rows
+      .map((uRow) => ({
+        id: uRow.playerId,
+        name: uRow.displayName,
+        nombre: uRow.nombre,
+        apellidos: uRow.apellidos,
+        fullName: uRow.fullName,
+        dorsal: uRow.dorsal,
+        posicion: uRow.posicion || 'Campo',
+        partidosJugados: uRow.partidosDisputados,
+        titularidades: uRow.titularidades,
+        Minutos: uRow.totalMinutos,
+      }))
       .sort((a, b) => b.Minutos - a.Minutos || (parseInt(a.dorsal) || 99) - (parseInt(b.dorsal) || 99));
     setPlayerMinutesData(minChartData);
 
@@ -673,12 +735,23 @@ export default function Estadisticas() {
       totalGames: effectiveGamesCount,
       matchParticipationRate: avgMatchParticipation
     });
+    setMatrixRevision(r => r + 1);
   };
 
   useEffect(() => {
     migrateAllStoredMatches();
     loadAllData();
     ensureScoutingPlayersHydrated().catch(() => []);
+    hydrateCompetitionMatchesFromIndexedDb()
+      .then((res) => {
+        if (res.hydratedCount > 0) loadAllData();
+      })
+      .catch(() => {});
+    hydrateRffmPlayerStatsFromIndexedDb()
+      .then((res) => {
+        if (res.hydratedCount > 0) loadAllData();
+      })
+      .catch(() => {});
 
     const syncCloudMatches = async () => {
       if (!isFirebaseAuthReady()) return;
@@ -740,6 +813,7 @@ export default function Estadisticas() {
     window.addEventListener(ACTAS_DATA_UPDATED, handleUpdate);
     window.addEventListener(COMPETITION_UPDATED_EVENT, handleUpdate);
     window.addEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleUpdate);
+    window.addEventListener(PLAYER_STATS_UPDATED_EVENT, handleUpdate);
     return () => {
       unsubLive();
       window.removeEventListener('storage', handleUpdate);
@@ -749,8 +823,270 @@ export default function Estadisticas() {
       window.removeEventListener(ACTAS_DATA_UPDATED, handleUpdate);
       window.removeEventListener(COMPETITION_UPDATED_EVENT, handleUpdate);
       window.removeEventListener(SCOUTING_PLAYERS_UPDATED_EVENT, handleUpdate);
+      window.removeEventListener(PLAYER_STATS_UPDATED_EVENT, handleUpdate);
     };
   }, [selectedTeam, actasVersion]);
+
+  // Reset team-scoped matrix filters cleanly when changing active team
+  useEffect(() => {
+    setMatrixTemporada('TODAS');
+    setMatrixJornadaFilterMode('all');
+    setMatrixSpecificJornadaKey('TODAS');
+    setMatrixPlayerSearch('');
+    setEvolutionSelectedIds([]);
+  }, [selectedTeam]);
+
+  const { allSeasonMatrix, filteredMatrix } = useMemo(() => {
+    const teamActasDb = getTeamActasData(selectedTeam);
+    const teamCompConfig = getTeamCompetitionConfig(selectedTeam);
+    const playerStatsCache = resolveTeamPlayerStatsCacheForClubTeam(selectedTeam, teamCompConfig);
+
+    const baseMatrix = buildPlayerMinutesMatrix({
+      teamName: selectedTeam,
+      playersList: rawPlayersList,
+      matchesList: rawMatchesList,
+      competitionConfig: teamCompConfig,
+      playerStatsCache,
+      actasDb: teamActasDb,
+      temporadaFilter: matrixTemporada,
+    });
+
+    let activeMatrix = baseMatrix;
+    if (matrixJornadaFilterMode === 'last5' && baseMatrix.columns.length > 5) {
+      const total = baseMatrix.columns.length;
+      activeMatrix = buildPlayerMinutesMatrix({
+        teamName: selectedTeam,
+        playersList: rawPlayersList,
+        matchesList: rawMatchesList,
+        competitionConfig: teamCompConfig,
+        playerStatsCache,
+        actasDb: teamActasDb,
+        temporadaFilter: matrixTemporada,
+        jornadaRange: { from: total - 4, to: total },
+      });
+    } else if (matrixJornadaFilterMode === 'range') {
+      activeMatrix = buildPlayerMinutesMatrix({
+        teamName: selectedTeam,
+        playersList: rawPlayersList,
+        matchesList: rawMatchesList,
+        competitionConfig: teamCompConfig,
+        playerStatsCache,
+        actasDb: teamActasDb,
+        temporadaFilter: matrixTemporada,
+        jornadaRange: { from: matrixJornadaFrom, to: matrixJornadaTo },
+      });
+    } else if (
+      matrixJornadaFilterMode === 'single' &&
+      matrixSpecificJornadaKey &&
+      matrixSpecificJornadaKey !== 'TODAS'
+    ) {
+      activeMatrix = buildPlayerMinutesMatrix({
+        teamName: selectedTeam,
+        playersList: rawPlayersList,
+        matchesList: rawMatchesList,
+        competitionConfig: teamCompConfig,
+        playerStatsCache,
+        actasDb: teamActasDb,
+        temporadaFilter: matrixTemporada,
+        specificJornadaKey: matrixSpecificJornadaKey,
+      });
+    }
+
+    return {
+      allSeasonMatrix: baseMatrix,
+      filteredMatrix: activeMatrix,
+    };
+  }, [
+    selectedTeam,
+    rawPlayersList,
+    rawMatchesList,
+    matrixTemporada,
+    matrixJornadaFilterMode,
+    matrixJornadaFrom,
+    matrixJornadaTo,
+    matrixSpecificJornadaKey,
+    actasVersion,
+    finishedMatchesCount,
+    matrixRevision,
+  ]);
+
+  const handleToggleMatrixSort = (target: MatrixSortTarget) => {
+    const isSame =
+      target.type === matrixSortTarget.type &&
+      (target.type !== 'jornada' ||
+        (matrixSortTarget.type === 'jornada' &&
+          target.matchKey === matrixSortTarget.matchKey));
+
+    if (isSame) {
+      setMatrixSortDirection((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setMatrixSortTarget(target);
+      setMatrixSortDirection(target.type === 'name' ? 'asc' : 'desc');
+    }
+  };
+
+  const persistUpdatedMatchToTeamStore = async (stampedMatch: ClubMatchInput) => {
+    const matchesKey = `team_matches_${selectedTeam}`;
+    const targetId = sanitizeFirestoreId(stampedMatch.id);
+    const savedRaw = localStorage.getItem(matchesKey);
+    const currentList: ClubMatchInput[] = savedRaw ? JSON.parse(savedRaw) : [...rawMatchesList];
+    const exists = currentList.some(
+      (m) => sanitizeFirestoreId(m.id) === targetId || m.id === stampedMatch.id
+    );
+    const nextList = exists
+      ? currentList.map((m) =>
+          sanitizeFirestoreId(m.id) === targetId || m.id === stampedMatch.id ? stampedMatch : m
+        )
+      : [stampedMatch, ...currentList];
+
+    try {
+      localStorage.setItem(matchesKey, JSON.stringify(nextList));
+    } catch {}
+    setRawMatchesList(nextList);
+    window.dispatchEvent(new CustomEvent('lapoveda_matches_updated', { detail: { team: selectedTeam, match: stampedMatch } }));
+    loadAllData();
+
+    if (isFirebaseAuthReady()) {
+      upsertTeamMatchesToFirestore([stampedMatch], selectedTeam).catch((err) => {
+        console.warn('Could not sync match stats to Firestore:', err);
+      });
+    }
+  };
+
+  const handleSaveManualStatsFromEstadisticas = async (updatedMatch: any) => {
+    const targetId = sanitizeFirestoreId(updatedMatch.id);
+    const stampedMatch: ClubMatchInput = {
+      ...updatedMatch,
+      id: targetId,
+      team: updatedMatch.team || selectedTeam,
+      _updatedAtMs: Date.now(),
+    };
+    await persistUpdatedMatchToTeamStore(stampedMatch);
+  };
+
+  const handleResolveConflictChoice = async (
+    conflict: MinutesConflictRecord,
+    choice: ConflictResolutionChoice
+  ) => {
+    const col = allSeasonMatrix.columns.find((c) => c.matchKey === conflict.matchKey);
+    const targetMatch = col?.clubMatch;
+    if (!targetMatch) return;
+
+    const prevControl = targetMatch.estadisticas?.minutos_control || {};
+    const prevStatsArr = Array.isArray(targetMatch.estadisticas?.jugadoras_stats)
+      ? [...targetMatch.estadisticas!.jugadoras_stats!]
+      : [];
+
+    const nextStatsArr =
+      choice === 'use_rffm'
+        ? prevStatsArr.map((st) =>
+            st?.playerId === conflict.playerId ? { ...st, minutos: conflict.rffmMinutes } : st
+          )
+        : prevStatsArr;
+
+    const stampedMatch: ClubMatchInput = {
+      ...targetMatch,
+      _updatedAtMs: Date.now(),
+      estadisticas: {
+        ...(targetMatch.estadisticas || {}),
+        jugadoras_stats: nextStatsArr,
+        minutos_control: {
+          ...prevControl,
+          resolutions: {
+            ...(prevControl.resolutions || {}),
+            [conflict.playerId]: {
+              choice,
+              rffmMinutesAtResolution: conflict.rffmMinutes,
+              manualMinutesAtResolution: conflict.manualMinutes,
+              updatedAtMs: Date.now(),
+            },
+          },
+        },
+      },
+    };
+
+    await persistUpdatedMatchToTeamStore(stampedMatch);
+    toast.success(
+      choice === 'keep_manual'
+        ? `Mantenidos ${conflict.manualMinutes}' manuales para ${conflict.playerName}.`
+        : `Aplicados ${conflict.rffmMinutes}' de la RFFM para ${conflict.playerName}.`
+    );
+  };
+
+  const handleResolveAllConflictsChoice = async (
+    conflicts: MinutesConflictRecord[],
+    choice: ConflictResolutionChoice
+  ) => {
+    const byMatchKey = new Map<string, MinutesConflictRecord[]>();
+    conflicts.forEach((c) => {
+      const list = byMatchKey.get(c.matchKey) || [];
+      list.push(c);
+      byMatchKey.set(c.matchKey, list);
+    });
+
+    for (const [mKey, list] of byMatchKey.entries()) {
+      const col = allSeasonMatrix.columns.find((c) => c.matchKey === mKey);
+      const targetMatch = col?.clubMatch;
+      if (!targetMatch) continue;
+
+      const prevControl = targetMatch.estadisticas?.minutos_control || {};
+      const nextResolutions = { ...(prevControl.resolutions || {}) };
+      let nextStatsArr = Array.isArray(targetMatch.estadisticas?.jugadoras_stats)
+        ? [...targetMatch.estadisticas!.jugadoras_stats!]
+        : [];
+
+      list.forEach((conflict) => {
+        nextResolutions[conflict.playerId] = {
+          choice,
+          rffmMinutesAtResolution: conflict.rffmMinutes,
+          manualMinutesAtResolution: conflict.manualMinutes,
+          updatedAtMs: Date.now(),
+        };
+        if (choice === 'use_rffm') {
+          nextStatsArr = nextStatsArr.map((st) =>
+            st?.playerId === conflict.playerId ? { ...st, minutos: conflict.rffmMinutes } : st
+          );
+        }
+      });
+
+      await persistUpdatedMatchToTeamStore({
+        ...targetMatch,
+        _updatedAtMs: Date.now(),
+        estadisticas: {
+          ...(targetMatch.estadisticas || {}),
+          jugadoras_stats: nextStatsArr,
+          minutos_control: {
+            ...prevControl,
+            resolutions: nextResolutions,
+          },
+        },
+      });
+    }
+
+    toast.success(
+      choice === 'keep_manual'
+        ? 'Se han mantenido todos los registros manuales.'
+        : 'Se han aplicado los minutos oficiales RFFM en los conflictos revisados.'
+    );
+  };
+
+  const handleExportMinutesExcel = (
+    filteredRows: PlayerMinutesMatrixRow[],
+    visibleCols: JornadaMatrixColumn[]
+  ) => {
+    try {
+      const file = exportMinutesMatrixToExcel({
+        teamName: selectedTeam,
+        temporada: matrixTemporada,
+        rows: filteredRows,
+        columns: visibleCols,
+      });
+      toast.success(`Excel exportado: ${file}`);
+    } catch (err) {
+      console.error('Error exportando Excel de minutos:', err);
+      toast.error('No se pudo generar el archivo Excel.');
+    }
+  };
 
   // Export table to CSV
   const handleExportCSV = () => {
@@ -1256,6 +1592,52 @@ export default function Estadisticas() {
               );
             })()}
           </div>
+
+          {/* NUEVA SECCIÓN: Desglose de Minutos Jugados por Jornada (Matriz + Filtros + Excel) */}
+          <PlayerMinutesMatrixSection
+            matrix={filteredMatrix}
+            selectedTeam={selectedTeam}
+            onChangeTeam={setSelectedTeam}
+            selectedTemporada={matrixTemporada}
+            onChangeTemporada={setMatrixTemporada}
+            jornadaFilterMode={matrixJornadaFilterMode}
+            onChangeJornadaFilterMode={(mode) => {
+              setMatrixJornadaFilterMode(mode);
+              if (mode === 'range' && allSeasonMatrix.columns.length > 0) {
+                setMatrixJornadaFrom(1);
+                setMatrixJornadaTo(allSeasonMatrix.columns.length);
+              }
+            }}
+            jornadaFrom={matrixJornadaFrom}
+            onChangeJornadaFrom={setMatrixJornadaFrom}
+            jornadaTo={matrixJornadaTo}
+            onChangeJornadaTo={setMatrixJornadaTo}
+            specificJornadaKey={matrixSpecificJornadaKey}
+            onChangeSpecificJornadaKey={setMatrixSpecificJornadaKey}
+            allAvailableColumns={allSeasonMatrix.columns}
+            playerSearch={matrixPlayerSearch}
+            onChangePlayerSearch={setMatrixPlayerSearch}
+            onlyWithMinutes={matrixOnlyWithMinutes}
+            onChangeOnlyWithMinutes={setMatrixOnlyWithMinutes}
+            sortTarget={matrixSortTarget}
+            sortDirection={matrixSortDirection}
+            onToggleSort={handleToggleMatrixSort}
+            onExportExcel={handleExportMinutesExcel}
+            onOpenManualStats={(col) =>
+              setEditingStatsMatch(buildManualMatchStubForColumn(col, selectedTeam))
+            }
+            onResolveConflict={handleResolveConflictChoice}
+            onResolveAllConflicts={handleResolveAllConflictsChoice}
+          />
+
+          {/* TERCER GRÁFICO COMPLEMENTARIO: Evolución de Minutos por Jornada */}
+          <PlayerMinutesEvolutionChart
+            columns={filteredMatrix.columns}
+            rows={filteredMatrix.rows}
+            matchDurationMinutes={filteredMatrix.matchDurationMinutes}
+            selectedPlayerIds={evolutionSelectedIds}
+            onChangeSelectedPlayerIds={setEvolutionSelectedIds}
+          />
 
           {/* Grid de 2 columnas para el resto de métricas y rankings */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -2167,6 +2549,18 @@ export default function Estadisticas() {
           </div>
         );
       })()}
+
+      {/* Reutilización exacta del modal manual de INFANTIL B para categorías sin minutos automáticos RFFM */}
+      {editingStatsMatch && (
+        <MatchStatsModal
+          isOpen={!!editingStatsMatch}
+          match={editingStatsMatch}
+          teamName={selectedTeam}
+          allPlayers={rawPlayersList}
+          onClose={() => setEditingStatsMatch(null)}
+          onSaveMatch={handleSaveManualStatsFromEstadisticas}
+        />
+      )}
 
     </div>
   );

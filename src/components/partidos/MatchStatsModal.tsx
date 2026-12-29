@@ -1721,6 +1721,10 @@ export default function MatchStatsModal({
         cambios: substitutions,
         totales_equipo: teamTotals,
         has_live_stats: hasScoreOrStats,
+        minutos_control: {
+          ...(match.estadisticas?.minutos_control || {}),
+          manualMinutesEnteredAtMs: Date.now(),
+        },
         cronometro: {
           seconds: chronoSeconds,
           phase: chronoPhase,
