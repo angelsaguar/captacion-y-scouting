@@ -1456,7 +1456,7 @@ export default function TeamMonthlyCalendar({ selectedTeam }: TeamMonthlyCalenda
   // Generate WhatsApp summary text for current month's events
   const generateWhatsAppSummary = () => {
     const monthName = MONTH_NAMES[currentMonth].toUpperCase();
-    let text = `📅 *FUNDACIÓN AFE - CALENDARIO DE ${monthName} ${currentYear}*\n`;
+    let text = `📅 *GESTIÓN GLOBAL DE EQUIPO - CALENDARIO DE ${monthName} ${currentYear}*\n`;
     text += `⚽ *Equipo:* ${selectedTeam}\n`;
     text += `🏆 *Temporada:* ${seasonLabel}\n`;
     text += `------------------------------------\n\n`;
@@ -1734,17 +1734,17 @@ export default function TeamMonthlyCalendar({ selectedTeam }: TeamMonthlyCalenda
           <div className="flex flex-col items-center text-center space-y-3 pb-4 border-b-2 border-blue-900/60 relative">
             
             {/* Crest Logo Badge */}
-            <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-full bg-[#0a1738] border-2 border-blue-400/50 p-2.5 shadow-xl flex items-center justify-center relative shadow-blue-500/20 group">
+            <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-full bg-[#041e42] border-2 border-cyan-400/50 p-2.5 shadow-xl flex items-center justify-center relative shadow-cyan-500/20 group">
               <UDLaPovedaLogo className="w-full h-full object-contain" />
-              <div className="absolute inset-0 rounded-full border border-blue-400/20 animate-pulse pointer-events-none" />
+              <div className="absolute inset-0 rounded-full border border-cyan-400/20 animate-pulse pointer-events-none" />
             </div>
 
             {/* Club & Category Titles */}
             <div>
               <h2 className="text-3xl sm:text-4xl font-black italic tracking-wider text-white uppercase drop-shadow-md">
-                FUNDACIÓN AFE
+                GESTIÓN GLOBAL DE EQUIPO
               </h2>
-              <p className="text-xs sm:text-sm font-black text-blue-400 uppercase tracking-widest mt-1">
+              <p className="text-xs sm:text-sm font-black text-cyan-400 uppercase tracking-widest mt-1">
                 {selectedTeam} • CALENDARIO MENSUAL DE ACTIVIDAD
               </p>
             </div>

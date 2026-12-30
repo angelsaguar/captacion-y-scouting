@@ -1,6 +1,6 @@
 {
   "name": "Remix Captacion y Scouting",
-  "description": "Plataforma oficial de scouting y captación de futbolistas para FUNDACION. AFE. Camiseta Blanca, Pantalón Verde, Medias Verdes.",
+  "description": "Plataforma oficial de scouting, captación y gestión global de equipo. Colores corporativos Azul Marino, Blanco y Azul Turquesa.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

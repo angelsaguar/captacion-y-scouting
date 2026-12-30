@@ -2577,13 +2577,13 @@ function FUTPlayerCard({ player, stats }: { player: TeamPlayer; stats: any }) {
         </div>
 
         {/* Mid Horizontal Ribbon */}
-        <div className="mx-2 mt-2 bg-gradient-to-r from-emerald-600/30 via-slate-950/90 to-emerald-600/30 border-y border-emerald-500/20 py-1 flex items-center justify-center gap-2 z-10 rounded-md">
+        <div className="mx-2 mt-2 bg-gradient-to-r from-[#041e42]/80 via-[#071738]/95 to-cyan-600/30 border-y border-cyan-400/30 py-1 flex items-center justify-center gap-2 z-10 rounded-md">
           <div className="flex items-center gap-1">
-            <span className="w-2 h-2 rounded-full bg-white border border-emerald-600 inline-block shadow-xs" title="Camiseta Blanca" />
-            <span className="w-2 h-2 rounded-full bg-emerald-600 inline-block shadow-xs" title="Pantalón Verde" />
-            <span className="w-2 h-2 rounded-full bg-emerald-600 inline-block shadow-xs" title="Medias Verdes" />
+            <span className="w-2 h-2 rounded-full bg-[#041e42] border border-white/70 inline-block shadow-xs" title="Azul Marino" />
+            <span className="w-2 h-2 rounded-full bg-white inline-block shadow-xs" title="Blanco" />
+            <span className="w-2 h-2 rounded-full bg-[#00B4D8] inline-block shadow-xs" title="Azul Turquesa" />
           </div>
-          <span className="text-[8px] font-black uppercase tracking-wider text-emerald-400">FUNDACION. AFE</span>
+          <span className="text-[7.5px] font-black uppercase tracking-wider text-cyan-300">GESTIÓN GLOBAL DE EQUIPO</span>
           <span className="text-white/30 text-[8px]">•</span>
           <span className="text-[8px] font-extrabold uppercase text-white tracking-wider">
             {player.anio_nacimiento ? `${2026 - parseInt(player.anio_nacimiento as any)} AÑOS` : '15 AÑOS'}

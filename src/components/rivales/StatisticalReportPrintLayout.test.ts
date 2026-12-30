@@ -52,7 +52,7 @@ function createMockEventWindow(behavior: 'normal' | 'blocked' | 'throws') {
   };
 }
 
-function createMockDoc(initialTitle = 'FUNDACION. AFE - Captación y Scouting') {
+function createMockDoc(initialTitle = 'Gestión global de equipo - Captación y Scouting') {
   const attrs = new Map<string, string>();
   const docObj = {
     title: initialTitle,
@@ -73,7 +73,7 @@ function createMockDoc(initialTitle = 'FUNDACION. AFE - Captación y Scouting') 
 
 test('executeStatisticalReportPrint invokes print synchronously, updates document.title for Chrome print, and restores on afterprint', () => {
   const mockWin = createMockEventWindow('normal');
-  const mockDoc = createMockDoc('FUNDACION. AFE - Captación y Scouting');
+  const mockDoc = createMockDoc('Gestión global de equipo - Captación y Scouting');
   const events: string[] = [];
   let titleDuringPrint = '';
 
@@ -112,12 +112,12 @@ test('executeStatisticalReportPrint invokes print synchronously, updates documen
   mockWin.dispatch('afterprint');
   assert.deepEqual(events, ['enter', 'exit']);
   assert.equal(mockDoc.attrs.has('data-stat-report-printing'), false);
-  assert.equal(mockDoc.doc.title, 'FUNDACION. AFE - Captación y Scouting');
+  assert.equal(mockDoc.doc.title, 'Gestión global de equipo - Captación y Scouting');
 });
 
 test('executeStatisticalReportPrint detects silent iframe sandbox block (no beforeprint), restores UI & title, and notifies onBlocked', async () => {
   const mockWin = createMockEventWindow('blocked');
-  const mockDoc = createMockDoc('FUNDACION. AFE - Captación y Scouting');
+  const mockDoc = createMockDoc('Gestión global de equipo - Captación y Scouting');
   const events: string[] = [];
 
   const result = executeStatisticalReportPrint({
@@ -136,5 +136,5 @@ test('executeStatisticalReportPrint detects silent iframe sandbox block (no befo
   await new Promise((r) => setTimeout(r, 40));
   assert.deepEqual(events, ['enter', 'exit', 'blocked']);
   assert.equal(mockDoc.attrs.has('data-stat-report-printing'), false);
-  assert.equal(mockDoc.doc.title, 'FUNDACION. AFE - Captación y Scouting');
+  assert.equal(mockDoc.doc.title, 'Gestión global de equipo - Captación y Scouting');
 });

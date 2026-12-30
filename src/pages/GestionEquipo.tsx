@@ -238,9 +238,9 @@ export default function GestionEquipo() {
             </h2>
           </div>
 
-          <div className="flex items-center gap-1.5 text-xs text-slate-400 font-bold bg-slate-900/60 border border-slate-900 px-3 py-1.5 rounded-xl">
-            <LayoutGrid className="w-4 h-4 text-slate-500" />
-            <span>Club</span>
+          <div className="flex items-center gap-1.5 text-xs text-cyan-300 font-bold bg-[#071738] border border-[#153466] px-3 py-1.5 rounded-xl">
+            <LayoutGrid className="w-4 h-4 text-cyan-400" />
+            <span>Gestión global de equipo</span>
           </div>
         </div>
       ) : (
@@ -248,8 +248,8 @@ export default function GestionEquipo() {
           <h1 className="text-2xl md:text-3xl font-black text-white uppercase tracking-tight">
             Gestión del Equipo
           </h1>
-          <p className="text-xs text-slate-400 font-medium">
-            Administración completa de jugadoras, convocatorias, asistencias, tácticas y control médico del Club.
+          <p className="text-xs text-slate-300/80 font-medium">
+            Administración completa de jugadoras, convocatorias, asistencias, tácticas y control médico de Gestión global de equipo.
           </p>
         </div>
       )}
@@ -269,7 +269,7 @@ export default function GestionEquipo() {
               <div
                 key={mod.key}
                 onClick={() => setActiveModule(mod.key)}
-                className={`group bg-slate-900/20 hover:bg-slate-900/40 border border-slate-900/80 hover:border-slate-800 rounded-3xl p-6 flex flex-col justify-between cursor-pointer transition-all gap-8 relative overflow-hidden`}
+                className="group bg-[#071738]/75 hover:bg-[#091f48] border border-[#153466] hover:border-cyan-400/50 rounded-3xl p-6 flex flex-col justify-between cursor-pointer transition-all gap-8 relative overflow-hidden shadow-lg"
               >
                 {/* Glow Overlay Effect */}
                 <div className="absolute inset-0 bg-radial-gradient from-transparent to-black/20 pointer-events-none" />
@@ -281,19 +281,19 @@ export default function GestionEquipo() {
                   </div>
 
                   <div className="space-y-1">
-                    <h3 className="font-extrabold text-white text-lg tracking-tight group-hover:text-blue-400 transition-colors">
+                    <h3 className="font-extrabold text-white text-lg tracking-tight group-hover:text-cyan-300 transition-colors">
                       {mod.title}
                     </h3>
-                    <p className="text-[10px] text-slate-500 font-black tracking-widest uppercase">
+                    <p className="text-[10px] text-slate-400 font-black tracking-widest uppercase">
                       {mod.subtext}
                     </p>
                   </div>
                 </div>
 
                 {/* Footer details decorator */}
-                <div className="border-t border-slate-950/40 pt-4 flex items-center justify-between text-[11px] text-slate-500 font-bold uppercase tracking-wider">
+                <div className="border-t border-[#143366]/70 pt-4 flex items-center justify-between text-[11px] text-slate-400 font-bold uppercase tracking-wider">
                   <span>Acceder</span>
-                  <span className="group-hover:translate-x-1.5 transition-transform duration-300 text-blue-500">→</span>
+                  <span className="group-hover:translate-x-1.5 transition-transform duration-300 text-cyan-400">→</span>
                 </div>
               </div>
             );

@@ -44,6 +44,7 @@ import {
   upsertMatchPlansToFirestore,
 } from '@/lib/firestoreMatches';
 import { toast } from 'sonner';
+import UDLaPovedaLogo from '@/components/layout/UDLaPovedaLogo';
 
 import { TeamCompetitionConfig } from '@/types/competitions';
 import {
@@ -801,8 +802,8 @@ ${selectedScenarioId !== 'custom'
           
           {/* Our Team Score */}
           <div className="flex items-center gap-3 w-full sm:w-auto justify-start">
-            <div className="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-500/30 flex items-center justify-center text-blue-400 font-black">
-              AFE
+            <div className="w-10 h-10 rounded-xl bg-[#041e42] border border-cyan-400/35 flex items-center justify-center p-1 shrink-0">
+              <UDLaPovedaLogo className="w-full h-full" />
             </div>
             <div>
               <span className="text-[10px] font-bold text-emerald-400 uppercase">{ourDisplayName}</span>
@@ -1205,7 +1206,7 @@ ${selectedScenarioId !== 'custom'
               <div className="absolute top-1/2 left-1/2 w-28 h-28 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white/30" />
               <div className="absolute top-1/2 left-1/2 w-1.5 h-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/50" />
 
-              {/* Bottom Penalty Area (AFE Goal) */}
+              {/* Bottom Penalty Area (Our Goal) */}
               <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-48 h-24 border-t-2 border-l-2 border-r-2 border-white/30" />
               <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-24 h-10 border-t-2 border-l-2 border-r-2 border-white/30" />
               <div className="absolute bottom-18 left-1/2 -translate-x-1/2 w-1.5 h-1.5 rounded-full bg-white/50" />
@@ -1242,7 +1243,7 @@ ${selectedScenarioId !== 'custom'
               </div>
             ))}
 
-            {/* Our Team Tokens (Fundación AFE 'B' blue tokens) */}
+            {/* Our Team Tokens (Gestión global de equipo navy/cyan tokens) */}
             {playerTokens.map((p) => {
               const isSelected = selectedPlayer?.id === p.id;
               return (

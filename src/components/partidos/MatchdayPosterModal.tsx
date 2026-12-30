@@ -78,15 +78,15 @@ interface MatchdayPosterModalProps {
 export type PosterTheme =
   | 'convocatoria_modern' // Modelo de Convocatoria Oficial Moderno (fondo azul noche, duelo de equipos, logística detallada, jugadoras y lema oficial)
   | 'vintage_60s'      // Authentic 1960s letterpress Spanish football match poster (woodblock type, aged paper & vintage player)
-  | 'poveda_captacion' // Flagship: Official FUNDACION. AFE poster with green paint splatters, dynamic player & brush ribbons
+  | 'poveda_captacion' // Flagship: Official Gestión global de equipo poster with navy/cyan paint splatters, dynamic player & brush ribbons
   | 'stadium_night'    // Authentic Matchday stadium under bright floodlights
-  | 'poveda_brush'     // Dynamic club poster with emerald green paint splatters and value badges
+  | 'poveda_brush'     // Dynamic club poster with turquoise & navy paint splatters and value badges
   | 'editorial_press'; // Clean, high-impact federated sports split poster
 
 export type PosterBgColor = 
   | 'papel_60s'        // Authentic 1960s aged cream paper with carmine & navy letterpress ink (#fbf5e8 -> #f5eedc)
   | 'sepia_vintage'    // Vintage duotone sepia halftone print (#eadecc -> #d6c4a8)
-  | 'azul_poveda'      // Corporate Verde & Blanco AFE
+  | 'azul_poveda'      // Corporate Azul Marino, Blanco & Turquesa (Fitness Pro)
   | 'noche_estadio'    // Pitch Black & Midnight Blue (#020617 -> #091a38)
   | 'blanco_limpio'    // Clean White & Sky Blue brush (#f8fafc -> #ffffff)
   | 'oro_champions'    // Champions Gold & Deep Navy (#120e03 -> #04102c)
@@ -96,8 +96,8 @@ export type PosterBgColor =
   | 'cian_electrico';  // Electric Cyan & Cobalt (#021a36 -> #044372)
 
 export type CharacterMode =
-  | 'retro_player_60s' // Authentic 1960s vintage football player with classic laced leather ball and white/green kit
-  | 'captacion_player' // Exact dynamic youth player in FUNDACION. AFE white/green kit with paint splatters
+  | 'retro_player_60s' // Authentic 1960s vintage football player with classic laced leather ball and navy/white/cyan kit
+  | 'captacion_player' // Exact dynamic youth player in Gestión global de equipo navy/white/turquoise kit with paint splatters
   | 'celebration_hero' // Arms open in celebration, high emotion
   | 'captain_portrait' // Intense captain close-up portrait with armband
   | 'female_brush'     // Dynamic female player in motion with ball
@@ -185,12 +185,12 @@ export default function MatchdayPosterModal({
   const [topHeadline, setTopHeadline] = useState<string>('¡GRAN ENCUENTRO DE FÚTBOL!');
   const [ribbonLine1, setRibbonLine1] = useState<string>('CAMPEONATO OFICIAL DE LIGA');
   const [ribbonLine2, setRibbonLine2] = useState<string>('FEDERACIÓN REGIONAL • JORNADA OFICIAL');
-  const [impactLine1, setImpactLine1] = useState<string>('FUNDACION. AFE');
+  const [impactLine1, setImpactLine1] = useState<string>('GESTIÓN GLOBAL DE EQUIPO');
   const [impactLine2, setImpactLine2] = useState<string>('CONTRA RIVAL');
   const [bodyMessage, setBodyMessage] = useState<string>('EMOCIONANTE DISPUTA DE LOS DOS PUNTOS EN JUEGO. ¡ACUDE A ANIMAR AL EQUIPO!');
   const [actionBannerText, setActionBannerText] = useState<string>('¡ENTRADA GENERAL LIBRE!');
   const [iconBarMode, setIconBarMode] = useState<'partido' | 'valores'>('partido');
-  const [sloganLine1, setSloganLine1] = useState<string>('CAMPO DE DEPORTES "FUNDACION. AFE"');
+  const [sloganLine1, setSloganLine1] = useState<string>('CAMPO DE DEPORTES "GESTIÓN GLOBAL DE EQUIPO"');
   const [sloganLine2, setSloganLine2] = useState<string>('SE RUEGA LA MAYOR PUNTUALIDAD AL RESPETABLE PÚBLICO');
   const [contactEmail, setContactEmail] = useState<string>('COLEGIO OFICIAL DE ÁRBITROS');
   const [contactPhone, setContactPhone] = useState<string>('PRECIOS POPULARES');
@@ -199,7 +199,7 @@ export default function MatchdayPosterModal({
   const [mainHeadline, setMainHeadline] = useState<string>('DÍA DE PARTIDO');
   const [subHeadline, setSubHeadline] = useState<string>('TU EQUIPO. NUESTRA PASIÓN.');
   const [grandstandCallout, setGrandstandCallout] = useState<string>('¡TE ESPERAMOS EN LA GRADA! FORMA PARTE DE ALGO GRANDE');
-  const [mottoScript, setMottoScript] = useState<string>('ENTRENA. LUCHA. SUPÉRATE. VIVE FUNDACION. AFE.');
+  const [mottoScript, setMottoScript] = useState<string>('ENTRENA. LUCHA. SUPÉRATE. VIVE GESTIÓN GLOBAL DE EQUIPO.');
   const [isExporting, setIsExporting] = useState(false);
 
   // Initialize selected player
@@ -257,7 +257,7 @@ export default function MatchdayPosterModal({
   const ourClubLabel =
     isRffmOfficial && rffmMeta?.ourRffmTeamName
       ? String(rffmMeta.ourRffmTeamName).toUpperCase()
-      : 'FUNDACION. AFE';
+      : 'GESTIÓN GLOBAL DE EQUIPO';
   const hasHora = Boolean(String(activeMatch.hora || '').trim());
   const matchHora = hasHora ? String(activeMatch.hora).trim() : 'POR DEFINIR';
   const matchHoraLabel = hasHora ? `${matchHora} H` : 'POR DEFINIR';
@@ -331,7 +331,7 @@ export default function MatchdayPosterModal({
     const clubName =
       isOfficial && meta?.ourRffmTeamName
         ? String(meta.ourRffmTeamName).toUpperCase()
-        : 'FUNDACION. AFE';
+        : 'GESTIÓN GLOBAL DE EQUIPO';
     const fDate = formatMatchDate(match.fecha);
     const comp = match.competicion ? match.competicion.toUpperCase() : 'LIGA RFFM';
     const rawHora = String(match.hora || '').trim();
@@ -354,7 +354,7 @@ export default function MatchdayPosterModal({
         : `VISITAMOS AL ${riv.toUpperCase()} CON TODA LA ENTREGA. ¡A POR LA VICTORIA!`
     );
     setSloganLine1(lug.toUpperCase());
-    setSloganLine2('¡JUNTOS SOMOS FUNDACION. AFE!');
+    setSloganLine2('¡JUNTOS SOMOS GESTIÓN GLOBAL DE EQUIPO!');
     setContactEmail(isLoc ? lug.toUpperCase() : lug.toUpperCase());
     setContactPhone('ENTRADA LIBRE');
   }, []);
@@ -410,17 +410,17 @@ export default function MatchdayPosterModal({
       isDark: false
     },
     azul_poveda: {
-      name: 'Verde & Blanco AFE',
-      sub: 'Oficial Fundación AFE',
-      swatchGrad: 'from-emerald-600 via-green-800 to-emerald-950',
-      stadiumOverlayGrad: 'from-[#022c22] via-[#064e3b]/85 to-[#022c22]/90',
-      brushBg: 'bg-emerald-50',
-      editorialSplit: 'from-emerald-600 via-green-800 to-emerald-950',
-      accentGlow: 'bg-emerald-400/25',
-      accentBadge: 'bg-emerald-400 text-slate-950',
-      accentBorder: 'border-emerald-400/40',
+      name: 'Marino & Turquesa',
+      sub: 'Oficial Gestión global',
+      swatchGrad: 'from-[#041E42] via-[#0a3678] to-[#00B4D8]',
+      stadiumOverlayGrad: 'from-[#040f24] via-[#041E42]/88 to-[#040f24]/95',
+      brushBg: 'bg-sky-50',
+      editorialSplit: 'from-[#041E42] via-[#092b63] to-[#0096c7]',
+      accentGlow: 'bg-cyan-400/25',
+      accentBadge: 'bg-cyan-400 text-[#041E42]',
+      accentBorder: 'border-cyan-400/40',
       primaryText: 'text-white',
-      subText: 'text-emerald-300',
+      subText: 'text-cyan-300',
       isDark: true
     },
     noche_estadio: {
@@ -570,7 +570,7 @@ export default function MatchdayPosterModal({
       setImpactLine2(isLocal ? `CONTRA ${rivalName.toUpperCase()}` : `CONTRA ${ourClubLabel}`);
       setBodyMessage('EMOCIONANTE DISPUTA DE LOS DOS PUNTOS EN JUEGO. ¡ACUDE A ANIMAR AL EQUIPO!');
       setActionBannerText('¡ENTRADA GENERAL LIBRE!');
-      setSloganLine1(isLocal ? 'CAMPO DE DEPORTES "FUNDACION. AFE"' : matchLugar.toUpperCase());
+      setSloganLine1(isLocal ? 'CAMPO DE DEPORTES "GESTIÓN GLOBAL DE EQUIPO"' : matchLugar.toUpperCase());
       setSloganLine2('SE RUEGA LA MAYOR PUNTUALIDAD AL RESPETABLE PÚBLICO');
       setContactEmail('COLEGIO OFICIAL DE ÁRBITROS');
       setContactPhone('PRECIOS POPULARES');
@@ -592,7 +592,7 @@ export default function MatchdayPosterModal({
       setActionBannerText('¡ENTRADA GENERAL LIBRE!');
       setSloganLine1(matchLugar.toUpperCase());
       setSloganLine2('¡CONFIANZA, ENTREGA Y VICTORIA! ¡A POR TODAS!');
-      setContactEmail(isLocal ? 'CAMPO PRINCIPAL FUNDACIÓN AFE' : matchLugar.toUpperCase());
+      setContactEmail(isLocal ? 'CAMPO PRINCIPAL GESTIÓN GLOBAL DE EQUIPO' : matchLugar.toUpperCase());
       setContactPhone('ENTRADA GRATUITA');
       toast.success('Cartel: Anuncio de Partido (Estilo Convocatoria)');
       return;
@@ -612,8 +612,8 @@ export default function MatchdayPosterModal({
       setBodyMessage(isLocal ? 'DEFENDEMOS NUESTROS COLORES EN CASA. ¡A POR LOS TRES PUNTOS!' : `VISITAMOS AL ${rivalName.toUpperCase()} CON TODA LA ENTREGA. ¡A POR LA VICTORIA!`);
       setActionBannerText('¡TE ESPERAMOS EN LA GRADA!');
       setSloganLine1(matchLugar.toUpperCase());
-      setSloganLine2('¡JUNTOS SOMOS FUNDACION. AFE!');
-      setContactEmail(isLocal ? 'CAMPO PRINCIPAL FUNDACIÓN AFE' : matchLugar.toUpperCase());
+      setSloganLine2('¡JUNTOS SOMOS GESTIÓN GLOBAL DE EQUIPO!');
+      setContactEmail(isLocal ? 'CAMPO PRINCIPAL GESTIÓN GLOBAL DE EQUIPO' : matchLugar.toUpperCase());
       setContactPhone('ENTRADA LIBRE');
       toast.success('Cartel: Día de Partido Oficial');
     } else if (preset === 'matchday') {
@@ -626,8 +626,8 @@ export default function MatchdayPosterModal({
       setActionBannerText('¡A POR LA VICTORIA!');
       setSloganLine1(matchLugar.toUpperCase());
       setSloganLine2('¡JUNTOS A POR LOS 3 PUNTOS!');
-      setContactEmail(isLocal ? 'CAMPO PRINCIPAL FUNDACIÓN AFE' : matchLugar.toUpperCase());
-      setContactPhone('FUNDACION. AFE');
+      setContactEmail(isLocal ? 'CAMPO PRINCIPAL GESTIÓN GLOBAL DE EQUIPO' : matchLugar.toUpperCase());
+      setContactPhone('GESTIÓN GLOBAL DE EQUIPO');
       toast.success('Cartel: Matchday Épico');
     } else if (preset === 'aficion') {
       setTopHeadline('¡HOY JUGAMOS!');
@@ -638,8 +638,8 @@ export default function MatchdayPosterModal({
       setBodyMessage('TU APOYO ES NUESTRO JUGADOR NÚMERO 12. ¡TODOS CON EL EQUIPO!');
       setActionBannerText('¡LLENEMOS EL POLIDEPORTIVO!');
       setSloganLine1('ENTRADA LIBRE PARA TODA LA AFICIÓN');
-      setSloganLine2('¡FUNDACION. AFE: PASIÓN, TALENTO Y VALORES!');
-      setContactEmail(isLocal ? 'CAMPO PRINCIPAL FUNDACIÓN AFE' : matchLugar.toUpperCase());
+      setSloganLine2('¡GESTIÓN GLOBAL DE EQUIPO: PASIÓN, TALENTO Y VALORES!');
+      setContactEmail(isLocal ? 'CAMPO PRINCIPAL GESTIÓN GLOBAL DE EQUIPO' : matchLugar.toUpperCase());
       setContactPhone('ENTRADA GRATUITA');
       toast.success('Cartel: Llamada a la Afición');
     }
@@ -648,17 +648,17 @@ export default function MatchdayPosterModal({
   // Generate WhatsApp announcement text
   const generateWhatsappAnnouncement = () => {
     return `📢⚽ *${topHeadline} | ${ourClubLabel}* ⚽📢\n` +
-      `🟢⚪ *${isLocal ? `${ourClubLabel} vs ${rivalName.toUpperCase()}` : `${rivalName.toUpperCase()} vs ${ourClubLabel}`}* ⚪🟢\n\n` +
+      `💙🤍 *${isLocal ? `${ourClubLabel} vs ${rivalName.toUpperCase()}` : `${rivalName.toUpperCase()} vs ${ourClubLabel}`}* 🤍💙\n\n` +
       `🏆 *Competición:* ${matchCompeticion.toUpperCase()} (${teamName})\n` +
       `📍 *Condición:* ${isLocal ? 'Local' : 'Visitante (Fuera)'}\n\n` +
       `📅 *Fecha:* ${formattedDate.fullDate}\n` +
       `⏰ *Hora del Partido:* ${matchHoraShort} (Citación: ${horaCitacion})\n` +
       `🏟️ *Campo de Juego:* ${matchLugar}\n` +
-      `👕 *Indumentaria Oficial:* Camiseta Blanca • Pantalón Verde • Medias Verdes (${equipacion})\n\n` +
+      `👕 *Indumentaria Oficial:* Azul Marino • Blanco • Azul Turquesa (${equipacion})\n\n` +
       `🔥 *${actionBannerText}*\n` +
       `✨ _"${bodyMessage}"_\n\n` +
-      `💚 *${sloganLine2}*\n` +
-      `_#FundacionAFE #AúpaAFE #DíaDePartido #FútbolFemenino_`;
+      `💙 *${sloganLine2}*\n` +
+      `_#GestionGlobalDeEquipo #FitnessPro #DíaDePartido #Fútbol_`;
   };
 
   // Helper to reliably render the poster element to a high-quality data URL
@@ -729,7 +729,7 @@ export default function MatchdayPosterModal({
     try {
       const dataUrl = await getPosterDataUrl(el);
       const cleanRival = (rivalName || 'Rival').replace(/[^a-zA-Z0-9_-]/g, '_');
-      const filename = `CARTEL_PARTIDO_FUNDACION_AFE_VS_${cleanRival}.png`;
+      const filename = `CARTEL_PARTIDO_GESTION_GLOBAL_EQUIPO_VS_${cleanRival}.png`;
 
       const link = document.createElement('a');
       link.download = filename;
@@ -817,7 +817,7 @@ export default function MatchdayPosterModal({
       pdf.addImage(imgData, 'PNG', x, y, finalW, finalH, undefined, 'FAST');
 
       const cleanRival = (rivalName || 'Rival').replace(/[^a-zA-Z0-9_-]/g, '_');
-      const filename = `Cartel_Partido_FUNDACION_AFE_VS_${cleanRival}.pdf`;
+      const filename = `Cartel_Partido_Gestion_Global_Equipo_VS_${cleanRival}.pdf`;
 
       try {
         pdf.save(filename);
@@ -1017,8 +1017,8 @@ export default function MatchdayPosterModal({
               <div className="flex items-center gap-2">
                 <h3 className="font-black text-white text-base sm:text-lg uppercase tracking-tight flex items-center gap-2">
                   <span>Cartel Oficial de Partido (Matchday)</span>
-                  <span className="text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded-full font-extrabold">
-                    FUNDACION. AFE
+                  <span className="text-[10px] bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 px-2 py-0.5 rounded-full font-extrabold">
+                    GESTIÓN GLOBAL DE EQUIPO
                   </span>
                 </h3>
               </div>
@@ -1181,7 +1181,7 @@ export default function MatchdayPosterModal({
                   const mClub =
                     mMeta?.source === 'rffm_calendar' && mMeta?.ourRffmTeamName
                       ? mMeta.ourRffmTeamName
-                      : 'FUNDACION. AFE';
+                      : 'GESTIÓN GLOBAL DE EQUIPO';
                   return (
                     <option key={m.id} value={m.id}>
                       {mAppJ ? `J${mAppJ} • ` : ''}{m.fecha} • {m.tipo === 'Local' ? `${mClub} vs ${m.rival}` : `${m.rival} vs ${mClub}`} ({m.competicion})
@@ -1378,8 +1378,8 @@ export default function MatchdayPosterModal({
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="block leading-tight font-black text-white">Fundación AFE Oficial</span>
-                    <span className="text-[9px] bg-emerald-400/20 text-emerald-300 px-1.5 py-0.5 rounded font-bold">Moderno</span>
+                    <span className="block leading-tight font-black text-white">Gestión Global Oficial</span>
+                    <span className="text-[9px] bg-cyan-400/20 text-cyan-300 px-1.5 py-0.5 rounded font-bold">Moderno</span>
                   </div>
                   <span className="text-[9px] text-slate-400 font-normal normal-case block mt-0.5">salpicaduras & cielo</span>
                 </button>
@@ -1408,7 +1408,7 @@ export default function MatchdayPosterModal({
                       : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
-                  <span className="block leading-tight">Pincelada AFE</span>
+                  <span className="block leading-tight">Pincelada Club</span>
                   <span className="text-[9px] text-slate-400 font-normal normal-case block mt-0.5">valores & arte</span>
                 </button>
 
@@ -1452,7 +1452,7 @@ export default function MatchdayPosterModal({
                     <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                     <span className="text-xs font-black">Jugador Años 60</span>
                   </div>
-                  <span className="text-[9px] text-amber-300/90 block leading-tight">Clásico Blanco/Verde</span>
+                  <span className="text-[9px] text-amber-300/90 block leading-tight">Estilo Clásico</span>
                 </button>
 
                 {/* 1. Jugador Oficial Club */}
@@ -1461,15 +1461,15 @@ export default function MatchdayPosterModal({
                   onClick={() => setCharacterMode('captacion_player')}
                   className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
                     characterMode === 'captacion_player'
-                      ? 'bg-emerald-500/20 border-emerald-400 text-white font-black ring-1 ring-emerald-400/50'
+                      ? 'bg-cyan-500/20 border-cyan-400 text-white font-black ring-1 ring-cyan-400/50'
                       : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
                   <div className="flex items-center gap-1.5 mb-1">
-                    <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="text-xs font-black">Acción AFE</span>
+                    <Zap className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    <span className="text-xs font-black">Acción Club</span>
                   </div>
-                  <span className="text-[9px] text-emerald-300/90 block leading-tight">Blanco / Pantalón Verde</span>
+                  <span className="text-[9px] text-cyan-300/90 block leading-tight">Marino / Blanco / Turquesa</span>
                 </button>
 
                 {/* 1. Celebración Épica */}
@@ -1486,7 +1486,7 @@ export default function MatchdayPosterModal({
                     <Flame className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                     <span className="text-xs font-black">Celebración</span>
                   </div>
-                  <span className="text-[9px] text-slate-400 block leading-tight">Victoria Blanco/Verde</span>
+                  <span className="text-[9px] text-slate-400 block leading-tight">Victoria del Equipo</span>
                 </button>
 
                 {/* 2. Retrato Capitán/a */}
@@ -1512,15 +1512,15 @@ export default function MatchdayPosterModal({
                   onClick={() => setCharacterMode('female_brush')}
                   className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
                     characterMode === 'female_brush'
-                      ? 'bg-emerald-900/60 border-emerald-400 text-white font-black ring-1 ring-emerald-400/50'
+                      ? 'bg-cyan-900/60 border-cyan-400 text-white font-black ring-1 ring-cyan-400/50'
                       : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
                   <div className="flex items-center gap-1.5 mb-1">
-                    <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="text-xs font-black">Jugadora AFE</span>
+                    <Sparkles className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
+                    <span className="text-xs font-black">Jugadora Club</span>
                   </div>
-                  <span className="text-[9px] text-emerald-300/90 block leading-tight">Femenino Blanco/Verde</span>
+                  <span className="text-[9px] text-cyan-300/90 block leading-tight">Femenino Oficial</span>
                 </button>
 
                 {/* 4. Jugador en Golpeo */}
@@ -1529,15 +1529,15 @@ export default function MatchdayPosterModal({
                   onClick={() => setCharacterMode('male_brush')}
                   className={`p-2 rounded-xl border text-left transition-all cursor-pointer ${
                     characterMode === 'male_brush'
-                      ? 'bg-emerald-900/60 border-emerald-400 text-white font-black ring-1 ring-emerald-400/50'
+                      ? 'bg-cyan-900/60 border-cyan-400 text-white font-black ring-1 ring-cyan-400/50'
                       : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-white'
                   }`}
                 >
                   <div className="flex items-center gap-1.5 mb-1">
-                    <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <Zap className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                     <span className="text-xs font-black">En Golpeo</span>
                   </div>
-                  <span className="text-[9px] text-emerald-300/90 block leading-tight">Remate Blanco/Verde</span>
+                  <span className="text-[9px] text-cyan-300/90 block leading-tight">Remate Oficial</span>
                 </button>
 
                 {/* 5. Foto Plantilla Real */}
@@ -1748,7 +1748,7 @@ export default function MatchdayPosterModal({
                         value={impactLine1}
                         onChange={(e) => setImpactLine1(e.target.value.toUpperCase())}
                         className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-1.5 text-xs text-white font-black italic focus:outline-none focus:border-cyan-500"
-                        placeholder="FUNDACION. AFE"
+                        placeholder="GESTIÓN GLOBAL DE EQUIPO"
                       />
                     </div>
                     <div>
@@ -2192,8 +2192,8 @@ export default function MatchdayPosterModal({
                           />
                           {/* Halftone & duotone vintage ink wash */}
                           <div className="absolute inset-0 bg-gradient-to-t from-[#022c22]/20 via-transparent to-transparent pointer-events-none" />
-                          <div className="absolute bottom-0 inset-x-0 bg-[#064e3b]/95 text-white text-[7px] sm:text-[8px] font-black uppercase text-center py-0.5 tracking-wider">
-                            FUNDACION. AFE
+                          <div className="absolute bottom-0 inset-x-0 bg-[#041e42]/95 text-white text-[7px] sm:text-[8px] font-black uppercase text-center py-0.5 tracking-wider">
+                            GESTIÓN GLOBAL DE EQUIPO
                           </div>
                         </div>
                       </div>
@@ -2207,7 +2207,7 @@ export default function MatchdayPosterModal({
                           {isLocal ? 'CAMPO DE DEPORTES' : 'CAMPO MUNICIPAL'}
                         </span>
                         <span className="text-xs sm:text-sm font-black text-[#8b1e1e] leading-tight my-0.5">
-                          {isLocal ? '"FUNDACION. AFE"' : rivalName.toUpperCase()}
+                          {isLocal ? '"GESTIÓN GLOBAL DE EQUIPO"' : rivalName.toUpperCase()}
                         </span>
                         <span className="text-[7.5px] sm:text-[8px] font-bold uppercase text-stone-600 leading-none">
                           {isLocal ? 'ARGANDA DEL REY' : 'MADRID'}
@@ -2290,7 +2290,7 @@ export default function MatchdayPosterModal({
 
                       {/* Club Title */}
                       <h1 className="text-xl sm:text-2xl font-black tracking-tight text-white uppercase italic leading-none drop-shadow-md">
-                        FUNDACION. AFE
+                        GESTIÓN GLOBAL DE EQUIPO
                       </h1>
 
                       {/* Category & Competition */}
@@ -2414,8 +2414,8 @@ export default function MatchdayPosterModal({
                         <div className="absolute inset-0 bg-gradient-to-r from-emerald-600/10 via-green-500/15 to-emerald-600/10 rounded-2xl blur-lg pointer-events-none" />
                         <img 
                           src={afePlayerBrushImg} 
-                          alt="Jugador FUNDACION. AFE" 
-                          className="h-full max-h-[95px] sm:max-h-[110px] object-contain drop-shadow-[0_10px_20px_rgba(16,185,129,0.3)] relative z-10 transform -scale-x-100"
+                          alt="Jugador Gestión global de equipo" 
+                          className="h-full max-h-[95px] sm:max-h-[110px] object-contain drop-shadow-[0_10px_20px_rgba(0,180,216,0.3)] relative z-10 transform -scale-x-100"
                           crossOrigin="anonymous"
                         />
                       </div>
@@ -2453,20 +2453,20 @@ export default function MatchdayPosterModal({
                         </div>
                       </div>
 
-                      {/* Kit Indicator Fundación AFE */}
-                      <div className="col-span-2 bg-[#051024]/90 p-1.5 sm:p-2 rounded-xl border border-emerald-500/30 flex items-center justify-between text-xs">
+                      {/* Corporate Kit Indicator */}
+                      <div className="col-span-2 bg-[#051024]/90 p-1.5 sm:p-2 rounded-xl border border-cyan-500/30 flex items-center justify-between text-xs">
                         <div className="flex items-center gap-1.5">
                           <div className="flex items-center gap-1">
-                            <span className="w-2.5 h-2.5 rounded-full bg-white border border-slate-300 shadow-xs" title="Camiseta Blanca" />
-                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 shadow-xs" title="Pantalón Verde" />
-                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-700 shadow-xs" title="Medias Verdes" />
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#041e42] border border-white/70 shadow-xs" title="Azul Marino" />
+                            <span className="w-2.5 h-2.5 rounded-full bg-white shadow-xs" title="Blanco" />
+                            <span className="w-2.5 h-2.5 rounded-full bg-[#00B4D8] shadow-xs" title="Azul Turquesa" />
                           </div>
-                          <span className="text-[7.5px] sm:text-[8px] text-emerald-300 font-extrabold uppercase">
+                          <span className="text-[7.5px] sm:text-[8px] text-cyan-300 font-extrabold uppercase">
                             INDUMENTARIA OFICIAL
                           </span>
                         </div>
                         <span className="text-[8px] sm:text-[8.5px] font-black text-slate-200 uppercase tracking-tight">
-                          Camiseta Blanca • Pantalón Verde • Medias Verdes
+                          Azul Marino • Blanco • Azul Turquesa
                         </span>
                       </div>
 
@@ -2499,7 +2499,7 @@ export default function MatchdayPosterModal({
                     {/* 7. MOTIVATIONAL FOOTER (Firma Oficial de la Convocatoria) */}
                     <div className="border-t border-blue-400/30 pt-1 text-center">
                       <p className="text-slate-100 flex items-center justify-center gap-1 text-[8.5px] sm:text-[10px] font-black uppercase tracking-wider italic">
-                        <span className="not-italic">🟢⚪</span>
+                        <span className="not-italic">💙🤍</span>
                         <span>{sloganLine2 || '¡CONFIANZA, ENTREGA Y VICTORIA! ¡A POR TODAS!'}</span>
                         <span className="not-italic">⚽🔥</span>
                       </p>
@@ -2534,10 +2534,10 @@ export default function MatchdayPosterModal({
                         </div>
                         <div>
                           <span className="block text-[11px] font-black uppercase text-white tracking-widest leading-none drop-shadow">
-                            FUNDACION. AFE
+                            GESTIÓN GLOBAL DE EQUIPO
                           </span>
-                          <span className="block text-[8px] font-bold uppercase text-emerald-200 tracking-wider">
-                            Madrid • Oficial
+                          <span className="block text-[8px] font-bold uppercase text-cyan-200 tracking-wider">
+                            Oficial • Fitness Pro
                           </span>
                         </div>
                       </div>
@@ -2587,8 +2587,8 @@ export default function MatchdayPosterModal({
 
                       <img
                         src={activePhotoSrc || afePlayerBrushImg}
-                        alt="Jugador FUNDACION. AFE"
-                        className="relative z-10 w-full max-h-[260px] object-contain drop-shadow-[0_12px_24px_rgba(4,72,36,0.35)] transform -scale-x-100 hover:scale-105 transition-transform"
+                        alt="Jugador Gestión global de equipo"
+                        className="relative z-10 w-full max-h-[260px] object-contain drop-shadow-[0_12px_24px_rgba(4,30,66,0.35)] transform -scale-x-100 hover:scale-105 transition-transform"
                         crossOrigin="anonymous"
                       />
                     </div>
@@ -2692,12 +2692,12 @@ export default function MatchdayPosterModal({
                           {/* 3. Equipación Oficial */}
                           <div className="flex flex-col items-center justify-center px-1">
                             <div className="flex items-center gap-1 mb-0.5">
-                              <span className="w-2 h-2 rounded-full bg-white border border-slate-400 shadow-xs" title="Camiseta Blanca" />
-                              <span className="w-2 h-2 rounded-full bg-emerald-600 shadow-xs" title="Pantalón Verde" />
-                              <span className="w-2 h-2 rounded-full bg-emerald-700 shadow-xs" title="Medias Verdes" />
+                              <span className="w-2 h-2 rounded-full bg-[#041e42] border border-slate-300 shadow-xs" title="Azul Marino" />
+                              <span className="w-2 h-2 rounded-full bg-white border border-slate-300 shadow-xs" title="Blanco" />
+                              <span className="w-2 h-2 rounded-full bg-[#00B4D8] shadow-xs" title="Azul Turquesa" />
                             </div>
-                            <span className="text-[7.5px] sm:text-[8.5px] font-black uppercase text-[#047857] tracking-tight truncate w-full text-center">
-                              BLANCO/VERDE
+                            <span className="text-[7.5px] sm:text-[8.5px] font-black uppercase text-[#041E42] tracking-tight truncate w-full text-center">
+                              MARINO/TURQUESA
                             </span>
                           </div>
 
@@ -2772,7 +2772,7 @@ export default function MatchdayPosterModal({
                         </div>
                         <div>
                           <span className={`block font-black text-xs tracking-wider uppercase leading-tight ${currentBg.primaryText}`}>
-                            FUNDACION. AFE
+                            GESTIÓN GLOBAL DE EQUIPO
                           </span>
                           <span className={`block font-bold text-[9px] uppercase tracking-widest leading-none ${currentBg.subText}`}>
                             {teamName}
@@ -2892,14 +2892,14 @@ export default function MatchdayPosterModal({
                       </div>
 
                       {/* Corporate Kit Indicator */}
-                      <div className="bg-slate-950/85 border border-emerald-500/30 rounded-xl py-1 px-3 flex items-center justify-center gap-2 text-slate-200 text-xs shadow">
+                      <div className="bg-slate-950/85 border border-cyan-500/30 rounded-xl py-1 px-3 flex items-center justify-center gap-2 text-slate-200 text-xs shadow">
                         <div className="flex items-center gap-1">
-                          <span className="w-2.5 h-2.5 rounded-full bg-white border border-slate-300 shadow-xs" title="Camiseta Blanca" />
-                          <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 shadow-xs" title="Pantalón Verde" />
-                          <span className="w-2.5 h-2.5 rounded-full bg-emerald-700 shadow-xs" title="Medias Verdes" />
+                          <span className="w-2.5 h-2.5 rounded-full bg-[#041e42] border border-white/70 shadow-xs" title="Azul Marino" />
+                          <span className="w-2.5 h-2.5 rounded-full bg-white shadow-xs" title="Blanco" />
+                          <span className="w-2.5 h-2.5 rounded-full bg-[#00B4D8] shadow-xs" title="Azul Turquesa" />
                         </div>
-                        <span className="text-[8.5px] font-black text-emerald-300 uppercase tracking-tight">
-                          1ª Equipación: Camiseta Blanca • Pantalón y Medias Verdes
+                        <span className="text-[8.5px] font-black text-cyan-300 uppercase tracking-tight">
+                          Equipación: Azul Marino • Blanco • Azul Turquesa
                         </span>
                       </div>
 
@@ -2912,13 +2912,13 @@ export default function MatchdayPosterModal({
                   </div>
 
                   {/* Bottom Corporate Footer Bar */}
-                  <div className="relative z-10 bg-[#061b40] border-t border-blue-900/80 px-4 py-2 flex items-center justify-between text-white text-[10px]">
+                  <div className="relative z-10 bg-[#041e42] border-t border-cyan-400/30 px-4 py-2 flex items-center justify-between text-white text-[10px]">
                     <div className="flex items-center gap-2">
-                      <div className="w-5 h-5 rounded-full bg-white p-0.5">
+                      <div className="w-5 h-5 rounded-full bg-[#041e42] p-0.5">
                         <UDLaPovedaLogo className="w-full h-full" />
                       </div>
                       <span className="font-extrabold uppercase tracking-wide text-slate-200 truncate">
-                        FUNDACION. AFE • PASIÓN, TALENTO Y VALORES.
+                        GESTIÓN GLOBAL DE EQUIPO • PASIÓN, TALENTO Y VALORES.
                       </span>
                     </div>
 
@@ -2968,8 +2968,8 @@ export default function MatchdayPosterModal({
                           <UDLaPovedaLogo className="w-full h-full" />
                         </div>
                         <div>
-                          <span className="block text-emerald-950 font-black text-xs uppercase tracking-wider leading-none">
-                            FUNDACION. AFE
+                          <span className="block text-[#041E42] font-black text-xs uppercase tracking-wider leading-none">
+                            GESTIÓN GLOBAL DE EQUIPO
                           </span>
                           <span className="block text-blue-700 font-bold text-[9px] uppercase tracking-widest leading-none mt-0.5">
                             {teamName}
@@ -3029,14 +3029,14 @@ export default function MatchdayPosterModal({
                     {renderPlayerFigure()}
 
                     {/* Kit Indicator */}
-                    <div className="flex items-center justify-center gap-2 my-1 bg-white/90 backdrop-blur-xs border border-emerald-500/40 rounded-full py-0.5 px-3 shadow-xs">
+                    <div className="flex items-center justify-center gap-2 my-1 bg-white/90 backdrop-blur-xs border border-cyan-500/40 rounded-full py-0.5 px-3 shadow-xs">
                       <div className="flex items-center gap-1">
-                        <span className="w-2 h-2 rounded-full bg-white border border-slate-400 shadow-xs" title="Camiseta Blanca" />
-                        <span className="w-2 h-2 rounded-full bg-emerald-600 shadow-xs" title="Pantalón Verde" />
-                        <span className="w-2 h-2 rounded-full bg-emerald-700 shadow-xs" title="Medias Verdes" />
+                        <span className="w-2 h-2 rounded-full bg-[#041e42] border border-slate-300 shadow-xs" title="Azul Marino" />
+                        <span className="w-2 h-2 rounded-full bg-white border border-slate-300 shadow-xs" title="Blanco" />
+                        <span className="w-2 h-2 rounded-full bg-[#00B4D8] shadow-xs" title="Azul Turquesa" />
                       </div>
-                      <span className="text-[8px] font-black text-emerald-900 uppercase tracking-tight">
-                        1ª Equipación Oficial: Camiseta Blanca • Pantalón Verde • Medias Verdes
+                      <span className="text-[8px] font-black text-[#041E42] uppercase tracking-tight">
+                        Equipación Oficial: Azul Marino • Blanco • Azul Turquesa
                       </span>
                     </div>
 
@@ -3091,7 +3091,7 @@ export default function MatchdayPosterModal({
                         <UDLaPovedaLogo className="w-full h-full" />
                       </div>
                       <span className="font-extrabold uppercase tracking-wide text-slate-200 truncate">
-                        FUNDACION. AFE • PASIÓN, TALENTO Y VALORES.
+                        GESTIÓN GLOBAL DE EQUIPO • PASIÓN, TALENTO Y VALORES.
                       </span>
                     </div>
 
@@ -3126,7 +3126,7 @@ export default function MatchdayPosterModal({
                       </div>
                       <div>
                         <span className="text-white font-black text-sm uppercase tracking-wider block leading-none">
-                          FUNDACION. AFE
+                          GESTIÓN GLOBAL DE EQUIPO
                         </span>
                         <span className="text-amber-300 text-[10px] font-bold uppercase tracking-widest block mt-0.5">
                           {teamName} • {matchCompeticion}
@@ -3204,11 +3204,11 @@ export default function MatchdayPosterModal({
                       {/* Corporate Kit Indicator */}
                       <div className="border-t border-slate-100 pt-1 flex items-center justify-center gap-2 text-[9px] font-black text-slate-800 uppercase">
                         <div className="flex items-center gap-1">
-                          <span className="w-2 h-2 rounded-full bg-white border border-slate-400 shadow-xs" title="Camiseta Blanca" />
-                          <span className="w-2 h-2 rounded-full bg-emerald-600 shadow-xs" title="Pantalón Verde" />
-                          <span className="w-2 h-2 rounded-full bg-emerald-700 shadow-xs" title="Medias Verdes" />
+                          <span className="w-2 h-2 rounded-full bg-[#041e42] border border-slate-400 shadow-xs" title="Azul Marino" />
+                          <span className="w-2 h-2 rounded-full bg-white border border-slate-400 shadow-xs" title="Blanco" />
+                          <span className="w-2 h-2 rounded-full bg-[#00B4D8] shadow-xs" title="Azul Turquesa" />
                         </div>
-                        <span>Camiseta Blanca • Pantalón y Medias Verdes</span>
+                        <span>Azul Marino • Blanco • Azul Turquesa</span>
                       </div>
                     </div>
 
@@ -3219,9 +3219,9 @@ export default function MatchdayPosterModal({
                   </div>
 
                   {/* Corporate Footer */}
-                  <div className="relative z-10 bg-slate-950 border-t border-slate-800 px-4 py-2 flex items-center justify-between text-[10px] text-slate-300">
+                  <div className="relative z-10 bg-[#041e42] border-t border-cyan-400/30 px-4 py-2 flex items-center justify-between text-[10px] text-slate-300">
                     <span className="font-extrabold text-white uppercase truncate">
-                      FUNDACION. AFE • PASIÓN, TALENTO Y VALORES.
+                      GESTIÓN GLOBAL DE EQUIPO • PASIÓN, TALENTO Y VALORES.
                     </span>
                     <span className="font-bold text-slate-400 shrink-0">
                       Arganda del Rey, Madrid

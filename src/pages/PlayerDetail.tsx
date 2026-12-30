@@ -508,20 +508,20 @@ export default function PlayerDetail() {
     if (!player) return;
     const doc = new jsPDF();
     
-    // Header banner styling with corporate emerald green
-    doc.setFillColor(4, 120, 87); // emerald-700
+    // Header banner styling with Fitness Pro corporate navy & turquoise
+    doc.setFillColor(4, 30, 66); // #041E42 navy
     doc.rect(0, 0, 210, 40, 'F');
     doc.setTextColor(255, 255, 255);
-    doc.setFontSize(21);
+    doc.setFontSize(20);
     doc.setFont('Helvetica', 'bold');
-    doc.text('FUNDACIÓN AFE • DOSSIER TÉCNICO', 15, 17);
+    doc.text('GESTIÓN GLOBAL DE EQUIPO • DOSSIER TÉCNICO', 15, 17);
     doc.setFontSize(9.5);
     doc.setFont('Helvetica', 'normal');
-    doc.setTextColor(209, 250, 229);
-    doc.text(`Informe Oficial • Generado el: ${format(new Date(), "d 'de' MMMM, yyyy", { locale: es })} • 1ª Equipación: Camiseta Blanca, Pantalón Verde, Medias Verdes`, 15, 27);
+    doc.setTextColor(186, 230, 253);
+    doc.text(`Informe Oficial • Generado el: ${format(new Date(), "d 'de' MMMM, yyyy", { locale: es })} • Colores Corporativos: Azul Marino, Blanco y Azul Turquesa`, 15, 27);
     
-    // Emerald / White decorative border line
-    doc.setFillColor(16, 185, 129); // emerald-500
+    // Turquoise decorative border line
+    doc.setFillColor(0, 180, 216); // #00B4D8 turquoise
     doc.rect(0, 40, 210, 3, 'F');
     
     // Left Column Info (General Data)
@@ -740,7 +740,7 @@ export default function PlayerDetail() {
       XLSX.utils.book_append_sheet(wb, wsPhy, "Pruebas Físicas");
     }
 
-    XLSX.writeFile(wb, `Dossier_Fundacion_AFE_${player.nombre}_${player.apellidos}.xlsx`);
+    XLSX.writeFile(wb, `Dossier_Gestion_Global_Equipo_${player.nombre}_${player.apellidos}.xlsx`);
     toast.success('Excel multi-pestaña generado con éxito');
   };
 
@@ -837,11 +837,11 @@ export default function PlayerDetail() {
                 )}
                 <span className="flex items-center gap-1"><Trophy className="w-3 h-3" /> {player.equipo_actual || 'Sin club'}</span>
                 {player.equipo_asignado && (
-                  <span className="flex items-center gap-1.5 text-emerald-300 bg-emerald-950/50 border border-emerald-500/40 px-2 py-0.5 rounded-md text-[9px] font-bold">
-                    <span className="w-2 h-2 rounded-full bg-white border border-emerald-500 inline-block shadow-xs" title="Camiseta Blanca" />
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block shadow-xs" title="Pantalón Verde" />
-                    <span className="w-2 h-2 rounded-full bg-emerald-600 inline-block shadow-xs" title="Medias Verdes" />
-                    <span>Fundación AFE: {player.equipo_asignado}</span>
+                  <span className="flex items-center gap-1.5 text-cyan-200 bg-[#041e42]/80 border border-cyan-400/40 px-2 py-0.5 rounded-md text-[9px] font-bold">
+                    <span className="w-2 h-2 rounded-full bg-[#041e42] border border-white/70 inline-block shadow-xs" title="Azul Marino" />
+                    <span className="w-2 h-2 rounded-full bg-white inline-block shadow-xs" title="Blanco" />
+                    <span className="w-2 h-2 rounded-full bg-[#00B4D8] inline-block shadow-xs" title="Azul Turquesa" />
+                    <span>Gestión global de equipo: {player.equipo_asignado}</span>
                   </span>
                 )}
                 {player.fecha_nacimiento ? (
@@ -1584,7 +1584,7 @@ export default function PlayerDetail() {
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-semibold text-slate-300 block mb-1">Asignación Fundación AFE</label>
+                  <label className="text-xs font-semibold text-slate-300 block mb-1">Asignación Gestión global de equipo</label>
                   <input 
                     type="text" 
                     value={editPersonalData.equipo_asignado || ''}

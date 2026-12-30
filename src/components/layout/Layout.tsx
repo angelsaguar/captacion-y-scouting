@@ -26,7 +26,7 @@ export default function Layout() {
   };
 
   return (
-    <div className="flex flex-col lg:flex-row h-screen bg-slate-950 text-slate-200 overflow-hidden font-sans">
+    <div className="flex flex-col lg:flex-row h-screen bg-[#040f24] text-slate-200 overflow-hidden font-sans">
       {/* Desktop Sidebar - fixed on lg and larger devices */}
       <div 
         className={`desktop-sidebar-container hidden lg:block h-full flex-shrink-0 transition-all duration-300 ease-in-out ${
@@ -37,19 +37,23 @@ export default function Layout() {
       </div>
 
       {/* Mobile Sticky Header - only visible on small devices (< lg) */}
-      <header className="mobile-header-container lg:hidden flex items-center justify-between p-4 border-b border-slate-800 bg-slate-950/95 sticky top-0 z-40 select-none">
-        <div className="flex items-center gap-3">
-          <div className="bg-white p-1 rounded-lg flex-shrink-0">
-            <UDLaPovedaLogo className="w-8 h-8" />
+      <header className="mobile-header-container lg:hidden flex items-center justify-between px-4 py-3 border-b border-[#143366] bg-[#06142e]/95 backdrop-blur-md sticky top-0 z-40 select-none">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="bg-[#041e42] border border-cyan-400/25 p-1 rounded-xl flex-shrink-0 shadow-xs">
+            <UDLaPovedaLogo className="w-9 h-9" />
           </div>
-          <div>
-            <h1 className="font-bold text-sm tracking-tight leading-tight">FUNDACION. AFE</h1>
-            <p className="text-[9px] text-emerald-400 uppercase tracking-widest font-semibold">Scouting System</p>
+          <div className="min-w-0">
+            <h1 className="font-bold text-sm tracking-tight leading-tight text-white truncate">
+              Gestión global de equipo
+            </h1>
+            <p className="text-[9px] text-cyan-400 uppercase tracking-widest font-semibold">
+              Plataforma Deportiva
+            </p>
           </div>
         </div>
         <button
           onClick={() => setIsMobileMenuOpen(true)}
-          className="p-2 text-slate-400 hover:text-white hover:bg-slate-900 rounded-lg transition-colors"
+          className="p-2 text-slate-300 hover:text-white hover:bg-[#0c244f] rounded-lg transition-colors shrink-0"
           aria-label="Abrir menú"
           id="open-sidebar-mobile-btn"
         >
@@ -64,11 +68,11 @@ export default function Layout() {
             {/* Backdrop overlay */}
             <motion.div
               initial={{ opacity: 0 }}
-              animate={{ opacity: 0.5 }}
+              animate={{ opacity: 0.55 }}
               exit={{ opacity: 0 }}
               transition={{ duration: 0.2 }}
               onClick={() => setIsMobileMenuOpen(false)}
-              className="fixed inset-0 bg-black z-50 lg:hidden"
+              className="fixed inset-0 bg-[#020816] z-50 lg:hidden"
             />
             
             {/* Sliding cabinet menu container */}
@@ -77,7 +81,7 @@ export default function Layout() {
               animate={{ x: 0 }}
               exit={{ x: '-100%' }}
               transition={{ type: 'spring', damping: 25, stiffness: 220 }}
-              className="fixed top-0 bottom-0 left-0 w-72 max-w-[85vw] bg-slate-950 z-50 shadow-2xl lg:hidden h-full overflow-hidden"
+              className="fixed top-0 bottom-0 left-0 w-72 max-w-[85vw] bg-[#06142e] z-50 shadow-2xl lg:hidden h-full overflow-hidden"
             >
               <Sidebar onClose={() => setIsMobileMenuOpen(false)} />
             </motion.div>
@@ -90,11 +94,11 @@ export default function Layout() {
         {isSidebarCollapsed && (
           <button
             onClick={toggleSidebar}
-            className="hidden lg:flex fixed top-4 left-4 z-45 items-center gap-1.5 px-3 py-1.5 bg-slate-900/95 hover:bg-slate-800 text-slate-300 hover:text-white rounded-lg border border-slate-800 shadow-lg backdrop-blur-md transition-all duration-200 cursor-pointer text-xs font-bold uppercase tracking-wider"
+            className="hidden lg:flex fixed top-4 left-4 z-45 items-center gap-1.5 px-3 py-1.5 bg-[#071738]/95 hover:bg-[#0c244f] text-slate-200 hover:text-white rounded-lg border border-[#153466] shadow-lg backdrop-blur-md transition-all duration-200 cursor-pointer text-xs font-bold uppercase tracking-wider"
             title="Mostrar menú de navegación"
             id="toggle-sidebar-expand-btn"
           >
-            <ChevronRight className="w-4 h-4 text-blue-500" />
+            <ChevronRight className="w-4 h-4 text-cyan-400" />
             <span>Menú</span>
           </button>
         )}

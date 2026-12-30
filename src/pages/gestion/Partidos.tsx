@@ -180,7 +180,7 @@ interface Match {
 }
 
 const MOTIVATIONAL_PHRASES = [
-  "¡VAMOS FUNDACIÓN AFE! ¡A POR LA VICTORIA!",
+  "¡VAMOS GESTIÓN GLOBAL DE EQUIPO! ¡A POR LA VICTORIA!",
   "¡Orgullo, pasión y corazón en cada balón!",
   "¡Unidas y fuertes, hoy luchamos por nuestro escudo!",
   "¡La fuerza del equipo está en cada una de vosotras!",
@@ -427,7 +427,7 @@ export default function Partidos() {
     competicion: 'Liga' as 'Liga' | 'Copa' | 'Amistoso',
     estado: 'Programado' as 'Programado' | 'Finalizado',
     lugar: '',
-    equipacion: '1ª Equipación Oficial (Camiseta Blanca, Pantalón Verde, Medias Verdes) + Chándal',
+    equipacion: '1ª Equipación Oficial (Azul Marino, Blanco, Azul Turquesa) + Chándal',
     goles_favor: 0,
     goles_contra: 0,
     acta: '',
@@ -920,7 +920,7 @@ export default function Partidos() {
       }
     }
 
-    msg += `💪 ¡Vamos FUNDACIÓN AFE! ¡A ganar! ⚽🟢⚪`;
+    msg += `💪 ¡Vamos Gestión global de equipo! ¡A ganar! ⚽💙🤍`;
 
     window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(msg)}`, '_blank');
   };
@@ -943,7 +943,7 @@ export default function Partidos() {
     const clubLabel =
       isRffmOfficial && rffmMeta?.ourRffmTeamName
         ? String(rffmMeta.ourRffmTeamName).toUpperCase()
-        : 'FUNDACIÓN AFE';
+        : 'GESTIÓN GLOBAL DE EQUIPO';
     const matchTitle = isLocal 
       ? `${clubLabel} 🆚 ${match.rival.toUpperCase()}`
       : `${match.rival.toUpperCase()} 🆚 ${clubLabel}`;
@@ -1024,7 +1024,7 @@ export default function Partidos() {
         : null;
     const jornadaLabel = appJ ? ` • JORNADA ${appJ}` : '';
 
-    return `🟢⚪ *FUNDACIÓN AFE* ⚪🟢
+    return `💙🤍 *GESTIÓN GLOBAL DE EQUIPO* 🤍💙
 📋 *CONVOCATORIA OFICIAL DE PARTIDO*
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
@@ -1034,7 +1034,7 @@ export default function Partidos() {
 ⏰ *HORA DE PARTIDO:* ${formattedHoraLine}
 📍 *LUGAR / CAMPO:* ${citLugar || (isLocal ? 'Campo Municipal (Principal)' : match.rival)}
 ⏱️ *HORA DE CITACIÓN:* ${citHora || (match.hora ? '1 hora antes del encuentro' : 'Por definir')}
-👕 *INDUMENTARIA:* ${citEquip || '1ª Equipación Oficial (Camiseta Blanca, Pantalón Verde, Medias Verdes) + Chándal'}
+👕 *INDUMENTARIA:* ${citEquip || '1ª Equipación Oficial (Azul Marino, Blanco, Azul Turquesa) + Chándal'}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 👥 *${plNounPluralUpper} ${convNounUpper} (${sortedList.length})*:
@@ -1046,7 +1046,7 @@ ${playersListText}
 ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'}
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-🟢⚪ *${citMotivacional || '¡VAMOS FUNDACIÓN AFE! ¡A POR LA VICTORIA!'}* ⚽🔥
+💙🤍 *${citMotivacional || '¡VAMOS GESTIÓN GLOBAL DE EQUIPO! ¡A POR LA VICTORIA!'}* ⚽🔥
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
   };
 
@@ -1165,7 +1165,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       (match.tipo === 'Local' ? 'Campo Municipal (Principal)' : `Campo Municipal del Rival (${match.rival})`);
     setCitacionLugar(defaultLugar);
 
-    const defaultEquip = match.estadisticas?.equipacion || match.equipacion || '1ª Equipación Oficial (Camiseta Blanca, Pantalón Verde, Medias Verdes) + Chándal';
+    const defaultEquip = match.estadisticas?.equipacion || match.equipacion || '1ª Equipación Oficial (Azul Marino, Blanco, Azul Turquesa) + Chándal';
     setCitacionEquipacion(defaultEquip);
 
     const defaultNotas = match.estadisticas?.observaciones || match.observaciones || 
@@ -2080,7 +2080,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
     const calculatedCitacion = formData.hora_citacion?.trim() || calculateDefaultCitacionHora(formData.hora);
     const defaultLugar = formData.lugar?.trim() || (formData.tipo === 'Local' ? 'Campo Municipal (Principal)' : `Campo Municipal del Rival (${formData.rival})`);
-    const defaultEquip = formData.equipacion?.trim() || '1ª Equipación Oficial (Camiseta Blanca, Pantalón Verde, Medias Verdes) + Chándal';
+    const defaultEquip = formData.equipacion?.trim() || '1ª Equipación Oficial (Azul Marino, Blanco, Azul Turquesa) + Chándal';
 
     const initialFeedback: MatchPostFeedback | undefined = (formData.estado === 'Finalizado' && (formData.feedback_resumen?.trim() || formData.acta?.trim())) ? {
       valoracion_general: formData.feedback_valoracion || 'Muy Positivo',
@@ -2135,7 +2135,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       competicion: 'Liga',
       estado: 'Programado',
       lugar: '',
-      equipacion: '1ª Equipación Oficial (Camiseta Blanca, Pantalón Verde, Medias Verdes) + Chándal',
+      equipacion: '1ª Equipación Oficial (Azul Marino, Blanco, Azul Turquesa) + Chándal',
       goles_favor: 0,
       goles_contra: 0,
       acta: '',
@@ -2565,7 +2565,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                 onChange={(e) => setFormData({...formData, tipo: e.target.value as any})}
                 className="w-full bg-slate-950 border border-slate-850 hover:border-slate-800 rounded-xl p-2.5 text-xs text-white focus:outline-none focus:border-blue-500 transition-all mt-1 font-semibold cursor-pointer"
               >
-                <option value="Local">Local (FUNDACIÓN AFE)</option>
+                <option value="Local">Local (Gestión global de equipo)</option>
                 <option value="Visitante">Visitante (Fuera)</option>
               </select>
             </div>
@@ -2781,19 +2781,19 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
             Array.isArray(rffmMeta?.manualEditedFields) ? rffmMeta.manualEditedFields : []
           );
           const isLocalTeam = match.tipo === 'Local';
-          const ourNameFallback = rffmMeta?.ourRffmTeamName || 'FUNDACIÓN AFE';
+          const ourNameFallback = rffmMeta?.ourRffmTeamName || 'Gestión global de equipo';
           const useRffmTeamNames =
             isRffmOfficial && !manualFields.has('rival') && !manualFields.has('tipo');
           const homeName = useRffmTeamNames
             ? rffmMeta.localTeamName || (isLocalTeam ? ourNameFallback : match.rival)
             : isLocalTeam
-            ? (isRffmOfficial ? ourNameFallback : 'FUNDACIÓN AFE')
+            ? (isRffmOfficial ? ourNameFallback : 'Gestión global de equipo')
             : match.rival;
           const awayName = useRffmTeamNames
             ? rffmMeta.visitanteTeamName || (isLocalTeam ? match.rival : ourNameFallback)
             : isLocalTeam
             ? match.rival
-            : (isRffmOfficial ? ourNameFallback : 'FUNDACIÓN AFE');
+            : (isRffmOfficial ? ourNameFallback : 'Gestión global de equipo');
           const formattedFecha = isRffmOfficial ? formatMatchDateDisplay(match.fecha) : match.fecha;
           const formattedHora = match.hora ? `${match.hora} h` : isRffmOfficial ? 'Hora N/D' : '';
 
@@ -3741,7 +3741,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         const convClubLabel =
           convIsRffm && convMeta?.ourRffmTeamName
             ? String(convMeta.ourRffmTeamName)
-            : 'FUNDACIÓN AFE';
+            : 'Gestión global de equipo';
         const convDateText =
           !showConvocatoriaModal.fecha ||
           showConvocatoriaModal.fecha.toLowerCase() === 'pendiente'
@@ -4099,8 +4099,8 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
                                     {/* Bottom Footer Bar */}
                                     <div className="flex items-center justify-between border-t border-slate-300/20 pt-1 mt-1 relative z-10">
-                                      <span className="text-[8px] font-extrabold text-slate-300 uppercase tracking-widest truncate">
-                                        FUNDACIÓN AFE
+                                      <span className="text-[8px] font-extrabold text-cyan-200 uppercase tracking-widest truncate">
+                                        GESTIÓN GLOBAL DE EQUIPO
                                       </span>
                                       <span className="text-[9px]">⚽</span>
                                     </div>
@@ -4123,9 +4123,9 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
                         {/* Poster Footer */}
                         <div className="relative z-10 border-t-2 border-slate-300/40 pt-3 text-center text-[10px] font-black text-slate-300 uppercase tracking-widest">
-                          <p className="text-emerald-300 flex items-center justify-center gap-1.5 flex-wrap px-2">
-                            <span>🟢⚪</span>
-                            <span className="italic">{citacionMensajeMotivacional || '¡VAMOS FUNDACIÓN AFE! ¡A POR LA VICTORIA!'}</span>
+                          <p className="text-cyan-300 flex items-center justify-center gap-1.5 flex-wrap px-2">
+                            <span>💙🤍</span>
+                            <span className="italic">{citacionMensajeMotivacional || '¡VAMOS GESTIÓN GLOBAL DE EQUIPO! ¡A POR LA VICTORIA!'}</span>
                             <span>⚽🔥</span>
                           </p>
                         </div>
@@ -4334,8 +4334,8 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                           </div>
 
                           <div className="flex items-center justify-between text-[8px] text-slate-500 font-semibold uppercase tracking-wider pt-2 border-t border-slate-200">
-                            <span>FUNDACIÓN AFE • FÚTBOL BASE Y SENIOR</span>
-                            <span>DOCUMENTO OFICIAL FUNDACIÓN AFE</span>
+                            <span>GESTIÓN GLOBAL DE EQUIPO • FÚTBOL BASE Y SENIOR</span>
+                            <span>DOCUMENTO OFICIAL GESTIÓN GLOBAL DE EQUIPO</span>
                             <span>{new Date().toLocaleDateString('es-ES')}</span>
                           </div>
                         </div>
@@ -4851,8 +4851,8 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                       <FileText className="w-4 h-4 text-emerald-400" />
                       <span className="text-xs font-extrabold text-white uppercase tracking-wider">Plantilla WhatsApp Corporativa</span>
                     </div>
-                    <span className="text-[9px] bg-green-500/20 text-green-300 font-black px-2 py-0.5 rounded-full border border-green-500/30">
-                      FUNDACIÓN AFE
+                    <span className="text-[9px] bg-cyan-500/20 text-cyan-300 font-black px-2 py-0.5 rounded-full border border-cyan-400/30">
+                      GESTIÓN GLOBAL DE EQUIPO
                     </span>
                   </div>
 
@@ -5071,7 +5071,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                     <option value="Local">
                       {(editingMatch.estadisticas as any)?.rffm_meta?.ourRffmTeamName
                         ? `Local (${(editingMatch.estadisticas as any).rffm_meta.ourRffmTeamName})`
-                        : 'Local (FUNDACIÓN AFE)'}
+                        : 'Local (Gestión global de equipo)'}
                     </option>
                     <option value="Visitante">Visitante (Fuera)</option>
                   </select>

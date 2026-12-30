@@ -2,8 +2,12 @@
 @import "tw-animate-css";
 
 @theme {
-  --color-background: var(--slate-950);
-  --color-foreground: var(--slate-200);
+  --color-background: #040f24;
+  --color-foreground: #e2e8f0;
+  --color-brand-navy: #041e42;
+  --color-brand-navy-deep: #040f24;
+  --color-brand-navy-surface: #081b3e;
+  --color-brand-turquoise: #00b4d8;
   
   --radius-xl: 1rem;
   --radius-2xl: 1.5rem;
@@ -12,7 +16,8 @@
 
 @layer base {
   body {
-    @apply bg-slate-950 text-slate-200;
+    background-color: #040f24;
+    color: #e2e8f0;
     font-size: 16px;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -25,27 +30,27 @@
   }
   
   .glass-card {
-    background-color: rgba(15, 23, 42, 0.5);
+    background-color: rgba(8, 27, 62, 0.58);
     backdrop-filter: blur(8px);
-    border: 1px solid rgba(30, 41, 59, 0.5);
+    border: 1px solid rgba(0, 180, 216, 0.18);
     border-radius: 2rem;
   }
   
   .premium-card {
-    background-color: rgb(15, 23, 42);
-    border: 1px solid rgb(30, 41, 59);
+    background-color: #071738;
+    border: 1px solid #143366;
     border-radius: 2rem;
-    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5);
+    box-shadow: 0 25px 50px -12px rgba(2, 10, 28, 0.65);
   }
 }
 
 /* Custom styles for professional feel */
 .radar-grid path {
-  stroke: #1e293b !important;
+  stroke: #153466 !important;
 }
 
 .scouting-card-gradient {
-  background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+  background: linear-gradient(135deg, #0c244f 0%, #06142e 100%);
 }
 
 .kpi-value {
@@ -81,9 +86,9 @@
 [data-slot="select-content"],
 [data-slot="dropdown-menu-content"],
 [data-slot="dropdown-menu-sub-content"] {
-  background-color: #090d16 !important;
-  border: 1px solid #1e293b !important;
-  box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.8) !important;
+  background-color: #06142e !important;
+  border: 1px solid #153466 !important;
+  box-shadow: 0 25px 50px -12px rgba(2, 8, 24, 0.85) !important;
   z-index: 10000 !important;
 }
 

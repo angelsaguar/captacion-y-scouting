@@ -53,16 +53,18 @@ export default function Sidebar({ onClose, onCollapse }: SidebarProps) {
   const canCreateScoutingPlayer = isRouteAllowedForUser('/players/new', user?.role, allowedMods);
 
   return (
-    <aside className="w-full lg:w-64 bg-slate-950 text-white flex flex-col h-full lg:border-r border-slate-800 relative">
-      <div className="p-6 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <div className="bg-white p-1 rounded-lg flex-shrink-0">
-            <UDLaPovedaLogo className="w-10 h-10" />
+    <aside className="w-full lg:w-64 bg-[#06142e] text-white flex flex-col h-full lg:border-r border-[#143366] relative">
+      <div className="p-5 flex items-center justify-between gap-2.5 border-b border-[#143366]/70">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="bg-[#041e42] border border-cyan-400/25 p-1 rounded-xl flex-shrink-0 shadow-sm">
+            <UDLaPovedaLogo className="w-11 h-11" />
           </div>
-          <div>
-            <h1 className="font-bold text-base tracking-tight leading-tight">FUNDACION. AFE</h1>
-            <p className="text-[10px] text-emerald-400 uppercase tracking-widest font-semibold">
-              Scouting System
+          <div className="min-w-0">
+            <h1 className="font-bold text-sm tracking-tight leading-tight text-white">
+              Gestión global de equipo
+            </h1>
+            <p className="text-[10px] text-cyan-400 uppercase tracking-widest font-semibold mt-0.5">
+              Plataforma Deportiva
             </p>
           </div>
         </div>
@@ -70,7 +72,7 @@ export default function Sidebar({ onClose, onCollapse }: SidebarProps) {
         {onClose && (
           <button
             onClick={onClose}
-            className="lg:hidden text-slate-400 hover:text-white p-2 rounded-lg hover:bg-slate-900 transition-colors"
+            className="lg:hidden text-slate-400 hover:text-white p-2 rounded-lg hover:bg-[#0c244f] transition-colors shrink-0"
             aria-label="Cerrar menú"
             id="close-sidebar-mobile-btn"
           >
@@ -81,17 +83,17 @@ export default function Sidebar({ onClose, onCollapse }: SidebarProps) {
         {onCollapse && (
           <button
             onClick={onCollapse}
-            className="hidden lg:flex text-slate-400 hover:text-white p-2 rounded-lg hover:bg-slate-900 transition-colors border border-slate-850"
+            className="hidden lg:flex text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-[#0c244f] transition-colors border border-[#143366] shrink-0"
             aria-label="Colapsar menú"
             title="Ocultar menú"
             id="collapse-sidebar-btn"
           >
-            <ChevronLeft className="w-5 h-5" />
+            <ChevronLeft className="w-4 h-4" />
           </button>
         )}
       </div>
 
-      <nav className="flex-1 px-4 py-4 space-y-1">
+      <nav className="flex-1 px-4 py-4 space-y-1 overflow-y-auto">
         {visibleMenuItems.map((item) => (
           <Link
             key={item.path}
@@ -99,11 +101,16 @@ export default function Sidebar({ onClose, onCollapse }: SidebarProps) {
             className={cn(
               'flex items-center gap-3 px-3 py-2 rounded-lg transition-all duration-200 group',
               location.pathname === item.path
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-400 hover:bg-slate-900 hover:text-white'
+                ? 'bg-[#0b397a] text-white border border-cyan-400/35 shadow-sm shadow-cyan-500/10'
+                : 'text-slate-300/80 hover:bg-[#0c244f] hover:text-white'
             )}
           >
-            <item.icon className="w-5 h-5 transition-transform group-hover:scale-110" />
+            <item.icon
+              className={cn(
+                'w-5 h-5 transition-transform group-hover:scale-110',
+                location.pathname === item.path ? 'text-cyan-300' : ''
+              )}
+            />
             <span className="text-sm font-medium">{item.label}</span>
           </Link>
         ))}
@@ -114,38 +121,43 @@ export default function Sidebar({ onClose, onCollapse }: SidebarProps) {
             className={cn(
               'flex items-center gap-3 px-3 py-2 rounded-lg transition-all duration-200 group',
               location.pathname === '/admin'
-                ? 'bg-blue-600 text-white'
-                : 'text-slate-400 hover:bg-slate-900 hover:text-white'
+                ? 'bg-[#0b397a] text-white border border-cyan-400/35 shadow-sm shadow-cyan-500/10'
+                : 'text-slate-300/80 hover:bg-[#0c244f] hover:text-white'
             )}
           >
-            <Settings className="w-5 h-5" />
+            <Settings
+              className={cn(
+                'w-5 h-5',
+                location.pathname === '/admin' ? 'text-cyan-300' : ''
+              )}
+            />
             <span className="text-sm font-medium">Administración</span>
           </Link>
         )}
       </nav>
 
-      <div className="p-4 border-t border-slate-800 space-y-4">
+      <div className="p-4 border-t border-[#143366] space-y-4">
         {canCreateScoutingPlayer && (
           <Link
             to="/players/new"
-            className="w-full bg-slate-50 text-blue-950 font-bold hover:bg-white flex items-center justify-center gap-2 py-2 rounded-lg mb-4 cursor-pointer"
+            className="w-full bg-white text-[#041e42] font-bold hover:bg-cyan-50 flex items-center justify-center gap-2 py-2 rounded-lg mb-4 cursor-pointer shadow-sm transition-colors"
           >
-            <Plus className="w-4 h-4" />
+            <Plus className="w-4 h-4 text-[#0096c7]" />
             <span className="text-xs uppercase">Nuevo Jugador</span>
           </Link>
         )}
 
         <div className="flex items-center gap-3 px-2">
-          <div className="w-8 h-8 rounded-full bg-blue-500 flex items-center justify-center text-xs font-bold">
+          <div className="w-8 h-8 rounded-full bg-[#0b397a] border border-cyan-400/40 text-cyan-100 flex items-center justify-center text-xs font-bold shrink-0">
             {(user?.nombre || 'US').substring(0, 2).toUpperCase()}
           </div>
           <div className="flex-1 min-w-0">
-            <p className="text-sm font-medium truncate">{user?.nombre}</p>
-            <p className="text-[10px] text-slate-500 uppercase">{getRoleDisplayLabel(user?.role)}</p>
+            <p className="text-sm font-medium truncate text-white">{user?.nombre}</p>
+            <p className="text-[10px] text-cyan-400/80 uppercase">{getRoleDisplayLabel(user?.role)}</p>
           </div>
           <button
             onClick={() => signOut()}
-            className="text-slate-500 hover:text-red-400 p-1"
+            className="text-slate-400 hover:text-red-400 p-1"
             title="Cerrar sesión"
           >
             <LogOut className="w-4 h-4" />

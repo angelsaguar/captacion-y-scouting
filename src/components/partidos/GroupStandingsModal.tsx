@@ -326,7 +326,7 @@ export default function GroupStandingsModal({ isOpen, onClose, selectedTeam = 'I
                   activeTab === 'mi_equipo' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
                 }`}
               >
-                AFE 'B'
+                {myTeam?.shortName || 'Mi Equipo'}
               </button>
             </div>
           </div>
@@ -644,8 +644,8 @@ export default function GroupStandingsModal({ isOpen, onClose, selectedTeam = 'I
                           </span>
                         )}
                         {isAFEMatch && (
-                          <span className="text-[9px] font-black uppercase px-1 rounded bg-emerald-500 text-slate-950">
-                            AFE 'B'
+                          <span className="text-[9px] font-black uppercase px-1 rounded bg-cyan-400 text-[#041e42]">
+                            {myTeam?.shortName || 'MI EQUIPO'}
                           </span>
                         )}
                       </div>
@@ -725,13 +725,13 @@ export default function GroupStandingsModal({ isOpen, onClose, selectedTeam = 'I
           </div>
         )}
 
-        {/* TAB 3: TRAYECTORIA AFE 'B' */}
+        {/* TAB 3: TRAYECTORIA MI EQUIPO */}
         {activeTab === 'mi_equipo' && (
           <div className="flex-1 overflow-y-auto p-3 space-y-2">
             <div className="flex items-center justify-between pb-1 text-xs text-slate-400 border-b border-slate-800">
               <span className="font-bold text-white flex items-center gap-1">
-                <Shield className="w-3.5 h-3.5 text-emerald-400" />
-                <span>S.A.D. Fundación E.F. AFE 'B' (Todos los partidos)</span>
+                <Shield className="w-3.5 h-3.5 text-cyan-400" />
+                <span>{myTeam?.name || 'Gestión global de equipo'} (Todos los partidos)</span>
               </span>
               <span className="font-bold text-emerald-400">Balance: 1V - 2E - 1D (5 Puntos)</span>
             </div>

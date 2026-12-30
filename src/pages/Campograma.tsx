@@ -2096,22 +2096,22 @@ export default function Campograma() {
       const pageHeight = doc.internal.pageSize.getHeight(); // 297mm
 
       // 1. Header Banner
-      doc.setFillColor(15, 23, 42); // Slate-900
+      doc.setFillColor(4, 30, 66); // #041E42 navy
       doc.rect(10, 10, 190, 24, 'F');
 
-      // Accent gold strip
-      doc.setFillColor(234, 179, 8); // Yellow-500
+      // Accent turquoise strip
+      doc.setFillColor(0, 180, 216); // #00B4D8 turquoise
       doc.rect(10, 33.5, 190, 1.5, 'F');
 
       // Club Title
       doc.setFont('Helvetica', 'bold');
       doc.setFontSize(14);
       doc.setTextColor(255, 255, 255);
-      doc.text('FUNDACIÓN AFE', 15, 19);
+      doc.text('GESTIÓN GLOBAL DE EQUIPO', 15, 19);
 
       doc.setFontSize(8.5);
       doc.setFont('Helvetica', 'bold');
-      doc.setTextColor(147, 197, 253); // Blue-300
+      doc.setTextColor(125, 211, 252); // Sky/Cyan-300
       doc.text('DEPARTAMENTO DE DIRECCIÓN TÉCNICA Y METODOLOGÍA', 15, 24.5);
 
       doc.setFont('Helvetica', 'normal');

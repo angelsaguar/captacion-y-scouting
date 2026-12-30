@@ -1,1 +1,2 @@
-Sube aquí tu archivo de escudo con el nombre exacto "escudo.png" para que la aplicación web lo cargue automáticamente. Si no hay ningún archivo, la aplicación utilizará el escudo vectorial de reserva que hemos programado.
+Escudo oficial corporativo: /emblema-fitness-pro.png (copiado también como /escudo.png para compatibilidad).
+Si la imagen no estuviera disponible, la aplicación renderizará el escudo vectorial corporativo en azul marino, blanco y azul turquesa.

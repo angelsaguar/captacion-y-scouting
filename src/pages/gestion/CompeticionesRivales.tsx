@@ -675,8 +675,8 @@ export default function CompeticionesRivales() {
                           <span className="text-[10px] font-mono text-slate-400 font-bold">#{index + 1}</span>
                           <h5 className="text-xs font-black truncate">{rival.shortName}</h5>
                           {rival.isMyTeam && (
-                            <span className="text-[8px] uppercase font-black bg-emerald-500/20 text-emerald-400 px-1 py-0.2 rounded border border-emerald-500/30 shrink-0">
-                              AFE
+                            <span className="text-[8px] uppercase font-black bg-cyan-500/20 text-cyan-300 px-1 py-0.2 rounded border border-cyan-400/35 shrink-0">
+                              MI EQUIPO
                             </span>
                           )}
                         </div>

@@ -115,7 +115,7 @@ export default function PizarraTactica() {
       };
     };
 
-    // Coordinate templates for FUNDACIÓN AFE (Left Side, 50 to 380)
+    // Coordinate templates for Gestión global de equipo (Left Side, 50 to 380)
     let redCoords: { label: string; x: number; y: number; posType: string; slotIdx: number }[] = [];
 
     if (afeSystem === '1-4-3-3') {
@@ -184,7 +184,7 @@ export default function PizarraTactica() {
         fullName: pInfo.fullName,
         x: coord.x,
         y: coord.y,
-        color: '#ffffff', // Camiseta Blanca Oficial (Fundación AFE)
+        color: '#ffffff', // Blanco / Azul Marino / Azul Turquesa (Gestión global de equipo)
         posType: coord.posType
       });
     });
@@ -499,13 +499,13 @@ export default function PizarraTactica() {
 
         <div className="flex flex-col gap-1.5">
           <label className="text-[10px] text-slate-400 font-extrabold uppercase tracking-wider flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-white border border-emerald-500 inline-block" />
-            <span className="text-emerald-400">Formación FUNDACIÓN AFE (Blanco/Verde)</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-[#041e42] border border-cyan-400 inline-block" />
+            <span className="text-cyan-300">Formación Gestión global de equipo (Azul Marino/Blanco/Turquesa)</span>
           </label>
           <select 
             value={afeSystem} 
             onChange={(e) => setAfeSystem(e.target.value)}
-            className="bg-slate-950 text-emerald-400 font-bold text-xs border border-emerald-700/60 rounded-xl px-3 py-2 focus:outline-none focus:border-emerald-500 transition-all cursor-pointer"
+            className="bg-[#040f24] text-cyan-300 font-bold text-xs border border-cyan-500/40 rounded-xl px-3 py-2 focus:outline-none focus:border-cyan-400 transition-all cursor-pointer"
           >
             <option value="1-4-3-3">1-4-3-3</option>
             <option value="1-4-4-2">1-4-4-2</option>
@@ -634,10 +634,10 @@ export default function PizarraTactica() {
       </div>
 
       {/* Info Banner */}
-      <div className="bg-emerald-950/20 border border-emerald-500/20 rounded-2xl p-3 flex items-start gap-2.5 text-[11px] text-emerald-300 font-semibold leading-relaxed">
-        <Info className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+      <div className="bg-[#071738]/70 border border-cyan-500/25 rounded-2xl p-3 flex items-start gap-2.5 text-[11px] text-cyan-200 font-semibold leading-relaxed">
+        <Info className="w-4 h-4 shrink-0 mt-0.5 text-cyan-400" />
         <p>
-          Los jugadores de <strong className="text-white">FUNDACIÓN AFE (Camiseta Blanca / Detalles Verdes)</strong> se han cargado automáticamente desde la plantilla real según sus posiciones correspondientes. Coloca el cursor encima de las fichas para ver los nombres completos de las jugadoras asignadas. Arrastra cualquier ficha libremente.
+          Los jugadores de <strong className="text-white">Gestión global de equipo (Azul Marino / Blanco / Azul Turquesa)</strong> se han cargado automáticamente desde la plantilla real según sus posiciones correspondientes. Coloca el cursor encima de las fichas para ver los nombres completos de las jugadoras asignadas. Arrastra cualquier ficha libremente.
         </p>
       </div>
 
