@@ -921,11 +921,107 @@ export async function handleGetAdminUsers(
       if (cleanEmail) sbByEmail.set(cleanEmail, row);
     }
 
+    // Migración/aprovisionamiento automático en servidor (Firebase Admin) para Alejandro (asaguar04@gmail.com)
+    // hacia /club_users como SCOUT_EDITOR conservando exactamente su Firebase UID, uidLocked, UUID de Supabase,
+    // firebase_uid y sus módulos habilitados (sin borrar /club_access/alejandro_scout como respaldo de transición).
+    const existingAlejandroIndex = fsUsers.findIndex(
+      (u) => normalizeEmailInput(u.email) === ALEJANDRO_AUTHORIZED_EMAIL
+    );
+    const existingAlejandroFs =
+      existingAlejandroIndex >= 0 ? fsUsers[existingAlejandroIndex] : null;
+    const sbAlejandro = sbByEmail.get(ALEJANDRO_AUTHORIZED_EMAIL);
+    const sbAlejandroModules = sbAlejandro
+      ? sanitizeModulesList(sbAlejandro.allowed_modules)
+      : [];
+    const legacyAlejandroModules = scoutAccess
+      ? sanitizeModulesList(scoutAccess.allowedModules)
+      : [];
+
+    if (!existingAlejandroFs && (scoutAccess !== null || Boolean(sbAlejandro))) {
+      const resolvedAlejandroModules =
+        legacyAlejandroModules.length > 0
+          ? [...legacyAlejandroModules]
+          : sbAlejandroModules.length > 0
+            ? [...sbAlejandroModules]
+            : [...VALID_CLUB_MODULES];
+      const preservedAlejandroUid =
+        (scoutAccess?.uid || "").trim() || (sbAlejandro?.firebase_uid || "").trim();
+      const preservedAlejandroUidLocked = Boolean(
+        (scoutAccess?.uidLocked && preservedAlejandroUid) || preservedAlejandroUid
+      );
+      const preservedAlejandroActive = scoutAccess
+        ? Boolean(scoutAccess.active)
+        : sbAlejandro
+          ? Boolean(sbAlejandro.active)
+          : true;
+      const resolvedAlejandroNombre = (
+        sbAlejandro?.nombre || "Alejandro Saguar"
+      ).slice(0, 80);
+
+      const savedAlejandroFs = await deps.firestoreRepo.upsertClubUser({
+        email: ALEJANDRO_AUTHORIZED_EMAIL,
+        nombre: resolvedAlejandroNombre,
+        role: "SCOUT_EDITOR",
+        active: preservedAlejandroActive,
+        allowedModules: resolvedAlejandroModules,
+        uid: preservedAlejandroUid,
+        uidLocked: preservedAlejandroUidLocked,
+        updatedBy: authResult.identity.email.slice(0, 128),
+      });
+      fsUsers.push(savedAlejandroFs);
+    }
+
+    const updatedAlejandroIndex = fsUsers.findIndex(
+      (u) => normalizeEmailInput(u.email) === ALEJANDRO_AUTHORIZED_EMAIL
+    );
+    const effectiveAlejandroFs =
+      updatedAlejandroIndex >= 0 ? fsUsers[updatedAlejandroIndex] : null;
+    let alejandroSupabaseSyncError: string | null = null;
+
+    if (effectiveAlejandroFs && deps.supabaseRepo.isConfigured && !sbListResult.error) {
+      const effectiveAlejandroModules = sanitizeModulesList(effectiveAlejandroFs.allowedModules);
+      const effectiveAlejandroUid = (effectiveAlejandroFs.uid || "").trim();
+      const sbAlejandroUid = (sbAlejandro?.firebase_uid || "").trim();
+
+      const alejandroNeedsSupabaseSync =
+        !sbAlejandro ||
+        sbAlejandro.role !== effectiveAlejandroFs.role ||
+        Boolean(sbAlejandro.active) !== Boolean(effectiveAlejandroFs.active) ||
+        [...sbAlejandroModules].sort().join(",") !==
+          [...effectiveAlejandroModules].sort().join(",") ||
+        (Boolean(effectiveAlejandroUid) && effectiveAlejandroUid !== sbAlejandroUid);
+
+      if (alejandroNeedsSupabaseSync) {
+        const syncedAlejandroSb = await deps.supabaseRepo.upsertUserByEmail({
+          nombre: (
+            effectiveAlejandroFs.nombre ||
+            sbAlejandro?.nombre ||
+            "Alejandro Saguar"
+          ).slice(0, 80),
+          email: ALEJANDRO_AUTHORIZED_EMAIL,
+          role: effectiveAlejandroFs.role,
+          firebase_uid: effectiveAlejandroUid || null,
+          active: effectiveAlejandroFs.active,
+          allowed_modules: effectiveAlejandroModules,
+          invited_by: sbAlejandro?.invited_by ?? authResult.identity.email.slice(0, 128),
+          updated_at: new Date().toISOString(),
+        });
+        if (syncedAlejandroSb.data) {
+          sbByEmail.set(ALEJANDRO_AUTHORIZED_EMAIL, syncedAlejandroSb.data);
+        } else if (syncedAlejandroSb.error) {
+          alejandroSupabaseSyncError = syncedAlejandroSb.error;
+        }
+      }
+    }
+
     // Aprovisionamiento automático en servidor (Firebase Admin) para Javier (javier.futbol@gmail.com)
     // si aún no existe en Firestore o tiene allowedModules vacío mientras Alejandro tiene módulos,
     // y sincronización automática hacia Supabase public.users cuando haya divergencia (ej. allowed_modules=[]),
     // sin alterar a Ángel ni Alejandro y sin inventar UUIDs ni Firebase UIDs.
-    const alejandroModules = scoutAccess ? sanitizeModulesList(scoutAccess.allowedModules) : [];
+    const alejandroModules =
+      effectiveAlejandroFs && effectiveAlejandroFs.allowedModules.length > 0
+        ? sanitizeModulesList(effectiveAlejandroFs.allowedModules)
+        : legacyAlejandroModules;
     const existingJavierIndex = fsUsers.findIndex(
       (u) => normalizeEmailInput(u.email) === JAVIER_AUTHORIZED_EMAIL
     );
@@ -1030,7 +1126,8 @@ export async function handleGetAdminUsers(
         return a.email.localeCompare(b.email);
       });
 
-    const combinedSupabaseError = sbListResult.error || javierSupabaseSyncError || undefined;
+    const combinedSupabaseError =
+      sbListResult.error || alejandroSupabaseSyncError || javierSupabaseSyncError || undefined;
 
     return {
       statusCode: 200,
@@ -1074,16 +1171,6 @@ export async function handleUpsertAdminUser(
     return { statusCode: 400, body: { ok: false, error: "Correo electrónico inválido." } };
   }
 
-  if (email === ALEJANDRO_AUTHORIZED_EMAIL) {
-    return {
-      statusCode: 400,
-      body: {
-        ok: false,
-        error: `La cuenta ${ALEJANDRO_AUTHORIZED_EMAIL} se gestiona desde su panel dedicado de observador.`,
-      },
-    };
-  }
-
   if (body.role !== undefined && body.role !== "ADMIN" && body.role !== "SCOUT_EDITOR") {
     return {
       statusCode: 400,
@@ -1123,6 +1210,11 @@ export async function handleUpsertAdminUser(
     };
   }
 
+  const legacyAlejandroAccess =
+    !existingUser && email === ALEJANDRO_AUTHORIZED_EMAIL
+      ? await deps.firestoreRepo.getScoutAccess().catch(() => null)
+      : null;
+
   const nextRole: "ADMIN" | "SCOUT_EDITOR" =
     email === ADMIN_AUTHORIZED_EMAIL
       ? "ADMIN"
@@ -1137,7 +1229,9 @@ export async function handleUpsertAdminUser(
         ? body.active
         : existingUser
           ? existingUser.active
-          : true;
+          : legacyAlejandroAccess
+            ? Boolean(legacyAlejandroAccess.active)
+            : true;
 
   let nextModules: string[];
   if (nextRole === "ADMIN") {
@@ -1146,20 +1240,46 @@ export async function handleUpsertAdminUser(
     nextModules = sanitizeModulesList(body.allowedModules);
   } else if (existingUser && existingUser.allowedModules.length > 0) {
     nextModules = existingUser.allowedModules;
+  } else if (email === ALEJANDRO_AUTHORIZED_EMAIL) {
+    const legacyMods = legacyAlejandroAccess
+      ? sanitizeModulesList(legacyAlejandroAccess.allowedModules)
+      : [];
+    nextModules = legacyMods.length > 0 ? legacyMods : [...VALID_CLUB_MODULES];
   } else if (email === JAVIER_AUTHORIZED_EMAIL) {
-    const scoutAccess = await deps.firestoreRepo.getScoutAccess().catch(() => null);
-    const inherited = scoutAccess ? sanitizeModulesList(scoutAccess.allowedModules) : [];
+    const existingAlejandro = await deps.firestoreRepo
+      .getClubUser(ALEJANDRO_AUTHORIZED_EMAIL)
+      .catch(() => null);
+    const alejandroClubMods = existingAlejandro
+      ? sanitizeModulesList(existingAlejandro.allowedModules)
+      : [];
+    const scoutAccess =
+      alejandroClubMods.length > 0
+        ? null
+        : await deps.firestoreRepo.getScoutAccess().catch(() => null);
+    const inherited =
+      alejandroClubMods.length > 0
+        ? alejandroClubMods
+        : scoutAccess
+          ? sanitizeModulesList(scoutAccess.allowedModules)
+          : [];
     nextModules = inherited.length > 0 ? inherited : existingUser ? existingUser.allowedModules : [];
   } else {
     nextModules = existingUser ? existingUser.allowedModules : [...VALID_CLUB_MODULES];
   }
 
   const resetUid = Boolean(body.resetUidBinding) && email !== ADMIN_AUTHORIZED_EMAIL;
-  const nextUid = resetUid ? "" : existingUser?.uid || "";
-  const nextUidLocked = resetUid ? false : Boolean(existingUser?.uidLocked);
+  const preservedLegacyUid = (legacyAlejandroAccess?.uid || "").trim();
+  const nextUid = resetUid ? "" : existingUser?.uid || preservedLegacyUid || "";
+  const nextUidLocked = resetUid
+    ? false
+    : Boolean(existingUser?.uidLocked || (legacyAlejandroAccess?.uidLocked && preservedLegacyUid));
 
   const rawNombre = typeof body.nombre === "string" ? body.nombre.trim() : "";
-  const nextNombre = (rawNombre || existingUser?.nombre || email.split("@")[0]).slice(0, 80);
+  const nextNombre = (
+    rawNombre ||
+    existingUser?.nombre ||
+    (email === ALEJANDRO_AUTHORIZED_EMAIL ? "Alejandro Saguar" : email.split("@")[0])
+  ).slice(0, 80);
 
   const sortedExistingMods = existingUser
     ? [...existingUser.allowedModules].sort().join(",")
@@ -1365,25 +1485,6 @@ export async function handleClubSessionSync(
     }
     resolvedRole = "ADMIN";
     resolvedModules = [...VALID_CLUB_MODULES];
-  } else if (cleanEmail === ALEJANDRO_AUTHORIZED_EMAIL) {
-    let scoutAccess: ServerScoutAccessState | null = null;
-    try {
-      scoutAccess = await deps.firestoreRepo.getScoutAccess();
-    } catch (err) {
-      return {
-        statusCode: 503,
-        body: {
-          ok: false,
-          error: sanitizeServerErrorMessage(err, "No se pudo verificar el perfil del observador."),
-        },
-      };
-    }
-    const scoutCheck = evaluateDecodedClubToken(decoded, [], scoutAccess, deps.getAdminConfiguredUid(), null);
-    if (!scoutCheck.allowed) {
-      return { statusCode: scoutCheck.statusCode, body: { ok: false, error: scoutCheck.error } };
-    }
-    resolvedRole = "scout";
-    resolvedModules = scoutAccess?.allowedModules || [];
   } else {
     let clubUser: (ServerClubUserAccessState & { id: string }) | null = null;
     try {
@@ -1398,10 +1499,87 @@ export async function handleClubSessionSync(
       };
     }
 
+    if (!clubUser && cleanEmail === ALEJANDRO_AUTHORIZED_EMAIL) {
+      let scoutAccess: ServerScoutAccessState | null = null;
+      try {
+        scoutAccess = await deps.firestoreRepo.getScoutAccess();
+      } catch (err) {
+        return {
+          statusCode: 503,
+          body: {
+            ok: false,
+            error: sanitizeServerErrorMessage(err, "No se pudo verificar el perfil del observador."),
+          },
+        };
+      }
+      if (!scoutAccess || scoutAccess.email !== ALEJANDRO_AUTHORIZED_EMAIL) {
+        return {
+          statusCode: 403,
+          body: { ok: false, error: "Perfil de observador inexistente o no válido." },
+        };
+      }
+      if (!scoutAccess.active) {
+        return {
+          statusCode: 403,
+          body: { ok: false, error: "La cuenta de observador está desactivada." },
+        };
+      }
+      if ((scoutAccess.uidLocked || scoutAccess.uid) && scoutAccess.uid !== decoded.uid) {
+        return {
+          statusCode: 403,
+          body: { ok: false, error: "El UID no coincide con el vínculo autorizado y sellado." },
+        };
+      }
+
+      const migratedModules = sanitizeModulesList(scoutAccess.allowedModules);
+      const migratedUid = (scoutAccess.uid || "").trim();
+      const migratedUidLocked = Boolean(scoutAccess.uidLocked && migratedUid);
+      const migratedNombre = (
+        typeof decoded.name === "string" && decoded.name.trim()
+          ? decoded.name.trim()
+          : "Alejandro Saguar"
+      ).slice(0, 80);
+
+      try {
+        clubUser = await deps.firestoreRepo.upsertClubUser({
+          email: ALEJANDRO_AUTHORIZED_EMAIL,
+          nombre: migratedNombre,
+          role: "SCOUT_EDITOR",
+          active: true,
+          allowedModules: migratedModules,
+          uid: migratedUid,
+          uidLocked: migratedUidLocked,
+          updatedBy: ADMIN_AUTHORIZED_EMAIL,
+        });
+      } catch (err) {
+        return {
+          statusCode: 503,
+          body: {
+            ok: false,
+            error: sanitizeServerErrorMessage(
+              err,
+              "No se pudo migrar el perfil autorizado de Alejandro en Firestore."
+            ),
+          },
+        };
+      }
+    }
+
     if (!clubUser && cleanEmail === JAVIER_AUTHORIZED_EMAIL) {
       try {
-        const scoutAccess = await deps.firestoreRepo.getScoutAccess().catch(() => null);
-        const initialModules = scoutAccess ? [...scoutAccess.allowedModules] : [];
+        const alejandroClubUser = await deps.firestoreRepo
+          .getClubUser(ALEJANDRO_AUTHORIZED_EMAIL)
+          .catch(() => null);
+        const scoutAccess =
+          alejandroClubUser && alejandroClubUser.allowedModules.length > 0
+            ? null
+            : await deps.firestoreRepo.getScoutAccess().catch(() => null);
+        const initialModules =
+          alejandroClubUser && alejandroClubUser.allowedModules.length > 0
+            ? [...alejandroClubUser.allowedModules]
+            : scoutAccess
+              ? [...scoutAccess.allowedModules]
+              : [];
         const initialNombre = (
           typeof decoded.name === "string" && decoded.name.trim()
             ? decoded.name.trim()
@@ -1470,8 +1648,19 @@ export async function handleClubSessionSync(
       clubUser.role === "SCOUT_EDITOR" &&
       clubUser.allowedModules.length === 0
     ) {
-      const scoutAccess = await deps.firestoreRepo.getScoutAccess().catch(() => null);
-      const inheritedModules = scoutAccess ? sanitizeModulesList(scoutAccess.allowedModules) : [];
+      const alejandroClubUser = await deps.firestoreRepo
+        .getClubUser(ALEJANDRO_AUTHORIZED_EMAIL)
+        .catch(() => null);
+      const scoutAccess =
+        alejandroClubUser && alejandroClubUser.allowedModules.length > 0
+          ? null
+          : await deps.firestoreRepo.getScoutAccess().catch(() => null);
+      const inheritedModules =
+        alejandroClubUser && alejandroClubUser.allowedModules.length > 0
+          ? sanitizeModulesList(alejandroClubUser.allowedModules)
+          : scoutAccess
+            ? sanitizeModulesList(scoutAccess.allowedModules)
+            : [];
       if (inheritedModules.length > 0) {
         clubUser = await deps.firestoreRepo.upsertClubUser({
           email: JAVIER_AUTHORIZED_EMAIL,

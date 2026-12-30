@@ -54,8 +54,8 @@ test("denies administrator if server UID configuration is absent", () => {
   assert.equal(evaluateDecodedClubToken(adminToken, [], null, "").allowed, false);
 });
 
-test("authorizes scout only for the sealed UID and active profile", () => {
-  assert.equal(evaluateDecodedClubToken(token(), ["scouting"], activeScout).role, "scout");
+test("authorizes Alejandro as SCOUT_EDITOR only for the sealed UID and active profile", () => {
+  assert.equal(evaluateDecodedClubToken(token(), ["scouting"], activeScout).role, "SCOUT_EDITOR");
   assert.equal(evaluateDecodedClubToken(token({ uid: "other-uid" }), ["scouting"], activeScout).allowed, false);
   assert.equal(evaluateDecodedClubToken(token(), ["gestion-equipo"], activeScout).allowed, false);
   assert.equal(evaluateDecodedClubToken(token(), ["scouting"], { ...activeScout, active: false }).allowed, false);

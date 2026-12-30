@@ -50,12 +50,29 @@ test("shared auth accepts admin only with the configured UID", () => {
   assert.equal(evaluateDecodedClubToken(admin, [], null, "").allowed, false);
 });
 
-test("shared auth requires active scout profile and sealed matching UID", () => {
-  assert.equal(evaluateDecodedClubToken(decoded(), ["estadisticas-rivales"], scoutAccess).role, "scout");
+test("shared auth requires active Alejandro profile and sealed matching UID as SCOUT_EDITOR", () => {
+  assert.equal(evaluateDecodedClubToken(decoded(), ["estadisticas-rivales"], scoutAccess).role, "SCOUT_EDITOR");
   assert.equal(evaluateDecodedClubToken(decoded({ uid: "other" }), ["estadisticas-rivales"], scoutAccess).allowed, false);
   assert.equal(evaluateDecodedClubToken(decoded(), ["estadisticas-rivales"], { ...scoutAccess, active: false }).allowed, false);
   assert.equal(evaluateDecodedClubToken(decoded(), ["estadisticas-rivales"], { ...scoutAccess, uidLocked: false }).allowed, false);
   assert.equal(evaluateDecodedClubToken(decoded(), ["estadisticas-rivales"], null).allowed, false);
+  const unifiedResult = evaluateDecodedClubToken(
+    decoded(),
+    ["estadisticas-rivales"],
+    null,
+    adminUid,
+    {
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      nombre: "Alejandro Saguar",
+      role: "SCOUT_EDITOR",
+      uid: scoutUid,
+      uidLocked: true,
+      active: true,
+      allowedModules: ["estadisticas-rivales", "scouting"],
+    }
+  );
+  assert.equal(unifiedResult.allowed, true);
+  assert.equal(unifiedResult.role, "SCOUT_EDITOR");
 });
 
 test("shared auth enforces required module intersection", () => {

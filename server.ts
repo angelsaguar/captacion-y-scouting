@@ -182,7 +182,10 @@ function requireClubAuth(requiredModules: string[] = [], adminOnly = false) {
       let clubUserAccess: ServerClubUserAccessState | null = null;
       if (cleanEmail === ALEJANDRO_AUTHORIZED_EMAIL) {
         try {
-          scoutAccess = await readScoutAccessFromFirestore();
+          clubUserAccess = await readClubUserAccessFromFirestore(cleanEmail);
+          if (!clubUserAccess) {
+            scoutAccess = await readScoutAccessFromFirestore();
+          }
         } catch (firestoreError) {
           console.error("Firestore authorization lookup failed:", firestoreError);
           return res.status(503).json({ error: "No se pudo verificar el perfil de acceso. Inténtalo de nuevo." });

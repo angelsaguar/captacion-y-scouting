@@ -27,12 +27,10 @@ import {
   ChevronRight,
   Users2,
   Lock,
-  Unlock,
   Download,
   FileCheck2,
   ShieldCheck,
   Laptop,
-  KeyRound,
   Upload,
   Pencil,
   RotateCcw,
@@ -45,27 +43,20 @@ import { toast } from 'sonner';
 import { getObservers, addObserver, deleteObserver } from '@/lib/observers';
 import {
   ADMIN_EMAIL,
-  ALEJANDRO_EMAIL,
   ALL_CLUB_MODULES,
   CLUB_MODULES,
   ClubModuleId,
   ClubUserAccessRecord,
   ClubUserRole,
   ClubUserSyncError,
-  DEFAULT_ALEJANDRO_ACCESS,
   JAVIER_EMAIL,
   ListClubUsersResponse,
-  ScoutAccessConfig,
-  ensureAlejandroAccessInitializedByAdmin,
   ensureJavierAccessInitializedByAdmin,
-  getAlejandroAccessConfig,
   isStrictAdminEmail,
-  isStrictAlejandroEmail,
   isStrictJavierEmail,
   listClubUsersWithSyncStatusByAdmin,
   retryClubUserSyncByAdmin,
   syncAllClubDataWithFirestore,
-  updateAlejandroAccessByAdmin,
   upsertClubUserByAdmin,
 } from '@/lib/clubAccessAndSync';
 import {
@@ -116,9 +107,6 @@ export default function Admin() {
   const [editActive, setEditActive] = useState(true);
   const [editModules, setEditModules] = useState<ClubModuleId[]>([...ALL_CLUB_MODULES]);
 
-  // Alejandro (asaguar04@gmail.com) Access & Module Permissions state
-  const [scoutConfig, setScoutConfig] = useState<ScoutAccessConfig>(DEFAULT_ALEJANDRO_ACCESS);
-  const [savingScoutAccess, setSavingScoutAccess] = useState(false);
   const [syncingFirestoreCrossDevice, setSyncingFirestoreCrossDevice] = useState(false);
 
   // Encrypted External Backup & Isolated Sandbox Verification state
@@ -273,11 +261,14 @@ export default function Admin() {
         const observersList = await getObservers();
         setObservers(observersList);
 
-        const initializedCfg = await ensureAlejandroAccessInitializedByAdmin();
-        setScoutConfig(initializedCfg);
+        let listRes = await refreshClubUsers();
+        const inheritedModules =
+          listRes?.scoutAccess?.allowedModules?.length
+            ? listRes.scoutAccess.allowedModules
+            : [...ALL_CLUB_MODULES];
 
         try {
-          await ensureJavierAccessInitializedByAdmin(initializedCfg.allowedModules);
+          await ensureJavierAccessInitializedByAdmin(inheritedModules);
         } catch (javierInitErr: any) {
           console.warn('Notice synchronizing Javier during initial load:', javierInitErr);
           if (javierInitErr?.message) {
@@ -285,14 +276,14 @@ export default function Admin() {
           }
         }
 
-        let listRes = await refreshClubUsers();
+        listRes = await refreshClubUsers();
         let javierRow = listRes?.users.find((u) => isStrictJavierEmail(u.email));
 
         const javierNeedsProvisionOrModules =
           !javierRow ||
           (javierRow.role === 'SCOUT_EDITOR' &&
             javierRow.allowedModules.length === 0 &&
-            initializedCfg.allowedModules.length > 0);
+            inheritedModules.length > 0);
 
         if (javierNeedsProvisionOrModules) {
           try {
@@ -301,7 +292,7 @@ export default function Admin() {
               nombre: javierRow?.nombre || 'Javier',
               role: 'SCOUT_EDITOR',
               active: javierRow?.active ?? true,
-              allowedModules: [...initializedCfg.allowedModules],
+              allowedModules: [...inheritedModules],
             });
             listRes = await refreshClubUsers();
             javierRow = listRes?.users.find((u) => isStrictJavierEmail(u.email));
@@ -378,12 +369,6 @@ export default function Admin() {
     const cleanEmail = inviteEmail.trim().toLowerCase();
     if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       toast.error('Introduce un correo electrónico válido (Google o cuenta autorizada).');
-      return;
-    }
-    if (isStrictAlejandroEmail(cleanEmail)) {
-      toast.info(
-        `El acceso de ${ALEJANDRO_EMAIL} se gestiona en su tarjeta dedicada más abajo.`
-      );
       return;
     }
     if (isStrictAdminEmail(cleanEmail)) {
@@ -644,95 +629,12 @@ export default function Admin() {
     }
   };
 
-  const handleToggleModuleForAlejandro = async (moduleId: ClubModuleId) => {
-    setSavingScoutAccess(true);
-    try {
-      const currentMods = scoutConfig.allowedModules || [];
-      const exists = currentMods.includes(moduleId);
-      const nextModules = exists
-        ? currentMods.filter((m) => m !== moduleId)
-        : [...currentMods, moduleId];
-
-      const updated = await updateAlejandroAccessByAdmin({
-        allowedModules: nextModules,
-      });
-      setScoutConfig(updated);
-      toast.success(
-        exists
-          ? `Módulo "${moduleId}" desactivado para ${ALEJANDRO_EMAIL}`
-          : `Módulo "${moduleId}" habilitado para ${ALEJANDRO_EMAIL}`
-      );
-    } catch (err: any) {
-      toast.error(err?.message || 'Error al actualizar permisos de módulo');
-    } finally {
-      setSavingScoutAccess(false);
-    }
-  };
-
-  const handleToggleAlejandroMasterActive = async () => {
-    setSavingScoutAccess(true);
-    try {
-      const nextActive = !scoutConfig.active;
-      const updated = await updateAlejandroAccessByAdmin({
-        active: nextActive,
-      });
-      setScoutConfig(updated);
-      toast.success(
-        nextActive
-          ? `Cuenta ${ALEJANDRO_EMAIL} activada`
-          : `Cuenta ${ALEJANDRO_EMAIL} suspendida temporalmente`
-      );
-    } catch (err: any) {
-      toast.error(err?.message || 'Error al cambiar estado de la cuenta');
-    } finally {
-      setSavingScoutAccess(false);
-    }
-  };
-
-  const handleDisableAllAlejandroModules = async () => {
-    setSavingScoutAccess(true);
-    try {
-      const updated = await updateAlejandroAccessByAdmin({
-        allowedModules: [],
-      });
-      setScoutConfig(updated);
-      toast.success(`Todos los módulos deportivos han sido desactivados para ${ALEJANDRO_EMAIL}.`);
-    } catch (err: any) {
-      toast.error(err?.message || 'Error al reiniciar módulos');
-    } finally {
-      setSavingScoutAccess(false);
-    }
-  };
-
-  const handleResetAlejandroUidLock = async () => {
-    if (
-      !confirm(
-        `¿Deseas desbloquear el vínculo UID de ${ALEJANDRO_EMAIL} para que se vuelva a sellar automáticamente en su próximo inicio de sesión con Google?`
-      )
-    ) {
-      return;
-    }
-    setSavingScoutAccess(true);
-    try {
-      const updated = await updateAlejandroAccessByAdmin({
-        resetUidBinding: true,
-      });
-      setScoutConfig(updated);
-      toast.success('Vínculo UID reiniciado. Se sellará automáticamente en el próximo login Google de Alejandro.');
-    } catch (err: any) {
-      toast.error(err?.message || 'Error al reiniciar vínculo UID');
-    } finally {
-      setSavingScoutAccess(false);
-    }
-  };
-
   const handleFirestoreMacIpadSync = async () => {
     setSyncingFirestoreCrossDevice(true);
     const toastId = toast.loading('Sincronizando datos entre Mac e iPad en Firestore (/club_sync)...');
     try {
       const res = await syncAllClubDataWithFirestore({ direction: 'bidirectional' });
-      const latestCfg = await getAlejandroAccessConfig();
-      setScoutConfig(latestCfg);
+      await refreshClubUsers();
       loadLocalCounts();
       toast.success(
         `Sincronización Mac ↔ iPad completada (${res.pushed} bloques subidos, ${res.pulled} bloques descargados).`,
@@ -1268,10 +1170,7 @@ export default function Admin() {
           </CardHeader>
           <CardContent className="space-y-2">
             <div className="text-2xl font-black text-white">
-              {(scoutConfig?.active !== false ? 2 : 1) +
-                clubUsers.filter(
-                  (u) => !isStrictAdminEmail(u.email) && !isStrictAlejandroEmail(u.email) && u.active
-                ).length}{' '}
+              {1 + clubUsers.filter((u) => !isStrictAdminEmail(u.email) && u.active).length}{' '}
               Activas
             </div>
             <div className="text-xs text-slate-300 space-y-1">
@@ -1281,14 +1180,8 @@ export default function Admin() {
                   ADMIN
                 </Badge>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-blue-400">{ALEJANDRO_EMAIL}</span>
-                <Badge className="bg-blue-500/20 text-blue-300 border-blue-500/30 text-[10px]">
-                  SCOUT
-                </Badge>
-              </div>
               {clubUsers
-                .filter((u) => !isStrictAdminEmail(u.email) && !isStrictAlejandroEmail(u.email))
+                .filter((u) => !isStrictAdminEmail(u.email))
                 .map((cu) => (
                   <div key={cu.id} className="flex items-center justify-between">
                     <span className="font-mono text-cyan-300 truncate max-w-[190px]">
@@ -1813,154 +1706,6 @@ export default function Admin() {
         </CardContent>
       </Card>
 
-      {/* SECTION 1: ALEJANDRO (asaguar04@gmail.com) MODULE PERMISSIONS PANEL */}
-      <Card
-        className="border border-blue-500/30 bg-slate-900/90 shadow-xl rounded-2xl overflow-hidden"
-        id="alejandro-permissions-card"
-      >
-        <CardHeader className="border-b border-slate-800 bg-slate-950/80 py-5">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-blue-500/10 border border-blue-500/30 flex items-center justify-center text-blue-400 shrink-0">
-                <KeyRound className="w-5 h-5" />
-              </div>
-              <div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <CardTitle className="text-lg font-bold text-white">
-                    Permisos por Módulo del Único Observador Autorizado (Alejandro)
-                  </CardTitle>
-                  <Badge
-                    className={
-                      scoutConfig.active
-                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                        : 'bg-red-500/20 text-red-300 border-red-500/40'
-                    }
-                  >
-                    {scoutConfig.active ? 'Acceso General Activo' : 'Acceso Suspendido'}
-                  </Badge>
-                </div>
-                <p className="text-xs text-slate-400 mt-1">
-                  Cuenta Google vinculada:{' '}
-                  <strong className="text-blue-300 font-mono">{ALEJANDRO_EMAIL}</strong> • Rol:{' '}
-                  <strong className="text-white">SCOUT</strong> • Por seguridad, todos los módulos están desactivados inicialmente hasta que los habilites individualmente.
-                </p>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={savingScoutAccess}
-                onClick={handleDisableAllAlejandroModules}
-                className="border-slate-700 text-slate-300 hover:text-white text-xs"
-              >
-                Desactivar Todos los Módulos
-              </Button>
-              <Button
-                variant={scoutConfig.active ? 'destructive' : 'default'}
-                size="sm"
-                disabled={savingScoutAccess}
-                onClick={handleToggleAlejandroMasterActive}
-                className="text-xs font-bold"
-              >
-                {scoutConfig.active ? 'Suspender Acceso' : 'Reactivar Acceso'}
-              </Button>
-            </div>
-          </div>
-        </CardHeader>
-
-        <CardContent className="p-6 space-y-6">
-          {/* Cryptographic UID Binding Status */}
-          <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs font-bold text-slate-200">
-                {scoutConfig.uidLocked && scoutConfig.uid ? (
-                  <>
-                    <Lock className="w-4 h-4 text-emerald-400" />
-                    <span>UID Real de Firebase Authentication Sellado Criptográficamente</span>
-                  </>
-                ) : (
-                  <>
-                    <Unlock className="w-4 h-4 text-amber-400" />
-                    <span>Pendiente de Primer Inicio de Sesión Google para Sellado Automático de UID</span>
-                  </>
-                )}
-              </div>
-              <p className="text-xs text-slate-400 font-mono">
-                UID registrado:{' '}
-                <strong className="text-emerald-300">
-                  {scoutConfig.uid || '(Se sellará automáticamente cuando asaguar04@gmail.com inicie sesión con Google)'}
-                </strong>
-              </p>
-            </div>
-
-            {scoutConfig.uidLocked && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={handleResetAlejandroUidLock}
-                disabled={savingScoutAccess}
-                className="text-xs text-amber-400 hover:text-amber-300 hover:bg-amber-950/30"
-              >
-                Reiniciar Vínculo UID
-              </Button>
-            )}
-          </div>
-
-          {/* Individual Module Toggles */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {CLUB_MODULES.map((mod) => {
-              const isEnabled = (scoutConfig.allowedModules || []).includes(mod.id);
-              return (
-                <div
-                  key={mod.id}
-                  className={`p-4 rounded-xl border transition-all flex items-start justify-between gap-4 ${
-                    isEnabled
-                      ? 'bg-emerald-950/20 border-emerald-500/40'
-                      : 'bg-slate-950/70 border-slate-800'
-                  }`}
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-bold text-white">{mod.label}</span>
-                      <Badge
-                        className={
-                          isEnabled
-                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30 text-[10px]'
-                            : 'bg-slate-800 text-slate-400 border-slate-700 text-[10px]'
-                        }
-                      >
-                        {isEnabled ? 'HABILITADO' : 'DESACTIVADO'}
-                      </Badge>
-                    </div>
-                    <p className="text-xs text-slate-400 leading-relaxed">{mod.description}</p>
-                    <p className="text-[10px] font-mono text-slate-500">
-                      Rutas: {mod.routes.join(', ')}
-                    </p>
-                  </div>
-
-                  <Button
-                    type="button"
-                    size="sm"
-                    disabled={savingScoutAccess}
-                    onClick={() => handleToggleModuleForAlejandro(mod.id)}
-                    className={
-                      isEnabled
-                        ? 'bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shrink-0'
-                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs shrink-0'
-                    }
-                    id={`toggle-module-${mod.id}`}
-                  >
-                    {isEnabled ? 'Desactivar' : 'Habilitar'}
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
-        </CardContent>
-      </Card>
-
       {/* SECTION 2: ENCRYPTED EXTERNAL BACKUP (AES-256-GCM) & ISOLATED SANDBOX RECOVERY */}
       <Card
         className="border border-emerald-500/30 bg-slate-900/90 shadow-xl rounded-2xl overflow-hidden"
@@ -2243,7 +1988,7 @@ export default function Admin() {
                 const clean = (u.email || '').trim().toLowerCase();
                 const inClubUsers = clubUsers.some((cu) => cu.email === clean && cu.active);
                 const isAuthorized =
-                  isStrictAdminEmail(clean) || isStrictAlejandroEmail(clean) || inClubUsers;
+                  isStrictAdminEmail(clean) || inClubUsers;
                 const isRowAdmin = isAdminUser({ role: u.role, email: u.email, active: true });
                 return (
                   <TableRow key={u.id}>

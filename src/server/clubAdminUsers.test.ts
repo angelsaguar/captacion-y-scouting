@@ -900,6 +900,28 @@ describe("FASE 2 — Backend compartido y endpoints Vercel (/api/admin/users y /
       invited_by: ADMIN_AUTHORIZED_EMAIL,
     });
 
+    // Alejandro ya migrado a /club_users y public.users como SCOUT_EDITOR
+    await repos.firestoreRepo.upsertClubUser({
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      nombre: "Alejandro Saguar",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-alejandro-real",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    repos.supabaseMap.set(ALEJANDRO_AUTHORIZED_EMAIL, {
+      id: "aaaa1111-2222-4333-8444-555555555555",
+      nombre: "Alejandro Saguar",
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      role: "SCOUT_EDITOR",
+      firebase_uid: "uid-alejandro-real",
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
     // Javier YA tiene los 5 módulos en Firestore, pero Supabase public.users tiene allowed_modules = []
     await repos.firestoreRepo.upsertClubUser({
       email: JAVIER_AUTHORIZED_EMAIL,
@@ -963,7 +985,7 @@ describe("FASE 2 — Backend compartido y endpoints Vercel (/api/admin/users y /
     assert.equal(sbJavier?.role, "SCOUT_EDITOR");
     assert.equal(sbJavier?.active, true);
     assert.deepEqual(sbJavier?.allowed_modules, fiveModules);
-    assert.equal(repos.supabaseMap.size, 2);
+    assert.equal(repos.supabaseMap.size, 3);
 
     // Si volvemos a simular desincronización solo en Supabase y reintentamos vía POST /api/admin/users:
     repos.supabaseMap.set(JAVIER_AUTHORIZED_EMAIL, {
@@ -1479,5 +1501,193 @@ describe("FASE 2 — Backend compartido y endpoints Vercel (/api/admin/users y /
     assert.equal(raceRes.data?.id, raceAuthUuid);
     assert.equal(raceRows.length, 1);
   });
+
+  it("migra a Alejandro (asaguar04@gmail.com) a SCOUT_EDITOR en /club_users y Supabase conservando Firebase UID, uidLocked, UUID Supabase, firebase_uid, 5 módulos y respaldo /club_access/alejandro_scout, sin tocar Ángel/Daniel/Javier ni permitir reescritura a scout", async () => {
+    const repos = createInMemoryRepos();
+    const fiveModules = [
+      "scouting",
+      "campograma",
+      "needs",
+      "gestion-equipo",
+      "estadisticas-rivales",
+    ];
+    const alejandroSupabaseUuid = "aaaa1111-2222-4333-8444-555555555555";
+    const alejandroFirebaseUid = "uid-alejandro-real-firebase";
+
+    // Respaldo heredado /club_access/alejandro_scout intacto
+    repos.setScoutAccess({
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      uid: alejandroFirebaseUid,
+      uidLocked: true,
+      active: true,
+      allowedModules: fiveModules,
+    });
+
+    // Alejandro en Supabase public.users aún como rol legado 'scout' con su UUID y firebase_uid reales
+    repos.supabaseMap.set(ALEJANDRO_AUTHORIZED_EMAIL, {
+      id: alejandroSupabaseUuid,
+      nombre: "Alejandro Saguar",
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      role: "scout",
+      firebase_uid: alejandroFirebaseUid,
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    // Ángel, Javier y Daniel ya existentes e intactos
+    await repos.firestoreRepo.upsertClubUser({
+      email: ADMIN_AUTHORIZED_EMAIL,
+      nombre: "Ángel Saguar",
+      role: "ADMIN",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-admin-angel",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    repos.supabaseMap.set(ADMIN_AUTHORIZED_EMAIL, {
+      id: "74f2aee6-084a-468e-bc79-7cde770884fd",
+      nombre: "Ángel Saguar",
+      email: ADMIN_AUTHORIZED_EMAIL,
+      role: "ADMIN",
+      firebase_uid: "uid-admin-angel",
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+    await repos.firestoreRepo.upsertClubUser({
+      email: JAVIER_AUTHORIZED_EMAIL,
+      nombre: "Javier",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-javier-existente",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    repos.supabaseMap.set(JAVIER_AUTHORIZED_EMAIL, {
+      id: "c359adfd-a10e-479d-978e-a91c1ae90ffe",
+      nombre: "Javier",
+      email: JAVIER_AUTHORIZED_EMAIL,
+      role: "SCOUT_EDITOR",
+      firebase_uid: "uid-javier-existente",
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+    await repos.firestoreRepo.upsertClubUser({
+      email: "dani.saguar@gmail.com",
+      nombre: "Daniel Saguar",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-daniel-existente",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    repos.supabaseMap.set("dani.saguar@gmail.com", {
+      id: "dddd1111-2222-4333-8444-555555555555",
+      nombre: "Daniel Saguar",
+      email: "dani.saguar@gmail.com",
+      role: "SCOUT_EDITOR",
+      firebase_uid: "uid-daniel-existente",
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    const deps = buildDeps(repos, {
+      "token-admin": {
+        uid: "uid-admin-angel",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: ADMIN_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+      "token-alejandro": {
+        uid: alejandroFirebaseUid,
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: ALEJANDRO_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+    });
+
+    // 1. GET /api/admin/users aprovisiona Alejandro en /club_users y actualiza Supabase a SCOUT_EDITOR
+    const getRes = await handleGetAdminUsers("Bearer token-admin", deps);
+    assert.equal(getRes.statusCode, 200);
+    assert.equal(getRes.body.ok, true);
+
+    const alejandroFs = repos.firestoreMap.get(ALEJANDRO_AUTHORIZED_EMAIL);
+    assert.ok(alejandroFs);
+    assert.equal(alejandroFs?.id, "asaguar04_gmail_com");
+    assert.equal(alejandroFs?.role, "SCOUT_EDITOR");
+    assert.equal(alejandroFs?.active, true);
+    assert.equal(alejandroFs?.uid, alejandroFirebaseUid);
+    assert.equal(alejandroFs?.uidLocked, true);
+    assert.deepEqual(alejandroFs?.allowedModules, fiveModules);
+
+    const alejandroSb = repos.supabaseMap.get(ALEJANDRO_AUTHORIZED_EMAIL);
+    assert.equal(alejandroSb?.id, alejandroSupabaseUuid);
+    assert.equal(alejandroSb?.firebase_uid, alejandroFirebaseUid);
+    assert.equal(alejandroSb?.role, "SCOUT_EDITOR");
+    assert.equal(alejandroSb?.active, true);
+    assert.deepEqual(alejandroSb?.allowed_modules, fiveModules);
+
+    // Respaldo /club_access/alejandro_scout no fue eliminado ni alterado
+    const scoutBackup = await repos.firestoreRepo.getScoutAccess();
+    assert.equal(scoutBackup?.uid, alejandroFirebaseUid);
+    assert.equal(scoutBackup?.uidLocked, true);
+    assert.equal(scoutBackup?.active, true);
+    assert.deepEqual(scoutBackup?.allowedModules, fiveModules);
+
+    // 2. Al iniciar sesión Alejandro, handleClubSessionSync mantiene SCOUT_EDITOR (nunca vuelve a 'scout')
+    const sessionRes = await handleClubSessionSync("Bearer token-alejandro", deps);
+    assert.equal(sessionRes.statusCode, 200);
+    assert.equal(sessionRes.body.ok, true);
+    assert.equal((sessionRes.body.identity as any).role, "SCOUT_EDITOR");
+    assert.equal(repos.firestoreMap.get(ALEJANDRO_AUTHORIZED_EMAIL)?.role, "SCOUT_EDITOR");
+    assert.equal(repos.supabaseMap.get(ALEJANDRO_AUTHORIZED_EMAIL)?.role, "SCOUT_EDITOR");
+    assert.equal(repos.supabaseMap.get(ALEJANDRO_AUTHORIZED_EMAIL)?.id, alejandroSupabaseUuid);
+    assert.equal(repos.supabaseMap.get(ALEJANDRO_AUTHORIZED_EMAIL)?.firebase_uid, alejandroFirebaseUid);
+
+    // 3. Bloqueo estricto de administración de usuarios para Alejandro
+    const getByAlejandro = await handleGetAdminUsers("Bearer token-alejandro", deps);
+    assert.equal(getByAlejandro.statusCode, 403);
+    const upsertByAlejandro = await handleUpsertAdminUser(
+      "Bearer token-alejandro",
+      { email: "nuevo@club.es", role: "SCOUT_EDITOR", active: true },
+      deps
+    );
+    assert.equal(upsertByAlejandro.statusCode, 403);
+
+    // 4. El administrador puede editar Alejandro desde /club_users conservando UUID/UID/role SCOUT_EDITOR
+    const upsertByAdmin = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      {
+        email: ALEJANDRO_AUTHORIZED_EMAIL,
+        nombre: "Alejandro Saguar",
+        role: "SCOUT_EDITOR",
+        active: true,
+        allowedModules: fiveModules,
+      },
+      deps
+    );
+    assert.equal(upsertByAdmin.statusCode, 200);
+    assert.equal((upsertByAdmin.body.user as any).role, "SCOUT_EDITOR");
+    assert.equal((upsertByAdmin.body.user as any).uid, alejandroFirebaseUid);
+    assert.equal((upsertByAdmin.body.user as any).uidLocked, true);
+    assert.equal(repos.supabaseMap.get(ALEJANDRO_AUTHORIZED_EMAIL)?.id, alejandroSupabaseUuid);
+
+    // 5. Ángel, Javier y Daniel siguen intactos
+    assert.equal(repos.firestoreMap.get(ADMIN_AUTHORIZED_EMAIL)?.role, "ADMIN");
+    assert.equal(repos.supabaseMap.get(ADMIN_AUTHORIZED_EMAIL)?.role, "ADMIN");
+    assert.equal(
+      repos.supabaseMap.get(ADMIN_AUTHORIZED_EMAIL)?.id,
+      "74f2aee6-084a-468e-bc79-7cde770884fd"
+    );
+    assert.equal(repos.supabaseMap.get(JAVIER_AUTHORIZED_EMAIL)?.id, "c359adfd-a10e-479d-978e-a91c1ae90ffe");
+    assert.equal(repos.supabaseMap.get("dani.saguar@gmail.com")?.id, "dddd1111-2222-4333-8444-555555555555");
+  });
 });
+
 

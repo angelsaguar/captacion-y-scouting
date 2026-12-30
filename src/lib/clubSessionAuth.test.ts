@@ -650,7 +650,7 @@ test('FASE 4 — Maneja sesión caducada (401 -> forceRefresh 1 vez), rechazo de
   assert.equal(await getRegisteredSupabaseAccessToken(), null);
 });
 
-test('FASE 4 — Mantiene compatibilidad de Alejandro (asaguar04@gmail.com) y no expone secretos en cliente', async () => {
+test('FASE 4 — Migra Alejandro (asaguar04@gmail.com) a SCOUT_EDITOR conservando UID/respaldo y no expone secretos en cliente', async () => {
   const harness = createSessionIntegrationHarness();
   harness.tokens['token-alejandro'] = {
     uid: 'uid-alejandro-ipad',
@@ -673,12 +673,19 @@ test('FASE 4 — Mantiene compatibilidad de Alejandro (asaguar04@gmail.com) y no
 
   assert.equal(state.sessionSynced, true);
   assert.equal(state.user?.email, ALEJANDRO_EMAIL);
-  assert.equal(state.user?.role, 'scout');
+  assert.equal(state.user?.role, 'SCOUT_EDITOR');
   assert.deepEqual(state.user?.allowedModules, ['scouting']);
+  assert.equal(canCreateOrEditRecords(state.user), true);
   assert.equal(canDeleteRecords(state.user), false);
+  assert.equal(canManageUsers(state.user), false);
   assert.equal(canAccessAdminPanel(state.user), false);
-  assert.equal(canAccessObserversModule(state.user), false);
-  assert.equal(harness.supabaseMap.get(ALEJANDRO_EMAIL)?.role, 'scout');
+  assert.equal(canAccessObserversModule(state.user), true);
+  assert.equal(harness.supabaseMap.get(ALEJANDRO_EMAIL)?.role, 'SCOUT_EDITOR');
+  assert.equal(harness.supabaseMap.get(ALEJANDRO_EMAIL)?.firebase_uid, 'uid-alejandro-ipad');
+  assert.equal(harness.firestoreMap.get(ALEJANDRO_EMAIL)?.role, 'SCOUT_EDITOR');
+  assert.equal(harness.firestoreMap.get(ALEJANDRO_EMAIL)?.uid, 'uid-alejandro-ipad');
+  assert.equal(harness.firestoreMap.get(ALEJANDRO_EMAIL)?.uidLocked, true);
+  assert.equal((await harness.firestoreRepo.getScoutAccess())?.active, true);
 
   // Nunca confiar en un role falsificado en el cliente si /api/club/session falla
   harness.setCurrentFirebaseUser({

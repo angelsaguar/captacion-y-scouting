@@ -1014,13 +1014,6 @@ export async function upsertClubUserByAdmin(params: {
     );
   }
 
-  if (isStrictAlejandroEmail(cleanEmail)) {
-    throw new ClubUserSyncError(
-      `La cuenta ${ALEJANDRO_EMAIL} se gestiona desde su panel dedicado de observador.`,
-      400
-    );
-  }
-
   if (isStrictAdminEmail(cleanEmail)) {
     if (params.role && params.role !== 'ADMIN') {
       throw new ClubUserSyncError(
@@ -1276,6 +1269,28 @@ async function runVerifiedFirestorePrecheck(
   }
 
   if (isStrictAlejandroEmail(cleanEmail)) {
+    const clubGetter =
+      activeClubSyncDriver.getClubUserAccessByEmail ?? getClubUserAccessByEmail;
+    const existingAlejandroClub = await clubGetter(cleanEmail).catch(() => null);
+    if (existingAlejandroClub && existingAlejandroClub.email.trim().toLowerCase() === cleanEmail) {
+      if (!existingAlejandroClub.active) {
+        throw new ClubUserSyncError(
+          `El acceso para ${ALEJANDRO_EMAIL} se encuentra temporalmente desactivado por el administrador.`,
+          403
+        );
+      }
+      if (
+        (existingAlejandroClub.uidLocked || existingAlejandroClub.uid) &&
+        existingAlejandroClub.uid !== targetUser.uid
+      ) {
+        throw new ClubUserSyncError(
+          `Alerta de seguridad: El UID de Firebase Authentication no coincide con el UID sellado para ${ALEJANDRO_EMAIL}.`,
+          403
+        );
+      }
+      return;
+    }
+
     const hasCustomBinder =
       activeClubSyncDriver.bindAndVerifyAlejandroUid !== defaultClubSyncDriver.bindAndVerifyAlejandroUid;
     const hasCustomGetter =

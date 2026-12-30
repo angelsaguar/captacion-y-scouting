@@ -7,14 +7,12 @@ import {
 import { User } from '../types';
 import {
   ADMIN_EMAIL,
-  ALEJANDRO_EMAIL,
   ALL_CLUB_MODULES,
   CLUB_MODULES,
   ClubSessionSyncResult,
   clearClubSyncHashCache,
   getActiveClubAuthUser,
   isStrictAdminEmail,
-  isStrictAlejandroEmail,
   signOutFirebaseSession,
   syncAuthenticatedClubSession,
 } from '../lib/clubAccessAndSync';
@@ -38,11 +36,10 @@ interface AuthState {
 function normalizeAuthorizedUser(user: User): User | null {
   const cleanEmail = (user.email || '').trim().toLowerCase();
   const isPrimaryAdmin = isStrictAdminEmail(cleanEmail);
-  const isAlejandro = isStrictAlejandroEmail(cleanEmail);
   const isAuthorizedClubUser =
     user.active !== false && (user.role === 'ADMIN' || user.role === 'SCOUT_EDITOR');
 
-  if (!isPrimaryAdmin && !isAlejandro && !isAuthorizedClubUser) {
+  if (!isPrimaryAdmin && !isAuthorizedClubUser) {
     return null;
   }
 
@@ -53,14 +50,6 @@ function normalizeAuthorizedUser(user: User): User | null {
       email: ADMIN_EMAIL,
       active: true,
       allowedModules: CLUB_MODULES.map((m) => m.id),
-    };
-  }
-  if (isAlejandro) {
-    return {
-      ...user,
-      role: 'scout',
-      email: ALEJANDRO_EMAIL,
-      allowedModules: Array.isArray(user.allowedModules) ? user.allowedModules : [],
     };
   }
   if (user.role === 'ADMIN') {

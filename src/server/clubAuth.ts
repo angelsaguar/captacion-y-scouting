@@ -247,6 +247,27 @@ export function evaluateDecodedClubToken(
   }
 
   if (email === ALEJANDRO_AUTHORIZED_EMAIL) {
+    if (clubUserAccess && clubUserAccess.email === ALEJANDRO_AUTHORIZED_EMAIL) {
+      if (!clubUserAccess.active) {
+        return { allowed: false, statusCode: 403, error: "Tu cuenta se encuentra desactivada por el administrador." };
+      }
+      if (!clubUserAccess.uidLocked || !clubUserAccess.uid || clubUserAccess.uid !== decoded.uid) {
+        return { allowed: false, statusCode: 403, error: "El UID no coincide con el vínculo autorizado y sellado." };
+      }
+      if (
+        requiredModules.length > 0 &&
+        !requiredModules.some((module) => clubUserAccess.allowedModules.includes(module))
+      ) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          error: "No está habilitado ninguno de los módulos requeridos: " + requiredModules.join(" / "),
+        };
+      }
+
+      return { allowed: true, statusCode: 200, role: clubUserAccess.role, email, uid: decoded.uid };
+    }
+
     if (!scoutAccess || scoutAccess.email !== ALEJANDRO_AUTHORIZED_EMAIL) {
       return { allowed: false, statusCode: 403, error: "Perfil de observador inexistente o no válido." };
     }
@@ -264,7 +285,7 @@ export function evaluateDecodedClubToken(
       };
     }
 
-    return { allowed: true, statusCode: 200, role: "scout", email, uid: decoded.uid };
+    return { allowed: true, statusCode: 200, role: "SCOUT_EDITOR", email, uid: decoded.uid };
   }
 
   if (!clubUserAccess || clubUserAccess.email !== email) {
@@ -375,7 +396,10 @@ export async function authorizeClubRequest(
   let clubUserAccess: ServerClubUserAccessState | null = null;
   if (cleanEmail === ALEJANDRO_AUTHORIZED_EMAIL) {
     try {
-      scoutAccess = await readScoutAccessFromFirestore();
+      clubUserAccess = await readClubUserAccessFromFirestore(cleanEmail);
+      if (!clubUserAccess) {
+        scoutAccess = await readScoutAccessFromFirestore();
+      }
     } catch {
       return {
         ok: false,

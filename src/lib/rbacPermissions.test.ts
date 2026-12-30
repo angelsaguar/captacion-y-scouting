@@ -287,7 +287,7 @@ test('Server evaluateDecodedClubToken enforces UID lock, active flag, and module
     false
   );
 
-  // Legacy scout preserved
+  // Alejandro resolves to SCOUT_EDITOR both on transition fallback and unified club_users
   const legacyScout: ServerScoutAccessState = {
     email: ALEJANDRO_AUTHORIZED_EMAIL,
     uid: 'alejandro-uid',
@@ -303,7 +303,25 @@ test('Server evaluateDecodedClubToken enforces UID lock, active flag, and module
     null
   );
   assert.equal(legacyRes.allowed, true);
-  assert.equal(legacyRes.role, 'scout');
+  assert.equal(legacyRes.role, 'SCOUT_EDITOR');
+
+  const unifiedAlejandroRes = evaluateDecodedClubToken(
+    token({ uid: 'alejandro-uid', email: ALEJANDRO_AUTHORIZED_EMAIL }),
+    ['scouting'],
+    legacyScout,
+    'admin-uid',
+    {
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      nombre: 'Alejandro Saguar',
+      role: 'SCOUT_EDITOR',
+      uid: 'alejandro-uid',
+      uidLocked: true,
+      active: true,
+      allowedModules: ['scouting', 'estadisticas-rivales'],
+    }
+  );
+  assert.equal(unifiedAlejandroRes.allowed, true);
+  assert.equal(unifiedAlejandroRes.role, 'SCOUT_EDITOR');
 });
 
 test('Firestore rules and Supabase SQL migration maintain strict non-admin delete & escalation blocks', () => {

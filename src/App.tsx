@@ -11,13 +11,10 @@ import { auth } from '@/lib/firebase';
 import { syncJugadorasToDatabaseAndLocalStorage } from '@/lib/seedJugadoras';
 import { migrateAllStoredMatches } from '@/lib/matchDuration';
 import {
-  ALEJANDRO_EMAIL,
   ClubModuleId,
   clearClubSyncHashCache,
   isRouteAllowedForUser,
   isStrictAdminEmail,
-  isStrictAlejandroEmail,
-  subscribeToAlejandroAccessConfig,
   subscribeToClubUserAccess,
   syncAllClubDataWithFirestore,
   syncAuthenticatedClubSession,
@@ -131,29 +128,7 @@ export default function App() {
 
         const verifiedEmail = sessionResult.identity.email;
 
-        if (isStrictAlejandroEmail(verifiedEmail)) {
-          // Live subscription so changes made by Admin on Mac immediately update Alejandro's iPad
-          unsubScoutAccess = subscribeToAlejandroAccessConfig((updatedCfg) => {
-            if (disposed || authSeq !== latestAuthSeq) return;
-            if (
-              !updatedCfg.active ||
-              (updatedCfg.uidLocked && updatedCfg.uid && updatedCfg.uid !== fbUser.uid)
-            ) {
-              signOut('Tu acceso ha sido desactivado o revocado por el administrador.').catch(() => {});
-              toast.error('Tu acceso ha sido desactivado por el administrador.');
-              return;
-            }
-            const current = useAuthStore.getState().user;
-            if (current && current.email === ALEJANDRO_EMAIL) {
-              setUser({
-                ...current,
-                allowedModules: updatedCfg.allowedModules,
-                uidLocked: updatedCfg.uidLocked,
-                active: updatedCfg.active,
-              });
-            }
-          });
-        } else if (!isStrictAdminEmail(verifiedEmail)) {
+        if (!isStrictAdminEmail(verifiedEmail)) {
           unsubScoutAccess = subscribeToClubUserAccess(verifiedEmail, (updatedCfg) => {
             if (disposed || authSeq !== latestAuthSeq) return;
             if (
@@ -231,7 +206,7 @@ export default function App() {
       clearClubSyncHashCache();
       return;
     }
-    if (!isAdminUser(user) && !isScoutEditorUser(user) && !isStrictAlejandroEmail(user.email)) return;
+    if (!isAdminUser(user) && !isScoutEditorUser(user)) return;
 
     let cancelled = false;
     migrateAllStoredMatches();
