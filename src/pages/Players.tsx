@@ -57,6 +57,11 @@ import {
 } from '@/components/ui/select';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
+import {
+  canCreateOrEditRecords,
+  canDeleteRecords,
+  DENY_DELETE_TOOLTIP,
+} from '@/lib/permissions';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 import { CreatePlayerModal } from '@/components/CreatePlayerModal';
 import { Label } from '@/components/ui/label';
@@ -64,7 +69,8 @@ import { Label } from '@/components/ui/label';
 export default function Players() {
   const navigate = useNavigate();
   const { user } = useAuthStore();
-  const isAdmin = user?.role === 'admin';
+  const canEdit = canCreateOrEditRecords(user);
+  const canDelete = canDeleteRecords(user);
   const [players, setPlayers] = useState<Player[]>([]);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -324,8 +330,8 @@ export default function Players() {
   }, [search, filterStatus, filterPosition, filterLateralidad, filterBirthYear, filterEquipoAsignado, filterEquipoActual, filterObservador]);
 
   const requestDelete = (id: string) => {
-    if (!isAdmin) {
-      toast.error('No tienes permisos para eliminar jugadores');
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
       return;
     }
     setPlayerToDelete(id);
@@ -334,6 +340,12 @@ export default function Players() {
 
   const confirmDelete = async () => {
     if (!playerToDelete) return;
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      setDeleteModalOpen(false);
+      setPlayerToDelete(null);
+      return;
+    }
     setIsDeleting(true);
     try {
       const target = players.find(p => p.id === playerToDelete);
@@ -731,7 +743,7 @@ export default function Players() {
                       <DropdownMenuItem onClick={() => navigate(`/players/${player.id}/edit`)}>
                         <Edit2 className="w-4 h-4 mr-2" /> Editar datos personales
                       </DropdownMenuItem>
-                      {isAdmin && (
+                      {canDelete && (
                         <DropdownMenuItem 
                           className="text-red-600 focus:text-red-600 cursor-pointer"
                           onClick={() => requestDelete(player.id)}
@@ -838,21 +850,23 @@ export default function Players() {
                           <Eye className="h-4 w-4" />
                         </Button>
                       </Link>
-                       {(isAdmin || user?.role === 'scout') && (
+                       {canEdit && (
                          <Link to={`/players/${player.id}/edit`}>
                            <Button variant="ghost" size="icon" className="h-10 w-10 text-slate-500 hover:text-white hover:bg-slate-800 rounded-xl">
                              <Edit2 className="h-4 w-4" />
                            </Button>
                          </Link>
                        )}
-                      <Button 
-                        variant="ghost" 
-                        size="icon" 
-                        className={cn("h-10 w-10 text-slate-500 hover:text-red-500 hover:bg-slate-800 rounded-xl", !isAdmin && "hidden")}
-                        onClick={() => requestDelete(player.id)}
-                      >
-                        <Trash2 className="h-4 w-4" />
-                      </Button>
+                      {canDelete && (
+                        <Button 
+                          variant="ghost" 
+                          size="icon" 
+                          className="h-10 w-10 text-slate-500 hover:text-red-500 hover:bg-slate-800 rounded-xl"
+                          onClick={() => requestDelete(player.id)}
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      )}
                     </div>
                   </TableCell>
                 </TableRow>

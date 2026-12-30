@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 
 interface TeamPlayer {
   id: string;
@@ -33,6 +35,8 @@ interface InjuryRecord {
 }
 
 export default function Lesionados() {
+  const { user } = useAuthStore();
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(CLUB_TEAMS[0]);
   const [players, setPlayers] = useState<TeamPlayer[]>([]);
   const [injuries, setInjuries] = useState<InjuryRecord[]>([]);
@@ -123,6 +127,10 @@ export default function Lesionados() {
   };
 
   const handleDeleteInjury = (id: string, name: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (confirm(`¿Estás seguro de eliminar el registro médico de ${name}?`)) {
       const updated = injuries.filter(inj => inj.id !== id);
       saveInjuries(updated);
@@ -325,14 +333,16 @@ export default function Lesionados() {
                         <span>Recuperado</span>
                       </Button>
 
-                      <Button
-                        onClick={() => handleDeleteInjury(inj.id, inj.playerName)}
-                        variant="ghost"
-                        size="icon"
-                        className="h-7 w-7 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </Button>
+                      {canDelete && (
+                        <Button
+                          onClick={() => handleDeleteInjury(inj.id, inj.playerName)}
+                          variant="ghost"
+                          size="icon"
+                          className="h-7 w-7 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </Button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -369,14 +379,16 @@ export default function Lesionados() {
                     </p>
                   </div>
 
-                  <Button
-                    onClick={() => handleDeleteInjury(inj.id, inj.playerName)}
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8 text-slate-600 hover:text-red-400 hover:bg-red-500/10 rounded-lg shrink-0"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </Button>
+                  {canDelete && (
+                    <Button
+                      onClick={() => handleDeleteInjury(inj.id, inj.playerName)}
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 text-slate-600 hover:text-red-400 hover:bg-red-500/10 rounded-lg shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
                 </div>
               ))
             ) : (

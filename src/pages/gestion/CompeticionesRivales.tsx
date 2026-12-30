@@ -45,8 +45,12 @@ import {
   resolveCompetitionMatchDuration
 } from '@/lib/matchDuration';
 import RivalBadge from '@/components/partidos/RivalBadge';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 
 export default function CompeticionesRivales() {
+  const user = useAuthStore((s) => s.user);
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(CLUB_TEAMS[0]);
   const [config, setConfig] = useState<TeamCompetitionConfig>(() => 
     getTeamCompetitionConfig(CLUB_TEAMS[0])
@@ -196,6 +200,10 @@ export default function CompeticionesRivales() {
   };
 
   const handleDeleteRival = (rivalId: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     const updated = {
       ...config,
       rivals: config.rivals.filter(r => r.id !== rivalId)
@@ -218,6 +226,10 @@ export default function CompeticionesRivales() {
   };
 
   const handleResetTeamConfig = () => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     const isInfantilB = selectedTeam.trim().toUpperCase() === 'INFANTIL B';
     const message = isInfantilB
       ? `¿Restablecer ${selectedTeam} a los valores iniciales del Grupo 50 de Segunda Infantil?`
@@ -484,18 +496,20 @@ export default function CompeticionesRivales() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    onClick={handleResetTeamConfig}
-                    className="text-xs text-slate-400 hover:text-amber-400 flex items-center gap-1"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>Restablecer</span>
-                  </Button>
-                </div>
+                {canDelete && (
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={handleResetTeamConfig}
+                      className="text-xs text-slate-400 hover:text-amber-400 flex items-center gap-1"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Restablecer</span>
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
 
@@ -683,14 +697,16 @@ export default function CompeticionesRivales() {
                       >
                         <Shield className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        title="Eliminar equipo de la categoría"
-                        onClick={() => handleDeleteRival(rival.id)}
-                        className="p-1 rounded-lg text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          title="Eliminar equipo de la categoría"
+                          onClick={() => handleDeleteRival(rival.id)}
+                          className="p-1 rounded-lg text-slate-500 hover:text-red-400 hover:bg-red-500/10 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

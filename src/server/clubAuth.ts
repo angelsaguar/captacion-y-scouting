@@ -5,8 +5,10 @@ import { getFirestore } from "firebase-admin/firestore";
 export const EXPECTED_FIREBASE_PROJECT_ID = "gen-lang-client-0091658680";
 export const ADMIN_AUTHORIZED_EMAIL = "angel.saguar@telefonica.net";
 export const ALEJANDRO_AUTHORIZED_EMAIL = "asaguar04@gmail.com";
+export const JAVIER_AUTHORIZED_EMAIL = "javier.futbol@gmail.com";
 export const FIRESTORE_DATABASE_ID = "ai-studio-remixcaptacionys-b51f65a2-fce1-4849-a665-604b0915604c";
 export const SCOUT_ACCESS_DOCUMENT = "club_access/alejandro_scout";
+export const CLUB_USERS_COLLECTION = "club_users";
 
 const VALID_MODULES = new Set([
   "scouting",
@@ -73,6 +75,10 @@ if (getApps().length === 0) {
 
 const adminDb = getFirestore(undefined, FIRESTORE_DATABASE_ID);
 
+export function getAdminFirestoreDb() {
+  return adminDb;
+}
+
 export interface ServerScoutAccessState {
   email: string;
   uid: string;
@@ -81,7 +87,29 @@ export interface ServerScoutAccessState {
   allowedModules: string[];
 }
 
-export type ClubApplicationRole = "admin" | "scout";
+export interface ServerClubUserAccessState {
+  email: string;
+  uid: string;
+  uidLocked: boolean;
+  active: boolean;
+  role: "ADMIN" | "SCOUT_EDITOR";
+  allowedModules: string[];
+  nombre?: string;
+}
+
+export type ClubApplicationRole = "admin" | "scout" | "ADMIN" | "SCOUT_EDITOR";
+
+export function isClubAdminRole(role?: string | null): boolean {
+  return role === "admin" || role === "ADMIN";
+}
+
+export function clubUserEmailToDocId(email: string): string {
+  return email
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "_")
+    .slice(0, 128);
+}
 
 export interface ClubIdentity {
   uid: string;
@@ -119,11 +147,42 @@ export async function readScoutAccessFromFirestore(): Promise<ServerScoutAccessS
   };
 }
 
+export async function readClubUserAccessFromFirestore(
+  email: string
+): Promise<ServerClubUserAccessState | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  if (!cleanEmail) return null;
+  const docId = clubUserEmailToDocId(cleanEmail);
+  if (!docId) return null;
+  const snapshot = await adminDb.doc(`${CLUB_USERS_COLLECTION}/${docId}`).get();
+  if (!snapshot.exists) return null;
+  const data = snapshot.data() || {};
+  const role = data.role === "ADMIN" ? "ADMIN" : "SCOUT_EDITOR";
+  return {
+    email: typeof data.email === "string" ? data.email.trim().toLowerCase() : "",
+    uid: typeof data.uid === "string" ? data.uid.trim() : "",
+    uidLocked: data.uidLocked === true,
+    active: data.active === true,
+    role,
+    nombre: typeof data.nombre === "string" ? data.nombre.trim() : undefined,
+    allowedModules:
+      role === "ADMIN"
+        ? Array.from(VALID_MODULES)
+        : Array.isArray(data.allowedModules)
+          ? data.allowedModules.filter(
+              (module: unknown): module is string =>
+                typeof module === "string" && VALID_MODULES.has(module)
+            )
+          : [],
+  };
+}
+
 export function evaluateDecodedClubToken(
   decoded: DecodedIdToken | null | undefined,
   requiredModules: string[] = [],
   scoutAccess: ServerScoutAccessState | null = null,
-  adminUid: string = (process.env.CLUB_ADMIN_FIREBASE_UID || "").trim()
+  adminUid: string = (process.env.CLUB_ADMIN_FIREBASE_UID || "").trim(),
+  clubUserAccess: ServerClubUserAccessState | null = null
 ): ClubTokenVerificationResult {
   if (!decoded || !decoded.uid) {
     return { allowed: false, statusCode: 401, error: "No autenticado: Token inválido o ausente." };
@@ -148,19 +207,43 @@ export function evaluateDecodedClubToken(
     return { allowed: true, statusCode: 200, role: "admin", email, uid: decoded.uid };
   }
 
-  if (email !== ALEJANDRO_AUTHORIZED_EMAIL) {
+  if (email === ALEJANDRO_AUTHORIZED_EMAIL) {
+    if (!scoutAccess || scoutAccess.email !== ALEJANDRO_AUTHORIZED_EMAIL) {
+      return { allowed: false, statusCode: 403, error: "Perfil de observador inexistente o no válido." };
+    }
+    if (!scoutAccess.active) {
+      return { allowed: false, statusCode: 403, error: "La cuenta de observador está desactivada." };
+    }
+    if (!scoutAccess.uidLocked || !scoutAccess.uid || scoutAccess.uid !== decoded.uid) {
+      return { allowed: false, statusCode: 403, error: "El UID no coincide con el vínculo autorizado y sellado." };
+    }
+    if (requiredModules.length > 0 && !requiredModules.some((module) => scoutAccess.allowedModules.includes(module))) {
+      return {
+        allowed: false,
+        statusCode: 403,
+        error: "No está habilitado ninguno de los módulos requeridos: " + requiredModules.join(" / "),
+      };
+    }
+
+    return { allowed: true, statusCode: 200, role: "scout", email, uid: decoded.uid };
+  }
+
+  if (!clubUserAccess || clubUserAccess.email !== email) {
     return { allowed: false, statusCode: 403, error: "Cuenta no autorizada en Captación y Scouting." };
   }
-  if (!scoutAccess || scoutAccess.email !== ALEJANDRO_AUTHORIZED_EMAIL) {
-    return { allowed: false, statusCode: 403, error: "Perfil de observador inexistente o no válido." };
+  if (!clubUserAccess.active) {
+    return { allowed: false, statusCode: 403, error: "Tu cuenta se encuentra desactivada por el administrador." };
   }
-  if (!scoutAccess.active) {
-    return { allowed: false, statusCode: 403, error: "La cuenta de observador está desactivada." };
-  }
-  if (!scoutAccess.uidLocked || !scoutAccess.uid || scoutAccess.uid !== decoded.uid) {
+  if (!clubUserAccess.uidLocked || !clubUserAccess.uid || clubUserAccess.uid !== decoded.uid) {
     return { allowed: false, statusCode: 403, error: "El UID no coincide con el vínculo autorizado y sellado." };
   }
-  if (requiredModules.length > 0 && !requiredModules.some((module) => scoutAccess.allowedModules.includes(module))) {
+  if (clubUserAccess.role === "ADMIN") {
+    return { allowed: true, statusCode: 200, role: "ADMIN", email, uid: decoded.uid };
+  }
+  if (
+    requiredModules.length > 0 &&
+    !requiredModules.some((module) => clubUserAccess.allowedModules.includes(module))
+  ) {
     return {
       allowed: false,
       statusCode: 403,
@@ -168,7 +251,7 @@ export function evaluateDecodedClubToken(
     };
   }
 
-  return { allowed: true, statusCode: 200, role: "scout", email, uid: decoded.uid };
+  return { allowed: true, statusCode: 200, role: "SCOUT_EDITOR", email, uid: decoded.uid };
 }
 
 /**
@@ -222,9 +305,14 @@ export async function verifyClubIdToken(token: string): Promise<DecodedIdToken> 
   }
 }
 
+export interface AuthorizeClubRequestOptions {
+  adminOnly?: boolean;
+}
+
 export async function authorizeClubRequest(
   authorizationHeader: string | string[] | undefined,
-  requiredModules: string[] = []
+  requiredModules: string[] = [],
+  options: AuthorizeClubRequestOptions = {}
 ): Promise<AuthorizationResult> {
   if (typeof authorizationHeader !== "string" || !authorizationHeader.startsWith("Bearer ")) {
     return { ok: false, statusCode: 401, error: "No autenticado: se requiere una sesión válida." };
@@ -243,8 +331,10 @@ export async function authorizeClubRequest(
     return { ok: false, statusCode: failure.statusCode || 503, error: failure.message || "No se pudo comprobar la sesión con Firebase. Inténtalo de nuevo." };
   }
 
+  const cleanEmail = (decoded.email || "").trim().toLowerCase();
   let scoutAccess: ServerScoutAccessState | null = null;
-  if ((decoded.email || "").trim().toLowerCase() === ALEJANDRO_AUTHORIZED_EMAIL) {
+  let clubUserAccess: ServerClubUserAccessState | null = null;
+  if (cleanEmail === ALEJANDRO_AUTHORIZED_EMAIL) {
     try {
       scoutAccess = await readScoutAccessFromFirestore();
     } catch {
@@ -254,14 +344,38 @@ export async function authorizeClubRequest(
         error: "No se pudo verificar el perfil de acceso. Inténtalo de nuevo.",
       };
     }
+  } else if (cleanEmail !== ADMIN_AUTHORIZED_EMAIL && cleanEmail) {
+    try {
+      clubUserAccess = await readClubUserAccessFromFirestore(cleanEmail);
+    } catch {
+      return {
+        ok: false,
+        statusCode: 503,
+        error: "No se pudo verificar el perfil de acceso. Inténtalo de nuevo.",
+      };
+    }
   }
 
-  const evaluation = evaluateDecodedClubToken(decoded, requiredModules, scoutAccess);
+  const evaluation = evaluateDecodedClubToken(
+    decoded,
+    requiredModules,
+    scoutAccess,
+    undefined,
+    clubUserAccess
+  );
   if (!evaluation.allowed || !evaluation.uid || !evaluation.email || !evaluation.role) {
     return {
       ok: false,
       statusCode: evaluation.statusCode === 200 ? 403 : evaluation.statusCode,
       error: evaluation.error || "Acceso no autorizado.",
+    };
+  }
+
+  if (options.adminOnly && !isClubAdminRole(evaluation.role)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: "Acceso restringido exclusivamente al Administrador Principal (angel.saguar@telefonica.net).",
     };
   }
 
@@ -275,15 +389,30 @@ export async function authorizeClubRequest(
   };
 }
 
+function normalizeOriginFromHost(rawHost: string | undefined): string {
+  const trimmed = (rawHost || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("https://") || trimmed.startsWith("http://")) {
+    return trimmed.replace(/\/+$/, "");
+  }
+  return `https://${trimmed.replace(/\/+$/, "")}`;
+}
+
 export function getAllowedApiOrigins(): Set<string> {
   const configured = (process.env.APP_ALLOWED_ORIGINS || "")
     .split(",")
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ""))
     .filter(Boolean);
+  const vercelOrigins = [
+    normalizeOriginFromHost(process.env.VERCEL_URL),
+    normalizeOriginFromHost(process.env.VERCEL_BRANCH_URL),
+    normalizeOriginFromHost(process.env.VERCEL_PROJECT_PRODUCTION_URL),
+  ].filter(Boolean);
   return new Set([
     "https://captacion-y-scouting.vercel.app",
     "http://localhost:3000",
     "http://localhost:5173",
+    ...vercelOrigins,
     ...configured,
   ]);
 }

@@ -19,6 +19,7 @@ import {
   isRouteAllowedForUser,
   isStrictAdminEmail,
   isStrictAlejandroEmail,
+  isStrictJavierEmail,
   mergeAndFilterTeamSessionsForTargetTeam,
 } from './src/lib/clubAccessAndSync';
 import {
@@ -119,11 +120,13 @@ describe('Auditoría de Seguridad Previa a Publicación – Captación y Scoutin
   });
 
   describe('2. Autorización Zero-Trust: Exclusivamente 2 Cuentas y Permisos Desactivados por Defecto', () => {
-    it('autoriza únicamente a angel.saguar@telefonica.net (ADMIN) y asaguar04@gmail.com (SCOUT) y revoca a Santi, Javier y terceros', () => {
+    it('autoriza únicamente a angel.saguar@telefonica.net (ADMIN), asaguar04@gmail.com (SCOUT) y javier.futbol@gmail.com (SCOUT_EDITOR) y revoca a terceros', () => {
       assert.equal(isStrictAdminEmail('angel.saguar@telefonica.net'), true);
       assert.equal(isStrictAlejandroEmail('asaguar04@gmail.com'), true);
+      assert.equal(isStrictJavierEmail('javier.futbol@gmail.com'), true);
       assert.equal(isAuthorizedClubEmail('angel.saguar@telefonica.net'), true);
       assert.equal(isAuthorizedClubEmail('asaguar04@gmail.com'), true);
+      assert.equal(isAuthorizedClubEmail('javier.futbol@gmail.com'), true);
 
       assert.equal(isAuthorizedClubEmail('santi@gmail.com'), false);
       assert.equal(isAuthorizedClubEmail('javier.asensio@gmail.com'), false);

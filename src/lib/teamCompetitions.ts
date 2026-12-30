@@ -3,6 +3,7 @@ import { RIVAL_TEAMS } from '@/data/rivalStatsData';
 import { RivalTeam } from '@/types/rivals';
 import { MatchActaRecord, TeamCompetitionConfig } from '@/types/competitions';
 import { resolveCompetitionMatchDuration } from './matchDuration';
+import { assertCanDeleteIfActorActive } from './permissions';
 import {
   COMPETITION_MATCHES_STORE,
   isRffmIndexedDbAvailable,
@@ -728,12 +729,14 @@ export function getTeamRivals(teamName: string): RivalTeam[] {
 }
 
 export function resetTeamCompetitionConfig(teamName: string): TeamCompetitionConfig {
+  assertCanDeleteIfActorActive('restablecer la configuración de competición');
   const fresh = createDefaultConfigForTeam(teamName);
   saveTeamCompetitionConfig(fresh);
   return fresh;
 }
 
 export function resetAllTeamCompetitionConfigs(): Record<string, TeamCompetitionConfig> {
+  assertCanDeleteIfActorActive('restablecer todas las configuraciones de competición');
   const result: Record<string, TeamCompetitionConfig> = {};
   CLUB_TEAMS.forEach(team => {
     result[team] = createDefaultConfigForTeam(team);

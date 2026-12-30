@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { Navigate } from 'react-router-dom';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { supabase } from '@/lib/supabase';
 import {
@@ -6,6 +7,8 @@ import {
   getScoutingLocalPlayers,
 } from '@/lib/scoutingPlayersStore';
 import { User, Observer, CLUB_TEAMS } from '@/types';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canManageUsers, isAdminUser } from '@/lib/permissions';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -17,6 +20,7 @@ import {
   CloudUpload,
   CheckCircle,
   AlertCircle,
+  AlertTriangle,
   Scale,
   Dumbbell,
   Calendar,
@@ -30,6 +34,10 @@ import {
   Laptop,
   KeyRound,
   Upload,
+  Pencil,
+  RotateCcw,
+  Check,
+  X,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -38,14 +46,27 @@ import { getObservers, addObserver, deleteObserver } from '@/lib/observers';
 import {
   ADMIN_EMAIL,
   ALEJANDRO_EMAIL,
+  ALL_CLUB_MODULES,
   CLUB_MODULES,
   ClubModuleId,
+  ClubUserAccessRecord,
+  ClubUserRole,
+  ClubUserSyncError,
   DEFAULT_ALEJANDRO_ACCESS,
+  JAVIER_EMAIL,
+  ListClubUsersResponse,
   ScoutAccessConfig,
   ensureAlejandroAccessInitializedByAdmin,
+  ensureJavierAccessInitializedByAdmin,
   getAlejandroAccessConfig,
+  isStrictAdminEmail,
+  isStrictAlejandroEmail,
+  isStrictJavierEmail,
+  listClubUsersWithSyncStatusByAdmin,
+  retryClubUserSyncByAdmin,
   syncAllClubDataWithFirestore,
   updateAlejandroAccessByAdmin,
+  upsertClubUserByAdmin,
 } from '@/lib/clubAccessAndSync';
 import {
   EncryptedBackupEnvelope,
@@ -63,6 +84,7 @@ import {
 } from '@/lib/firestoreMatches';
 
 export default function Admin() {
+  const { user: currentUser } = useAuthStore();
   const [users, setUsers] = useState<User[]>([]);
   const [observers, setObservers] = useState<Observer[]>([]);
   const [, setLoading] = useState(true);
@@ -70,6 +92,29 @@ export default function Admin() {
   // States for observer management form (historical catalog for player report attribution)
   const [newObsName, setNewObsName] = useState('');
   const [savingObs, setSavingObs] = useState(false);
+
+  // Multi-user RBAC (/club_users + public.users via /api/admin/users)
+  // Inputs intentionally start empty: no assistant accounts are invented or prefilled.
+  const [clubUsers, setClubUsers] = useState<ClubUserAccessRecord[]>([]);
+  const [clubUsersLoading, setClubUsersLoading] = useState(false);
+  const [clubUsersError, setClubUsersError] = useState<string | null>(null);
+  const [supabaseSyncMeta, setSupabaseSyncMeta] = useState<Omit<
+    ListClubUsersResponse,
+    'users' | 'scoutAccess'
+  > | null>(null);
+  const [savingClubUser, setSavingClubUser] = useState(false);
+  const [retryingEmail, setRetryingEmail] = useState<string | null>(null);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteNombre, setInviteNombre] = useState('');
+  const [inviteRole, setInviteRole] = useState<ClubUserRole>('SCOUT_EDITOR');
+  const [inviteModules, setInviteModules] = useState<ClubModuleId[]>([...ALL_CLUB_MODULES]);
+
+  // Inline edit state for existing users
+  const [editingEmail, setEditingEmail] = useState<string | null>(null);
+  const [editNombre, setEditNombre] = useState('');
+  const [editRole, setEditRole] = useState<ClubUserRole>('SCOUT_EDITOR');
+  const [editActive, setEditActive] = useState(true);
+  const [editModules, setEditModules] = useState<ClubModuleId[]>([...ALL_CLUB_MODULES]);
 
   // Alejandro (asaguar04@gmail.com) Access & Module Permissions state
   const [scoutConfig, setScoutConfig] = useState<ScoutAccessConfig>(DEFAULT_ALEJANDRO_ACCESS);
@@ -186,17 +231,86 @@ export default function Admin() {
     });
   };
 
-  useEffect(() => {
-    async function loadData() {
+  const refreshClubUsers = async (): Promise<ListClubUsersResponse | null> => {
+    setClubUsersLoading(true);
+    try {
+      const res = await listClubUsersWithSyncStatusByAdmin();
+      setClubUsers(res.users);
+      setSupabaseSyncMeta({
+        supabaseConfigured: res.supabaseConfigured,
+        supabaseMissingServiceKey: res.supabaseMissingServiceKey,
+        ...(res.supabaseError ? { supabaseError: res.supabaseError } : {}),
+      });
+      setClubUsersError(null);
       try {
         const { data: usersData } = await supabase.from('users').select('*');
         if (usersData) setUsers(usersData);
+      } catch {
+        // Ignore optional local/historical table refresh error
+      }
+      return res;
+    } catch (err: any) {
+      const msg = err?.message || 'No se pudo consultar el estado de usuarios en el servidor.';
+      setClubUsersError(msg);
+      console.warn('Error refreshing /api/admin/users:', err);
+      return null;
+    } finally {
+      setClubUsersLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!canManageUsers(currentUser)) return;
+    async function loadData() {
+      try {
+        try {
+          const { data: usersData } = await supabase.from('users').select('*');
+          if (usersData) setUsers(usersData);
+        } catch {
+          // Ignore optional historical table read error
+        }
 
         const observersList = await getObservers();
         setObservers(observersList);
 
         const initializedCfg = await ensureAlejandroAccessInitializedByAdmin();
         setScoutConfig(initializedCfg);
+
+        await ensureJavierAccessInitializedByAdmin(initializedCfg.allowedModules);
+
+        let listRes = await refreshClubUsers();
+        let javierRow = listRes?.users.find((u) => isStrictJavierEmail(u.email));
+
+        const javierNeedsProvisionOrModules =
+          !javierRow ||
+          (javierRow.role === 'SCOUT_EDITOR' &&
+            javierRow.allowedModules.length === 0 &&
+            initializedCfg.allowedModules.length > 0);
+
+        if (javierNeedsProvisionOrModules) {
+          await upsertClubUserByAdmin({
+            email: JAVIER_EMAIL,
+            nombre: javierRow?.nombre || 'Javier',
+            role: 'SCOUT_EDITOR',
+            active: javierRow?.active ?? true,
+            allowedModules: [...initializedCfg.allowedModules],
+          }).catch(() => undefined);
+          listRes = await refreshClubUsers();
+          javierRow = listRes?.users.find((u) => isStrictJavierEmail(u.email));
+        }
+
+        if (
+          javierRow &&
+          (javierRow.syncState?.status === 'pending_supabase' ||
+            javierRow.syncState?.status === 'mismatch') &&
+          listRes?.supabaseConfigured &&
+          !listRes.supabaseMissingServiceKey &&
+          !listRes.supabaseError
+        ) {
+          await retryClubUserSyncByAdmin(javierRow)
+            .then(() => refreshClubUsers())
+            .catch(() => undefined);
+        }
       } catch (err) {
         console.error('Failed to load initial admin data:', err);
       } finally {
@@ -205,7 +319,310 @@ export default function Admin() {
     }
     loadData();
     loadLocalCounts();
-  }, []);
+  }, [currentUser]);
+
+  if (!canManageUsers(currentUser)) {
+    return <Navigate to="/" replace />;
+  }
+
+  const handleToggleInviteModule = (modId: ClubModuleId) => {
+    setInviteModules((prev) =>
+      prev.includes(modId) ? prev.filter((m) => m !== modId) : [...prev, modId]
+    );
+  };
+
+  const handleToggleEditModule = (modId: ClubModuleId) => {
+    setEditModules((prev) =>
+      prev.includes(modId) ? prev.filter((m) => m !== modId) : [...prev, modId]
+    );
+  };
+
+  const reportSyncOutcome = (saved: ClubUserAccessRecord, syncedMessage: string): boolean => {
+    if (saved.syncState?.status === 'synced') {
+      toast.success(syncedMessage);
+      return true;
+    }
+    toast.warning(
+      `Guardado en Firestore para ${saved.email}, pero la sincronización con Supabase public.users NO está completada (${saved.syncState?.detail || 'entorno sin Supabase configurado'}).`
+    );
+    return false;
+  };
+
+  const handleRegisterClubUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canManageUsers(currentUser)) {
+      toast.error('Permiso denegado: solo el Administrador Principal puede gestionar usuarios.');
+      return;
+    }
+
+    const cleanEmail = inviteEmail.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      toast.error('Introduce un correo electrónico válido (Google o cuenta autorizada).');
+      return;
+    }
+    if (isStrictAlejandroEmail(cleanEmail)) {
+      toast.info(
+        `El acceso de ${ALEJANDRO_EMAIL} se gestiona en su tarjeta dedicada más abajo.`
+      );
+      return;
+    }
+    if (isStrictAdminEmail(cleanEmail)) {
+      toast.error(
+        `La cuenta del Administrador Principal (${ADMIN_EMAIL}) está protegida y no puede darse de alta ni modificarse desde este formulario.`
+      );
+      return;
+    }
+    if (clubUsers.some((u) => u.email.trim().toLowerCase() === cleanEmail)) {
+      toast.error(
+        `El correo ${cleanEmail} ya existe en la lista. Edita, activa o reintenta su sincronización desde su tarjeta inferior para evitar duplicados.`
+      );
+      return;
+    }
+
+    setSavingClubUser(true);
+    try {
+      const saved = await upsertClubUserByAdmin({
+        email: cleanEmail,
+        nombre: inviteNombre.trim() || undefined,
+        role: inviteRole,
+        active: true,
+        allowedModules: inviteRole === 'ADMIN' ? [...ALL_CLUB_MODULES] : inviteModules,
+      });
+      await refreshClubUsers();
+      setInviteEmail('');
+      setInviteNombre('');
+      setInviteRole('SCOUT_EDITOR');
+      setInviteModules([...ALL_CLUB_MODULES]);
+      reportSyncOutcome(
+        saved,
+        `Alta completada y sincronizada (Firestore + Supabase) para ${cleanEmail}. Se vinculará su UID en su primer inicio de sesión.`
+      );
+    } catch (err: any) {
+      toast.error(
+        err?.message ||
+          'El alta no se ha completado porque falló la sincronización entre Firestore y Supabase.'
+      );
+      if (err instanceof ClubUserSyncError && err.syncState?.firestoreSynced) {
+        await refreshClubUsers();
+        setInviteEmail('');
+        setInviteNombre('');
+        setInviteRole('SCOUT_EDITOR');
+        setInviteModules([...ALL_CLUB_MODULES]);
+      }
+    } finally {
+      setSavingClubUser(false);
+    }
+  };
+
+  const handleStartEditClubUser = (target: ClubUserAccessRecord) => {
+    if (isStrictAdminEmail(target.email)) return;
+    setEditingEmail(target.email);
+    setEditNombre(target.nombre || '');
+    setEditRole(target.role);
+    setEditActive(target.active);
+    setEditModules(
+      target.role === 'ADMIN' ? [...ALL_CLUB_MODULES] : [...target.allowedModules]
+    );
+  };
+
+  const handleCancelEditClubUser = () => {
+    setEditingEmail(null);
+    setEditNombre('');
+  };
+
+  const handleSaveEditClubUser = async (target: ClubUserAccessRecord) => {
+    if (!canManageUsers(currentUser) || isStrictAdminEmail(target.email)) return;
+    setSavingClubUser(true);
+    try {
+      const saved = await upsertClubUserByAdmin({
+        email: target.email,
+        nombre: editNombre.trim() || target.nombre,
+        role: editRole,
+        active: editActive,
+        allowedModules: editRole === 'ADMIN' ? [...ALL_CLUB_MODULES] : editModules,
+      });
+      await refreshClubUsers();
+      setEditingEmail(null);
+      reportSyncOutcome(
+        saved,
+        `Usuario ${target.email} actualizado y sincronizado en Firestore y Supabase.`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Error al guardar cambios del usuario');
+      if (err instanceof ClubUserSyncError && err.syncState?.firestoreSynced) {
+        await refreshClubUsers();
+      }
+    } finally {
+      setSavingClubUser(false);
+    }
+  };
+
+  const handleToggleClubUserActive = async (target: ClubUserAccessRecord) => {
+    if (!canManageUsers(currentUser)) return;
+    if (isStrictAdminEmail(target.email)) {
+      toast.error('El Administrador Principal no puede ser suspendido.');
+      return;
+    }
+    setSavingClubUser(true);
+    try {
+      const saved = await upsertClubUserByAdmin({
+        email: target.email,
+        active: !target.active,
+      });
+      await refreshClubUsers();
+      reportSyncOutcome(
+        saved,
+        !target.active
+          ? `Acceso reactivado y sincronizado para ${target.email}.`
+          : `Acceso suspendido y sincronizado para ${target.email}.`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Error al cambiar estado del usuario');
+      if (err instanceof ClubUserSyncError && err.syncState?.firestoreSynced) {
+        await refreshClubUsers();
+      }
+    } finally {
+      setSavingClubUser(false);
+    }
+  };
+
+  const handleSwitchClubUserRole = async (target: ClubUserAccessRecord) => {
+    if (!canManageUsers(currentUser) || isStrictAdminEmail(target.email)) return;
+    const nextRole: ClubUserRole = target.role === 'ADMIN' ? 'SCOUT_EDITOR' : 'ADMIN';
+    setSavingClubUser(true);
+    try {
+      const saved = await upsertClubUserByAdmin({
+        email: target.email,
+        role: nextRole,
+        allowedModules: nextRole === 'ADMIN' ? [...ALL_CLUB_MODULES] : target.allowedModules,
+      });
+      await refreshClubUsers();
+      reportSyncOutcome(
+        saved,
+        `Rol de ${target.email} actualizado a ${nextRole} y sincronizado en Firestore y Supabase.`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Error al cambiar rol del usuario');
+      if (err instanceof ClubUserSyncError && err.syncState?.firestoreSynced) {
+        await refreshClubUsers();
+      }
+    } finally {
+      setSavingClubUser(false);
+    }
+  };
+
+  const handleToggleClubUserModule = async (
+    target: ClubUserAccessRecord,
+    moduleId: ClubModuleId
+  ) => {
+    if (!canManageUsers(currentUser) || isStrictAdminEmail(target.email)) return;
+    const exists = target.allowedModules.includes(moduleId);
+    const nextModules = exists
+      ? target.allowedModules.filter((m) => m !== moduleId)
+      : [...target.allowedModules, moduleId];
+    setSavingClubUser(true);
+    try {
+      const saved = await upsertClubUserByAdmin({
+        email: target.email,
+        allowedModules: nextModules,
+      });
+      await refreshClubUsers();
+      reportSyncOutcome(
+        saved,
+        `Módulos de ${target.email} actualizados y sincronizados.`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Error al actualizar módulos del usuario');
+      if (err instanceof ClubUserSyncError && err.syncState?.firestoreSynced) {
+        await refreshClubUsers();
+      }
+    } finally {
+      setSavingClubUser(false);
+    }
+  };
+
+  const handleResetClubUserUid = async (target: ClubUserAccessRecord) => {
+    if (!canManageUsers(currentUser) || isStrictAdminEmail(target.email)) return;
+    if (
+      !confirm(
+        `¿Desbloquear el vínculo UID de ${target.email}? Se volverá a sellar automáticamente en su próximo inicio de sesión.`
+      )
+    ) {
+      return;
+    }
+    setSavingClubUser(true);
+    try {
+      const saved = await upsertClubUserByAdmin({
+        email: target.email,
+        resetUidBinding: true,
+      });
+      await refreshClubUsers();
+      reportSyncOutcome(
+        saved,
+        `Vínculo UID reiniciado y sincronizado para ${target.email}.`
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Error al reiniciar vínculo UID');
+      if (err instanceof ClubUserSyncError && err.syncState?.firestoreSynced) {
+        await refreshClubUsers();
+      }
+    } finally {
+      setSavingClubUser(false);
+    }
+  };
+
+  const handleRetryClubUserSync = async (target: ClubUserAccessRecord) => {
+    if (!canManageUsers(currentUser)) return;
+    setRetryingEmail(target.email);
+    setSavingClubUser(true);
+    try {
+      const saved = await retryClubUserSyncByAdmin(target);
+      await refreshClubUsers();
+      reportSyncOutcome(
+        saved,
+        `Sincronización recuperada: ${target.email} está sincronizado en Firestore y Supabase.`
+      );
+    } catch (err: any) {
+      toast.error(
+        err?.message || `No se pudo recuperar la sincronización para ${target.email}.`
+      );
+      await refreshClubUsers();
+    } finally {
+      setRetryingEmail(null);
+      setSavingClubUser(false);
+    }
+  };
+
+  const handleRetryAllPendingSync = async () => {
+    if (!canManageUsers(currentUser)) return;
+    const pending = clubUsers.filter(
+      (u) => u.syncState && u.syncState.status !== 'synced'
+    );
+    if (pending.length === 0) return;
+    setRetryingEmail('ALL');
+    setSavingClubUser(true);
+    let okCount = 0;
+    let failCount = 0;
+    for (const u of pending) {
+      try {
+        const res = await retryClubUserSyncByAdmin(u);
+        if (res.syncState?.status === 'synced') okCount += 1;
+        else failCount += 1;
+      } catch {
+        failCount += 1;
+      }
+    }
+    await refreshClubUsers();
+    setRetryingEmail(null);
+    setSavingClubUser(false);
+    if (failCount === 0 && okCount > 0) {
+      toast.success(`${okCount} usuario(s) sincronizados correctamente en Firestore y Supabase.`);
+    } else {
+      toast.error(
+        `Sincronización parcial: ${okCount} completado(s), ${failCount} todavía pendiente(s) o con error.`
+      );
+    }
+  };
 
   const handleToggleModuleForAlejandro = async (moduleId: ClubModuleId) => {
     setSavingScoutAccess(true);
@@ -797,7 +1214,7 @@ export default function Admin() {
             Administración y Blindaje de Seguridad
           </h1>
           <p className="text-slate-400 text-sm">
-            Control exclusivo de las 2 cuentas autorizadas, permisos por módulo de Alejandro, copia externa cifrada AES-256-GCM y sincronización Mac ↔ iPad.
+            Control exclusivo de las cuentas autorizadas (Ángel, Alejandro, Javier y ayudantes), permisos por módulo, copia externa cifrada AES-256-GCM y sincronización Mac ↔ iPad.
           </p>
         </div>
         <Button
@@ -825,12 +1242,18 @@ export default function Admin() {
         <Card className="bg-slate-900/90 border-slate-800 shadow-lg">
           <CardHeader className="flex flex-row items-center justify-between pb-2">
             <CardTitle className="text-xs font-bold uppercase text-slate-400 tracking-widest">
-              Cuentas Autorizadas (Zero-Trust)
+              Cuentas Autorizadas (RBAC)
             </CardTitle>
             <ShieldCheck className="w-4 h-4 text-emerald-400" />
           </CardHeader>
           <CardContent className="space-y-2">
-            <div className="text-2xl font-black text-white">2 Exclusivas</div>
+            <div className="text-2xl font-black text-white">
+              {(scoutConfig?.active !== false ? 2 : 1) +
+                clubUsers.filter(
+                  (u) => !isStrictAdminEmail(u.email) && !isStrictAlejandroEmail(u.email) && u.active
+                ).length}{' '}
+              Activas
+            </div>
             <div className="text-xs text-slate-300 space-y-1">
               <div className="flex items-center justify-between">
                 <span className="font-mono text-emerald-400">{ADMIN_EMAIL}</span>
@@ -844,6 +1267,24 @@ export default function Admin() {
                   SCOUT
                 </Badge>
               </div>
+              {clubUsers
+                .filter((u) => !isStrictAdminEmail(u.email) && !isStrictAlejandroEmail(u.email))
+                .map((cu) => (
+                  <div key={cu.id} className="flex items-center justify-between">
+                    <span className="font-mono text-cyan-300 truncate max-w-[190px]">
+                      {cu.email}
+                    </span>
+                    <Badge
+                      className={
+                        cu.active
+                          ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30 text-[10px]'
+                          : 'bg-red-500/20 text-red-300 border-red-500/30 text-[10px]'
+                      }
+                    >
+                      {cu.active ? cu.role : 'SUSPENDIDO'}
+                    </Badge>
+                  </div>
+                ))}
             </div>
           </CardContent>
         </Card>
@@ -883,6 +1324,476 @@ export default function Admin() {
           </CardContent>
         </Card>
       </div>
+
+      {/* SECTION 0: MULTI-USER RBAC MANAGEMENT (/club_users + Supabase public.users) */}
+      <Card
+        className="border border-cyan-500/30 bg-slate-900/90 shadow-xl rounded-2xl overflow-hidden"
+        id="club-users-rbac-card"
+      >
+        <CardHeader className="border-b border-slate-800 bg-slate-950/80 py-5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shrink-0">
+                <Users2 className="w-5 h-5" />
+              </div>
+              <div>
+                <CardTitle className="text-lg font-bold text-white">
+                  Gestión de Usuarios y Permisos (Ayudantes y Administradores)
+                </CardTitle>
+                <p className="text-xs text-slate-400 mt-1">
+                  Firestore actúa como registro maestro de permisos y cada operación se sincroniza en el backend con Supabase <code className="text-cyan-300">public.users</code>. Los ayudantes con rol <strong className="text-cyan-300">SCOUT_EDITOR</strong> tienen <strong className="text-amber-300">eliminación y administración bloqueadas</strong>.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {clubUsers.some((u) => u.syncState && u.syncState.status !== 'synced') && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={savingClubUser || clubUsersLoading}
+                  onClick={handleRetryAllPendingSync}
+                  className="text-xs border-amber-500/40 text-amber-300 hover:bg-amber-950/40"
+                  id="retry-all-sync-btn"
+                >
+                  <RotateCcw
+                    className={`w-3.5 h-3.5 mr-1.5 ${retryingEmail === 'ALL' ? 'animate-spin' : ''}`}
+                  />
+                  Reintentar pendientes
+                </Button>
+              )}
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={clubUsersLoading || savingClubUser}
+                onClick={refreshClubUsers}
+                className="text-xs border-slate-700 text-slate-200"
+                id="refresh-club-users-btn"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 mr-1.5 ${clubUsersLoading ? 'animate-spin' : ''}`}
+                />
+                Actualizar estado
+              </Button>
+            </div>
+          </div>
+        </CardHeader>
+
+        <CardContent className="p-6 space-y-6">
+          {clubUsersError && (
+            <div
+              className="p-3.5 rounded-xl bg-red-950/40 border border-red-500/40 text-xs text-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              id="club-users-error-banner"
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{clubUsersError}</span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={refreshClubUsers}
+                className="text-xs border-red-500/40 text-red-200 shrink-0"
+              >
+                Reintentar
+              </Button>
+            </div>
+          )}
+
+          {supabaseSyncMeta &&
+            (supabaseSyncMeta.supabaseMissingServiceKey ||
+              !supabaseSyncMeta.supabaseConfigured ||
+              supabaseSyncMeta.supabaseError) && (
+              <div
+                className="p-3.5 rounded-xl bg-amber-950/30 border border-amber-500/40 text-xs text-amber-200 flex items-start gap-2.5"
+                id="club-users-sync-warning-banner"
+              >
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-bold">
+                    {supabaseSyncMeta.supabaseMissingServiceKey
+                      ? 'Falta la clave de servicio de Supabase en el servidor'
+                      : !supabaseSyncMeta.supabaseConfigured
+                        ? 'Supabase remoto no está configurado en este entorno'
+                        : 'Error al consultar public.users en Supabase'}
+                  </div>
+                  <div className="text-amber-300/90">
+                    {supabaseSyncMeta.supabaseError ||
+                      'Ningún alta o modificación se dará por completada mientras la sincronización con Supabase no finalice correctamente.'}
+                  </div>
+                </div>
+              </div>
+            )}
+
+          <form
+            onSubmit={handleRegisterClubUser}
+            className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-4"
+            id="register-assistant-form"
+          >
+            <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
+              Habilitar Nuevo Ayudante o Administrador por Correo Electrónico
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <Input
+                type="email"
+                placeholder="Correo electrónico autorizado..."
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                className="bg-slate-900 border-slate-700 text-white text-sm"
+                id="assistant-email-input"
+              />
+              <Input
+                type="text"
+                placeholder="Nombre completo (opcional)..."
+                value={inviteNombre}
+                onChange={(e) => setInviteNombre(e.target.value)}
+                className="bg-slate-900 border-slate-700 text-white text-sm"
+                id="assistant-name-input"
+              />
+              <div className="flex gap-2">
+                <select
+                  value={inviteRole}
+                  onChange={(e) => setInviteRole(e.target.value as ClubUserRole)}
+                  className="flex-1 rounded-md bg-slate-900 border border-slate-700 text-white text-sm px-3 h-10"
+                  id="assistant-role-select"
+                >
+                  <option value="SCOUT_EDITOR">SCOUT_EDITOR (Ayudante sin borrado)</option>
+                  <option value="ADMIN">ADMIN (Control total)</option>
+                </select>
+                <Button
+                  type="submit"
+                  disabled={savingClubUser}
+                  className="bg-cyan-600 hover:bg-cyan-500 text-white font-bold shrink-0"
+                  id="register-assistant-btn"
+                >
+                  <Plus className="w-4 h-4 mr-1.5" /> Habilitar
+                </Button>
+              </div>
+            </div>
+
+            {inviteRole === 'SCOUT_EDITOR' && (
+              <div className="space-y-2">
+                <div className="text-[11px] font-semibold text-slate-400">
+                  Módulos habilitados para el ayudante (puede trabajar en todos sin permisos de borrado):
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {CLUB_MODULES.map((mod) => {
+                    const checked = inviteModules.includes(mod.id);
+                    return (
+                      <button
+                        key={mod.id}
+                        type="button"
+                        onClick={() => handleToggleInviteModule(mod.id)}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                          checked
+                            ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
+                            : 'bg-slate-900 text-slate-400 border-slate-700'
+                        }`}
+                      >
+                        {checked ? '✓ ' : ''}
+                        {mod.label.split(' (')[0]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </form>
+
+          <div className="space-y-3">
+            {clubUsers.length === 0 ? (
+              <div className="p-4 rounded-xl bg-slate-950/60 border border-slate-800 text-xs text-slate-400">
+                No hay ayudantes adicionales registrados todavía en <code className="text-cyan-300">/club_users</code>. Introduce arriba los correos autorizados cuando quieras habilitarlos.
+              </div>
+            ) : (
+              clubUsers.map((cu) => {
+                const isPrimary = isStrictAdminEmail(cu.email);
+                const isEditing = editingEmail === cu.email;
+                const syncStatus = cu.syncState?.status;
+                const needsRetry = Boolean(cu.syncState && syncStatus !== 'synced');
+
+                const syncBadgeClass =
+                  syncStatus === 'synced'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                    : syncStatus === 'supabase_error' || syncStatus === 'firestore_error'
+                      ? 'bg-red-500/20 text-red-300 border-red-500/40'
+                      : 'bg-amber-500/20 text-amber-300 border-amber-500/40';
+
+                const syncLabel =
+                  syncStatus === 'synced'
+                    ? '✓ Firestore + Supabase OK'
+                    : syncStatus === 'pending_supabase'
+                      ? '⚠ Pendiente Supabase'
+                      : syncStatus === 'mismatch'
+                        ? `⚠ Desincronizado${
+                            cu.syncState?.mismatchFields?.length
+                              ? ` (${cu.syncState.mismatchFields.join(', ')})`
+                              : ''
+                          }`
+                        : syncStatus === 'supabase_error'
+                          ? '✗ Error Supabase'
+                          : syncStatus === 'supabase_not_configured'
+                            ? '⚠ Sin Supabase remoto'
+                            : syncStatus === 'firestore_error'
+                              ? '✗ Error Firestore'
+                              : 'Estado desconocido';
+
+                return (
+                  <div
+                    key={cu.id}
+                    className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-col gap-3"
+                  >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-bold text-sm text-white">{cu.nombre}</span>
+                          <span className="font-mono text-xs text-cyan-300 break-all">
+                            {cu.email}
+                          </span>
+                          <Badge
+                            className={
+                              cu.role === 'ADMIN'
+                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px]'
+                                : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40 text-[10px]'
+                            }
+                          >
+                            {cu.role === 'ADMIN' ? 'ADMIN' : 'SCOUT_EDITOR (SIN BORRADO)'}
+                          </Badge>
+                          <Badge
+                            className={
+                              cu.active
+                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 text-[10px]'
+                                : 'bg-red-500/20 text-red-300 border-red-500/40 text-[10px]'
+                            }
+                          >
+                            {cu.active ? 'ACTIVO' : 'SUSPENDIDO'}
+                          </Badge>
+                          {cu.syncState && (
+                            <Badge className={`${syncBadgeClass} text-[10px]`}>
+                              {syncLabel}
+                            </Badge>
+                          )}
+                          {isPrimary && (
+                            <Badge className="bg-emerald-950 text-emerald-300 border-emerald-500/40 text-[10px]">
+                              <Lock className="w-2.5 h-2.5 mr-1" /> ADMIN PRINCIPAL PROTEGIDO
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 font-mono break-all">
+                          UID Firebase:{' '}
+                          {cu.uidLocked && cu.uid
+                            ? `${cu.uid} (Sellado)`
+                            : 'Pendiente de primer inicio de sesión con correo verificado'}
+                        </div>
+                        {needsRetry && cu.syncState?.detail && (
+                          <div className="text-[11px] text-amber-300/90">
+                            {cu.syncState.detail}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {needsRetry && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            disabled={savingClubUser}
+                            onClick={() => handleRetryClubUserSync(cu)}
+                            className="text-xs border-amber-500/40 text-amber-300 hover:bg-amber-950/40"
+                          >
+                            <RotateCcw
+                              className={`w-3.5 h-3.5 mr-1 ${
+                                retryingEmail === cu.email ? 'animate-spin' : ''
+                              }`}
+                            />
+                            Reintentar sincronización
+                          </Button>
+                        )}
+                        {!isPrimary && (
+                          <>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={savingClubUser}
+                              onClick={() =>
+                                isEditing
+                                  ? handleCancelEditClubUser()
+                                  : handleStartEditClubUser(cu)
+                              }
+                              className="text-xs border-slate-700 text-slate-200"
+                            >
+                              {isEditing ? (
+                                <>
+                                  <X className="w-3.5 h-3.5 mr-1" /> Cancelar
+                                </>
+                              ) : (
+                                <>
+                                  <Pencil className="w-3.5 h-3.5 mr-1" /> Editar
+                                </>
+                              )}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={savingClubUser}
+                              onClick={() => handleSwitchClubUserRole(cu)}
+                              className="text-xs border-slate-700 text-slate-200"
+                            >
+                              Cambiar a {cu.role === 'ADMIN' ? 'SCOUT_EDITOR' : 'ADMIN'}
+                            </Button>
+                            {cu.uidLocked && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={savingClubUser}
+                                onClick={() => handleResetClubUserUid(cu)}
+                                className="text-xs text-amber-400 hover:text-amber-300"
+                              >
+                                Desvincular UID
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={cu.active ? 'destructive' : 'default'}
+                              disabled={savingClubUser}
+                              onClick={() => handleToggleClubUserActive(cu)}
+                              className="text-xs font-bold"
+                            >
+                              {cu.active ? 'Suspender' : 'Activar'}
+                            </Button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {isEditing && !isPrimary && (
+                      <div className="p-3.5 rounded-lg bg-slate-900/90 border border-cyan-500/30 space-y-3">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-semibold text-slate-400 block">
+                              Nombre visible
+                            </label>
+                            <Input
+                              type="text"
+                              value={editNombre}
+                              onChange={(e) => setEditNombre(e.target.value)}
+                              className="bg-slate-950 border-slate-700 text-white text-sm h-9"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-semibold text-slate-400 block">
+                              Rol
+                            </label>
+                            <select
+                              value={editRole}
+                              onChange={(e) => setEditRole(e.target.value as ClubUserRole)}
+                              className="w-full rounded-md bg-slate-950 border border-slate-700 text-white text-sm px-3 h-9"
+                            >
+                              <option value="SCOUT_EDITOR">SCOUT_EDITOR (Sin borrado)</option>
+                              <option value="ADMIN">ADMIN</option>
+                            </select>
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-semibold text-slate-400 block">
+                              Estado de acceso
+                            </label>
+                            <select
+                              value={editActive ? 'active' : 'suspended'}
+                              onChange={(e) => setEditActive(e.target.value === 'active')}
+                              className="w-full rounded-md bg-slate-950 border-slate-700 text-white text-sm px-3 h-9"
+                            >
+                              <option value="active">ACTIVO</option>
+                              <option value="suspended">SUSPENDIDO</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        {editRole === 'SCOUT_EDITOR' && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {CLUB_MODULES.map((mod) => {
+                              const enabled = editModules.includes(mod.id);
+                              return (
+                                <button
+                                  key={mod.id}
+                                  type="button"
+                                  onClick={() => handleToggleEditModule(mod.id)}
+                                  className={`px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors ${
+                                    enabled
+                                      ? 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40'
+                                      : 'bg-slate-950 text-slate-400 border-slate-800'
+                                  }`}
+                                >
+                                  {enabled ? '✓ ' : ''}
+                                  {mod.label.split(' (')[0]}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="flex flex-wrap justify-end gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            disabled={savingClubUser}
+                            onClick={handleCancelEditClubUser}
+                            className="text-xs text-slate-300"
+                          >
+                            Cancelar
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={savingClubUser}
+                            onClick={() => handleSaveEditClubUser(cu)}
+                            className="text-xs bg-cyan-600 hover:bg-cyan-500 text-white font-bold"
+                          >
+                            <Check className="w-3.5 h-3.5 mr-1" />
+                            Guardar y sincronizar
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+
+                    {cu.role === 'SCOUT_EDITOR' && !isPrimary && !isEditing && (
+                      <div className="flex flex-wrap gap-1.5 pt-2 border-t border-slate-800/80">
+                        {CLUB_MODULES.map((mod) => {
+                          const enabled = cu.allowedModules.includes(mod.id);
+                          return (
+                            <button
+                              key={mod.id}
+                              type="button"
+                              disabled={savingClubUser}
+                              onClick={() => handleToggleClubUserModule(cu, mod.id)}
+                              className={`px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors ${
+                                enabled
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-slate-900 text-slate-500 border-slate-800'
+                              }`}
+                            >
+                              {enabled ? '✓ ' : ''}
+                              {mod.label.split(' (')[0]}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </CardContent>
+      </Card>
 
       {/* SECTION 1: ALEJANDRO (asaguar04@gmail.com) MODULE PERMISSIONS PANEL */}
       <Card
@@ -1312,13 +2223,16 @@ export default function Admin() {
             <TableBody>
               {users.map((u) => {
                 const clean = (u.email || '').trim().toLowerCase();
-                const isAuthorized = clean === ADMIN_EMAIL || clean === ALEJANDRO_EMAIL;
+                const inClubUsers = clubUsers.some((cu) => cu.email === clean && cu.active);
+                const isAuthorized =
+                  isStrictAdminEmail(clean) || isStrictAlejandroEmail(clean) || inClubUsers;
+                const isRowAdmin = isAdminUser({ role: u.role, email: u.email, active: true });
                 return (
                   <TableRow key={u.id}>
                     <TableCell className="font-medium">{u.nombre}</TableCell>
                     <TableCell className="text-muted-foreground">{u.email}</TableCell>
                     <TableCell>
-                      <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className="capitalize">
+                      <Badge variant={isRowAdmin ? 'default' : 'secondary'} className="capitalize">
                         {u.role}
                       </Badge>
                     </TableCell>

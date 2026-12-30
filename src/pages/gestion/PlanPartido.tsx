@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { CLUB_TEAMS } from '@/types';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 import {
   deleteMatchPlanFromFirestore,
   ensurePreSyncMatchSafetyBackup,
@@ -91,6 +93,8 @@ interface MatchPlan {
 }
 
 export default function PlanPartido() {
+  const { user } = useAuthStore();
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(CLUB_TEAMS[0]);
   const isFemaleTeam = selectedTeam.trim().toUpperCase() === 'SENIOR FEMENINO' || selectedTeam.toUpperCase().includes('FEMENIN');
   const playerNoun = isFemaleTeam ? 'jugadora' : 'jugador';
@@ -552,6 +556,10 @@ export default function PlanPartido() {
   };
 
   const handleDeletePlan = async (id: string, rival: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (confirm(`¿Estás seguro de dar de baja el plan técnico contra ${rival}?`)) {
       const updated = plans.filter(p => p.id !== id && sanitizeFirestoreId(p.id) !== sanitizeFirestoreId(id));
 
@@ -1139,16 +1147,18 @@ export default function PlanPartido() {
                       <p className="text-[10px] text-slate-500 font-bold mt-1">Fecha partido: {pl.fechaPartido}</p>
                     </div>
 
-                    {/* Delete button */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeletePlan(pl.id, pl.rivalName);
-                      }}
-                      className="absolute right-3.5 top-3.5 text-slate-500 hover:text-red-400 p-1 opacity-0 group-hover:opacity-100 transition-opacity"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {/* Delete button (Admin only) */}
+                    {canDelete && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeletePlan(pl.id, pl.rivalName);
+                        }}
+                        className="absolute right-3.5 top-3.5 text-slate-500 hover:text-red-400 p-1 opacity-0 group-hover:opacity-100 transition-opacity"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 );
               })

@@ -1,29 +1,33 @@
 import React, { useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { Toaster } from '@/components/ui/sonner';
+import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
   getRedirectResult,
   onAuthStateChanged,
-  signOut as firebaseSignOut,
 } from 'firebase/auth';
 import { auth } from '@/lib/firebase';
 import { syncJugadorasToDatabaseAndLocalStorage } from '@/lib/seedJugadoras';
 import { migrateAllStoredMatches } from '@/lib/matchDuration';
 import {
-  ADMIN_EMAIL,
   ALEJANDRO_EMAIL,
-  CLUB_MODULES,
   ClubModuleId,
-  bindAndVerifyAlejandroUid,
   clearClubSyncHashCache,
-  ensureAlejandroAccessInitializedByAdmin,
   isRouteAllowedForUser,
   isStrictAdminEmail,
   isStrictAlejandroEmail,
   subscribeToAlejandroAccessConfig,
+  subscribeToClubUserAccess,
   syncAllClubDataWithFirestore,
+  syncAuthenticatedClubSession,
 } from '@/lib/clubAccessAndSync';
+import {
+  canAccessAdminPanel,
+  canAccessObserversModule,
+  isAdminUser,
+  isScoutEditorUser,
+} from '@/lib/permissions';
 import {
   clearAllRffmPlayerStatsLocalCache,
   hydrateRffmPlayerStatsFromIndexedDb,
@@ -76,10 +80,21 @@ function ProtectedModuleRoute({ children }: { children: React.ReactElement }) {
   return children;
 }
 
+const SESSION_REVALIDATE_INTERVAL_MS = 15 * 60 * 1000;
+
 export default function App() {
-  const { user, setUser, loading } = useAuthStore();
+  const {
+    user,
+    setUser,
+    applyVerifiedSession,
+    signOut,
+    refreshUser,
+    loading,
+  } = useAuthStore();
 
   useEffect(() => {
+    let disposed = false;
+    let latestAuthSeq = 0;
     let unsubScoutAccess: (() => void) | null = null;
 
     // Handle redirect result for iPadOS / Safari standalone mode
@@ -88,49 +103,44 @@ export default function App() {
     });
 
     const unsubFirebase = onAuthStateChanged(auth, async (fbUser) => {
+      const authSeq = ++latestAuthSeq;
+
       if (unsubScoutAccess) {
         unsubScoutAccess();
         unsubScoutAccess = null;
       }
 
-      if (!fbUser || !fbUser.email || !fbUser.emailVerified) {
+      if (!fbUser) {
+        clearAllRffmPlayerStatsLocalCache();
+        resetScoutingPlayersMemoryCacheOnLogout();
+        clearClubSyncHashCache();
         setUser(null);
         return;
       }
 
-      const cleanEmail = fbUser.email.trim().toLowerCase();
-
-      if (isStrictAdminEmail(cleanEmail)) {
-        await ensureAlejandroAccessInitializedByAdmin();
-        setUser({
-          id: fbUser.uid,
-          email: ADMIN_EMAIL,
-          nombre: fbUser.displayName || 'Ángel Saguar',
-          role: 'admin',
-          allowedModules: CLUB_MODULES.map((m) => m.id),
-          uidLocked: true,
-        });
-        window.dispatchEvent(new CustomEvent('lapoveda_firebase_auth_ready'));
+      if (!fbUser.email || !fbUser.emailVerified) {
+        await signOut('Acceso denegado: Se requiere una cuenta Google con correo verificado.');
         return;
       }
 
-      if (isStrictAlejandroEmail(cleanEmail)) {
-        try {
-          const scoutCfg = await bindAndVerifyAlejandroUid(fbUser);
-          setUser({
-            id: fbUser.uid,
-            email: ALEJANDRO_EMAIL,
-            nombre: fbUser.displayName || scoutCfg.nombre || 'Alejandro Saguar',
-            role: 'scout',
-            allowedModules: scoutCfg.allowedModules,
-            uidLocked: scoutCfg.uidLocked,
-          });
+      try {
+        const sessionResult = await syncAuthenticatedClubSession(fbUser);
+        if (disposed || authSeq !== latestAuthSeq) return;
 
+        applyVerifiedSession(sessionResult);
+
+        const verifiedEmail = sessionResult.identity.email;
+
+        if (isStrictAlejandroEmail(verifiedEmail)) {
           // Live subscription so changes made by Admin on Mac immediately update Alejandro's iPad
           unsubScoutAccess = subscribeToAlejandroAccessConfig((updatedCfg) => {
-            if (!updatedCfg.active || (updatedCfg.uidLocked && updatedCfg.uid && updatedCfg.uid !== fbUser.uid)) {
-              firebaseSignOut(auth).catch(() => {});
-              setUser(null);
+            if (disposed || authSeq !== latestAuthSeq) return;
+            if (
+              !updatedCfg.active ||
+              (updatedCfg.uidLocked && updatedCfg.uid && updatedCfg.uid !== fbUser.uid)
+            ) {
+              signOut('Tu acceso ha sido desactivado o revocado por el administrador.').catch(() => {});
+              toast.error('Tu acceso ha sido desactivado por el administrador.');
               return;
             }
             const current = useAuthStore.getState().user;
@@ -139,29 +149,78 @@ export default function App() {
                 ...current,
                 allowedModules: updatedCfg.allowedModules,
                 uidLocked: updatedCfg.uidLocked,
+                active: updatedCfg.active,
               });
             }
           });
-
-          window.dispatchEvent(new CustomEvent('lapoveda_firebase_auth_ready'));
-        } catch (err) {
-          console.error('Alejandro verification failed:', err);
-          await firebaseSignOut(auth).catch(() => {});
-          setUser(null);
+        } else if (!isStrictAdminEmail(verifiedEmail)) {
+          unsubScoutAccess = subscribeToClubUserAccess(verifiedEmail, (updatedCfg) => {
+            if (disposed || authSeq !== latestAuthSeq) return;
+            if (
+              !updatedCfg ||
+              !updatedCfg.active ||
+              (updatedCfg.uidLocked && updatedCfg.uid && updatedCfg.uid !== fbUser.uid)
+            ) {
+              signOut('Tu acceso ha sido desactivado o revocado por el administrador.').catch(() => {});
+              toast.error('Tu acceso ha sido desactivado por el administrador.');
+              return;
+            }
+            const current = useAuthStore.getState().user;
+            if (current && current.email === updatedCfg.email) {
+              if (current.role !== updatedCfg.role) {
+                refreshUser({ forceRefresh: true }).catch(() => {});
+                return;
+              }
+              setUser({
+                ...current,
+                nombre: fbUser.displayName || updatedCfg.nombre,
+                role: updatedCfg.role,
+                allowedModules: updatedCfg.allowedModules,
+                uidLocked: updatedCfg.uidLocked,
+                active: updatedCfg.active,
+              });
+            }
+          });
         }
-        return;
-      }
 
-      // Any other account is unauthorized
-      await firebaseSignOut(auth).catch(() => {});
-      setUser(null);
+        window.dispatchEvent(new CustomEvent('lapoveda_firebase_auth_ready'));
+      } catch (err: any) {
+        if (disposed || authSeq !== latestAuthSeq) return;
+        console.warn('Club session verification rejected:', err);
+        const errMsg =
+          typeof err?.message === 'string' && err.message
+            ? err.message
+            : 'No se pudo verificar la sesión autorizada en el servidor.';
+        await signOut(errMsg).catch(() => {});
+      }
     });
 
     return () => {
+      disposed = true;
       if (unsubScoutAccess) unsubScoutAccess();
       unsubFirebase();
     };
-  }, [setUser]);
+  }, [applyVerifiedSession, refreshUser, setUser, signOut]);
+
+  // Revalidate session cleanly when tab returns to focus after extended inactivity
+  useEffect(() => {
+    if (!user) return;
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const state = useAuthStore.getState();
+      if (!state.user) return;
+      const elapsed = Date.now() - (state.lastSessionSyncAt || 0);
+      if (elapsed > SESSION_REVALIDATE_INTERVAL_MS) {
+        state.refreshUser().catch(() => {});
+      }
+    };
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [user?.id]);
 
   // PII Protection & Cross-Device Sync: Only load player rosters and sync after verified login
   useEffect(() => {
@@ -172,7 +231,7 @@ export default function App() {
       clearClubSyncHashCache();
       return;
     }
-    if (!isStrictAdminEmail(user.email) && !isStrictAlejandroEmail(user.email)) return;
+    if (!isAdminUser(user) && !isScoutEditorUser(user) && !isStrictAlejandroEmail(user.email)) return;
 
     let cancelled = false;
     migrateAllStoredMatches();
@@ -199,7 +258,7 @@ export default function App() {
           console.warn('Automatic RFFM Rayo B roster import notice:', err);
         });
         const canAccessRivals =
-          user.role === 'admin' || (user.allowedModules || []).includes('estadisticas-rivales');
+          isAdminUser(user) || (user.allowedModules || []).includes('estadisticas-rivales');
         if (canAccessRivals) {
           runWeeklyCompetitionSyncIfNeeded({ includeMissingMatches: false }).catch((err) => {
             console.warn('Weekly RFFM competition sync notice:', err);
@@ -302,7 +361,7 @@ export default function App() {
             />
             <Route
               path="/observers"
-              element={user?.role === 'admin' ? <Observers /> : <Navigate to="/" />}
+              element={canAccessObserversModule(user) ? <Observers /> : <Navigate to="/" />}
             />
             <Route
               path="/needs"
@@ -338,7 +397,7 @@ export default function App() {
             />
             <Route
               path="/admin"
-              element={user?.role === 'admin' ? <Admin /> : <Navigate to="/" />}
+              element={canAccessAdminPanel(user) ? <Admin /> : <Navigate to="/" />}
             />
             <Route path="/profile" element={<Profile />} />
           </Route>

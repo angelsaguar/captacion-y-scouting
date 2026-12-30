@@ -134,7 +134,7 @@ export const RivalStatisticalReport: React.FC<RivalStatisticalReportProps> = ({
 }) => {
   const { user } = useAuthStore();
   const canRevealAuthorizedNames = Boolean(
-    user && (user.role === 'admin' || user.allowedModules?.includes('estadisticas-rivales'))
+    user && (user.role === 'admin' || user.role === 'ADMIN' || user.allowedModules?.includes('estadisticas-rivales'))
   );
 
   const validStats = useMemo(

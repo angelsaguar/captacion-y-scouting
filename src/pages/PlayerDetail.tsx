@@ -56,6 +56,7 @@ import * as XLSX from 'xlsx';
 import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { useAuthStore } from '@/store/useAuthStore';
+import { isAdminUser } from '@/lib/permissions';
 import { syncAllClubDataWithFirestore } from '@/lib/clubAccessAndSync';
 import {
   ensureScoutingPlayersHydrated,
@@ -74,7 +75,7 @@ import {
 export default function PlayerDetail() {
   const { id } = useParams();
   const { user } = useAuthStore();
-  const isAdmin = user?.role === 'admin';
+  const isAdmin = isAdminUser(user);
   const navigate = useNavigate();
   const [player, setPlayer] = useState<Player | null>(null);
   const [loading, setLoading] = useState(true);

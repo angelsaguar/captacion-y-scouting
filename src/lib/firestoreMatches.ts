@@ -11,6 +11,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { assertCanDeleteIfActorActive } from './permissions';
 
 const VALID_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 export const PRE_SYNC_MATCH_BACKUP_KEY = 'afe_pre_match_sync_backup_v1';
@@ -520,6 +521,7 @@ export async function deleteTeamMatchFromFirestore(
   matchId: string,
   teamName?: string
 ): Promise<void> {
+  assertCanDeleteIfActorActive('eliminar partidos');
   const user = auth.currentUser;
   const docId = sanitizeFirestoreId(matchId);
   if (teamName) {
@@ -750,6 +752,7 @@ export async function deleteMatchPlanFromFirestore(
   planId: string,
   teamName?: string
 ): Promise<void> {
+  assertCanDeleteIfActorActive('eliminar planes de partido');
   const user = auth.currentUser;
   const docId = sanitizeFirestoreId(planId);
   const resolvedTeam = clampString(teamName || 'SENIOR FEMENINO', 80) || 'SENIOR FEMENINO';

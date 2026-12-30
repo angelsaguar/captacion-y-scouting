@@ -1,5 +1,6 @@
 import { CLUB_TEAM_REGISTRY, ClubTeamRegistryItem } from '@/types';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
+import { assertCanDeleteIfActorActive } from '@/lib/permissions';
 
 export const PRE_TRAINING_ISOLATION_BACKUP_KEY = 'afe_pre_training_isolation_backup_v1';
 export const UNASSIGNED_SESSIONS_AUDIT_KEY = 'afe_unassigned_sessions_audit_v1';
@@ -1135,6 +1136,7 @@ export async function executeSafeSessionDeletion(params: {
   remainingSessions: any[];
   tombstone: DeletedSessionTombstone | null;
 }> {
+  assertCanDeleteIfActorActive('eliminar sesiones de entrenamiento');
   const { sessionToDelete, teamName, supabaseClient } = params;
   const canonicalTeamId = resolveCanonicalTeamId(teamName);
   const sessionsKey = `team_sessions_${teamName}`;

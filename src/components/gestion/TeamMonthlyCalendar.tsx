@@ -68,6 +68,8 @@ import { toPng } from 'html-to-image';
 import jsPDF from 'jspdf';
 import RivalBadge from '@/components/partidos/RivalBadge';
 import RivalCrestsManagerModal from '@/components/partidos/RivalCrestsManagerModal';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 
 export type CalendarEventType = 'Entrenamiento' | 'Descanso' | 'Partido' | 'Inicio Liga' | 'Torneo' | 'Personalizado';
 
@@ -198,6 +200,8 @@ function getInitialCalendarFocus(teamName: string): { year: number; month: numbe
 }
 
 export default function TeamMonthlyCalendar({ selectedTeam }: TeamMonthlyCalendarProps) {
+  const user = useAuthStore((s) => s.user);
+  const canDelete = canDeleteRecords(user);
   // Run non-destructive audit & safety backup check before reading calendar state
   runTrainingSessionsIsolationAuditAndMigration();
 
@@ -1229,6 +1233,10 @@ export default function TeamMonthlyCalendar({ selectedTeam }: TeamMonthlyCalenda
 
   // Delete event strictly by session identity (preserving any remaining session on the same date and never modifying other teams)
   const handleDeleteEvent = async (dateStr: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     const existing = events[dateStr];
     if (!existing) {
       setEditingDate(null);
@@ -1315,6 +1323,10 @@ export default function TeamMonthlyCalendar({ selectedTeam }: TeamMonthlyCalenda
 
   // Clear entire month
   const handleClearMonth = () => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (window.confirm('¿Seguro que deseas borrar todos los eventos de este mes?')) {
       saveEvents({}, canonicalTeamId, storageKey);
       persistMasterCalendarRecord({}).catch(() => {});
@@ -1658,14 +1670,16 @@ export default function TeamMonthlyCalendar({ selectedTeam }: TeamMonthlyCalenda
             <span>Patrón Semanal</span>
           </Button>
 
-          <Button
-            onClick={handleClearMonth}
-            variant="ghost"
-            className="text-xs font-bold uppercase text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-xl h-9 cursor-pointer"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Limpiar</span>
-          </Button>
+          {canDelete && (
+            <Button
+              onClick={handleClearMonth}
+              variant="ghost"
+              className="text-xs font-bold uppercase text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-xl h-9 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Limpiar</span>
+            </Button>
+          )}
 
           <Button
             onClick={handleExportPDF}
@@ -2268,15 +2282,19 @@ export default function TeamMonthlyCalendar({ selectedTeam }: TeamMonthlyCalenda
               </div>
 
               <div className="flex items-center justify-between pt-4 border-t border-slate-800">
-                <Button
-                  type="button"
-                  variant="ghost"
-                  onClick={() => handleDeleteEvent(editingDate)}
-                  className="text-xs font-bold text-red-400 hover:text-red-300 hover:bg-red-500/10 rounded-xl"
-                >
-                  <Trash2 className="w-4 h-4 mr-1" />
-                  <span>Borrar Celda</span>
-                </Button>
+                {canDelete ? (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={() => handleDeleteEvent(editingDate)}
+                    className="text-xs font-bold text-red-400 hover:text-red-300 hover:bg-red-500/10 rounded-xl"
+                  >
+                    <Trash2 className="w-4 h-4 mr-1" />
+                    <span>Borrar Celda</span>
+                  </Button>
+                ) : (
+                  <span />
+                )}
 
                 <div className="flex gap-2">
                   <Button

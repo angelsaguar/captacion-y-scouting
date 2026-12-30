@@ -77,6 +77,58 @@
       },
       "required": ["email", "uid", "uidLocked", "nombre", "role", "active", "allowedModules", "updatedBy", "updatedAt"]
     },
+    "ClubUserAccess": {
+      "title": "ClubUserAccess",
+      "description": "Multi-user RBAC record for authorized administrators (ADMIN) and operational assistants (SCOUT_EDITOR, edit-without-delete) bound to verified Google email and Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Normalized lowercase Google account email address.",
+          "maxLength": 128
+        },
+        "uid": {
+          "type": "string",
+          "description": "Real Firebase Authentication UID sealed upon first verified Google sign-in.",
+          "maxLength": 128
+        },
+        "uidLocked": {
+          "type": "boolean",
+          "description": "True once the Firebase Auth UID is cryptographically bound."
+        },
+        "nombre": {
+          "type": "string",
+          "description": "Display name of the staff user.",
+          "maxLength": 80
+        },
+        "role": {
+          "type": "string",
+          "enum": ["ADMIN", "SCOUT_EDITOR"],
+          "description": "RBAC role: ADMIN (full control including deletes and user management) or SCOUT_EDITOR (create/read/edit without delete or admin panel).",
+          "maxLength": 20
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Activation status managed exclusively by administrators."
+        },
+        "allowedModules": {
+          "type": "array",
+          "description": "Permitted club modules assigned by the administrator."
+        },
+        "updatedBy": {
+          "type": "string",
+          "description": "Email of the administrator or self-binding actor.",
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["email", "uid", "uidLocked", "nombre", "role", "active", "allowedModules", "updatedBy", "updatedAt"]
+    },
     "ClubSyncDoc": {
       "title": "ClubSyncDoc",
       "description": "Cross-device (Mac and iPad) synchronization document scoped by module.",
@@ -366,6 +418,10 @@
     "/club_access/{accessId}": {
       "schema": { "$ref": "#/entities/ScoutAccess" },
       "description": "Strict access control and per-module authorization for Alejandro (asaguar04@gmail.com) bound to exact UID and email."
+    },
+    "/club_users/{userId}": {
+      "schema": { "$ref": "#/entities/ClubUserAccess" },
+      "description": "Multi-user RBAC directory for authorized administrators (ADMIN) and operational assistants (SCOUT_EDITOR) with verified Google UID binding."
     },
     "/club_sync/{docId}": {
       "schema": { "$ref": "#/entities/ClubSyncDoc" },

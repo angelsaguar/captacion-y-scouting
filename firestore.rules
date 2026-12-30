@@ -32,8 +32,33 @@ service cloud.firestore {
       return isVerifiedUser() && request.auth.token.email.lower() == 'angel.saguar@telefonica.net';
     }
 
+    function userEmailKey() {
+      return request.auth.token.email.lower().replace('[^a-z0-9_-]', '_');
+    }
+
+    function clubUserDoc() {
+      return get(/databases/$(database)/documents/club_users/$(userEmailKey())).data;
+    }
+
+    function isActiveClubUser() {
+      return isVerifiedUser()
+        && request.auth.token.email.size() <= 128
+        && isValidId(userEmailKey())
+        && exists(/databases/$(database)/documents/club_users/$(userEmailKey()))
+        && clubUserDoc().active == true
+        && clubUserDoc().uidLocked == true
+        && clubUserDoc().uid == request.auth.uid
+        && clubUserDoc().email == request.auth.token.email.lower();
+    }
+
+    function isClubUserAdmin() {
+      return isActiveClubUser() && clubUserDoc().role == 'ADMIN';
+    }
+
     function isAdmin() {
-      return isBootstrappedAdmin() || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+      return isBootstrappedAdmin()
+        || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)))
+        || isClubUserAdmin();
     }
 
     function isAlejandroEmail() {
@@ -57,6 +82,32 @@ service cloud.firestore {
       return isAuthorizedAlejandro()
         && alejandroAccessDoc().allowedModules is list
         && moduleName in alejandroAccessDoc().allowedModules;
+    }
+
+    function isActiveScoutEditor() {
+      return isActiveClubUser() && clubUserDoc().role == 'SCOUT_EDITOR';
+    }
+
+    function hasScoutEditorModule(moduleName) {
+      return isActiveScoutEditor()
+        && clubUserDoc().allowedModules is list
+        && moduleName in clubUserDoc().allowedModules;
+    }
+
+    function hasStaffModule(moduleName) {
+      return hasAlejandroModule(moduleName) || hasScoutEditorModule(moduleName);
+    }
+
+    function isDeletedSyncDoc(docId, data) {
+      return docId.matches('^deleted_.*')
+        || data.category in ['team_matches_deleted', 'team_plans_deleted', 'team_sessions_deleted'];
+    }
+
+    function isDeletedTeamMatch(data) {
+      return 'estadisticas' in data
+        && data.estadisticas is map
+        && 'isDeleted' in data.estadisticas
+        && data.estadisticas.isDeleted == true;
     }
 
     function isValidAdminUser(data, adminId) {
@@ -89,6 +140,34 @@ service cloud.firestore {
         ])
         && (data.allowedModules.size() == 0 || (data.allowedModules[0] is string && data.allowedModules[0].size() <= 40))
         && data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 254
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidClubUser(data, userId) {
+      return data.keys().hasAll([
+          'email', 'uid', 'uidLocked', 'nombre', 'role',
+          'active', 'allowedModules', 'updatedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'email', 'uid', 'uidLocked', 'nombre', 'role',
+          'active', 'allowedModules', 'updatedBy', 'updatedAt'
+        ])
+        && data.email is string
+        && data.email.size() >= 5
+        && data.email.size() <= 128
+        && data.email == data.email.lower()
+        && data.email.replace('[^a-z0-9_-]', '_') == userId
+        && data.uid is string && data.uid.size() <= 128
+        && data.uidLocked is bool
+        && data.nombre is string && data.nombre.size() > 0 && data.nombre.size() <= 80
+        && data.role is string && data.role in ['ADMIN', 'SCOUT_EDITOR']
+        && data.active is bool
+        && data.allowedModules is list && data.allowedModules.size() <= 10
+        && data.allowedModules.hasOnly([
+          'scouting', 'campograma', 'needs', 'gestion-equipo', 'estadisticas-rivales'
+        ])
+        && (data.allowedModules.size() == 0 || (data.allowedModules[0] is string && data.allowedModules[0].size() <= 40))
+        && data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 128
         && data.updatedAt is timestamp;
     }
 
@@ -194,6 +273,56 @@ service cloud.firestore {
       allow delete: if isBootstrappedAdmin() && isValidId(adminId);
     }
 
+    match /club_users/{userId} {
+      allow get: if isValidId(userId)
+        && (
+          isAdmin() ||
+          (
+            isVerifiedUser()
+            && request.auth.token.email.size() <= 128
+            && userEmailKey() == userId
+            && existing().email == request.auth.token.email.lower()
+          )
+        );
+      allow list: if isAdmin();
+      allow create: if isAdmin()
+        && isValidId(userId)
+        && isValidClubUser(incoming(), userId)
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isValidClubUser(incoming(), userId)
+        && incoming().email == existing().email
+        && incoming().updatedAt == request.time
+        && (
+          (
+            isAdmin()
+            && !(existing().email == 'angel.saguar@telefonica.net' && (incoming().role != 'ADMIN' || incoming().active != true))
+          ) ||
+          (
+            // One-time atomic UID seal by invited assistant or admin upon first verified Google sign-in
+            isVerifiedUser()
+            && request.auth.token.email.size() <= 128
+            && userEmailKey() == userId
+            && existing().email == request.auth.token.email.lower()
+            && existing().active == true
+            && existing().uid == ''
+            && existing().uidLocked == false
+            && incoming().uid == request.auth.uid
+            && isValidId(incoming().uid)
+            && incoming().uidLocked == true
+            && incoming().role == existing().role
+            && incoming().active == existing().active
+            && incoming().nombre == existing().nombre
+            && incoming().allowedModules == existing().allowedModules
+            && incoming().updatedBy == existing().email
+            && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'uidLocked', 'updatedBy', 'updatedAt'])
+          )
+        );
+      allow delete: if isAdmin()
+        && isValidId(userId)
+        && existing().email != 'angel.saguar@telefonica.net';
+    }
+
     match /club_access/{accessId} {
       allow get: if isValidId(accessId)
         && accessId == 'alejandro_scout'
@@ -243,15 +372,19 @@ service cloud.firestore {
     }
 
     match /club_sync/{docId} {
-      allow get: if isValidId(docId) && (isAdmin() || hasAlejandroModule(existing().module));
-      allow list: if isAdmin() || (hasAlejandroModule(existing().module) && existing().module is string);
+      allow get: if isValidId(docId) && (isAdmin() || hasStaffModule(existing().module));
+      allow list: if isAdmin() || (existing().module is string && hasStaffModule(existing().module));
       allow create: if isValidId(docId)
         && isValidClubSyncDoc(incoming())
         && incoming().id == docId
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
-          (hasAlejandroModule(incoming().module) && incoming().updatedBy == 'asaguar04@gmail.com')
+          (
+            hasStaffModule(incoming().module)
+            && !isDeletedSyncDoc(docId, incoming())
+            && incoming().updatedBy == request.auth.token.email.lower()
+          )
         );
       allow update: if isValidId(docId)
         && isValidClubSyncDoc(incoming())
@@ -261,8 +394,10 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (
-            hasAlejandroModule(existing().module)
-            && incoming().updatedBy == 'asaguar04@gmail.com'
+            hasStaffModule(existing().module)
+            && !isDeletedSyncDoc(docId, incoming())
+            && !isDeletedSyncDoc(docId, existing())
+            && incoming().updatedBy == request.auth.token.email.lower()
             && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'team', 'payload', 'updatedBy', 'updatedAt'])
           )
         );
@@ -270,8 +405,8 @@ service cloud.firestore {
     }
 
     match /team_matches/{matchId} {
-      allow get: if isValidId(matchId) && (isAdmin() || hasAlejandroModule('gestion-equipo'));
-      allow list: if isAdmin() || (hasAlejandroModule('gestion-equipo') && existing().team is string);
+      allow get: if isValidId(matchId) && (isAdmin() || hasStaffModule('gestion-equipo'));
+      allow list: if isAdmin() || (hasStaffModule('gestion-equipo') && existing().team is string);
 
       allow create: if isValidId(matchId)
         && isValidTeamMatch(incoming())
@@ -279,7 +414,7 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isAdmin() || hasAlejandroModule('gestion-equipo'));
+        && (isAdmin() || (hasStaffModule('gestion-equipo') && !isDeletedTeamMatch(incoming())));
 
       allow update: if isValidId(matchId)
         && isValidTeamMatch(incoming())
@@ -290,7 +425,9 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (
-            hasAlejandroModule('gestion-equipo') && (
+            hasStaffModule('gestion-equipo')
+            && !isDeletedTeamMatch(incoming())
+            && (
               // Action: Update match stats & score
               incoming().diff(existing()).affectedKeys().hasOnly(['goles_favor', 'goles_contra', 'estado', 'estadisticas', 'acta', 'updatedAt']) ||
               // Action: Update post-match feedback
@@ -307,8 +444,8 @@ service cloud.firestore {
     }
 
     match /match_plans/{planId} {
-      allow get: if isValidId(planId) && (isAdmin() || hasAlejandroModule('gestion-equipo'));
-      allow list: if isAdmin() || (hasAlejandroModule('gestion-equipo') && existing().team is string);
+      allow get: if isValidId(planId) && (isAdmin() || hasStaffModule('gestion-equipo'));
+      allow list: if isAdmin() || (hasStaffModule('gestion-equipo') && existing().team is string);
 
       allow create: if isValidId(planId)
         && isValidMatchPlan(incoming())
@@ -316,7 +453,7 @@ service cloud.firestore {
         && incoming().ownerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && (isAdmin() || hasAlejandroModule('gestion-equipo'));
+        && (isAdmin() || hasStaffModule('gestion-equipo'));
 
       allow update: if isValidId(planId)
         && isValidMatchPlan(incoming())
@@ -327,7 +464,7 @@ service cloud.firestore {
         && (
           isAdmin() ||
           (
-            hasAlejandroModule('gestion-equipo') &&
+            hasStaffModule('gestion-equipo') &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'rivalName', 'fechaPartido', 'sistema', 'sistemaRival',
               'convocatoria', 'objetivos_tacticos', 'alineacion_propuesta',
@@ -340,7 +477,7 @@ service cloud.firestore {
     }
 
     match /test/connection {
-      allow get: if isAdmin() || isAuthorizedAlejandro() || isAlejandroEmail();
+      allow get: if isAdmin() || isAuthorizedAlejandro() || isAlejandroEmail() || isActiveClubUser();
     }
   }
 }

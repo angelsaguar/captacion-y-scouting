@@ -17,12 +17,20 @@ import {
   EXPECTED_FIREBASE_PROJECT_ID,
   ADMIN_AUTHORIZED_EMAIL,
   ALEJANDRO_AUTHORIZED_EMAIL,
+  isClubAdminRole,
+  readClubUserAccessFromFirestore,
   readScoutAccessFromFirestore,
   evaluateDecodedClubToken,
   verifyClubIdToken,
+  type ServerClubUserAccessState,
   type ServerScoutAccessState,
   type ClubApplicationRole,
 } from "./src/server/clubAuth";
+import {
+  handleClubSessionSync,
+  handleGetAdminUsers,
+  handleUpsertAdminUser,
+} from "./src/server/clubAdminUsers";
 import {
   DEFAULT_BATCH_ACTA_BUDGET_MS,
   DEFAULT_SINGLE_ACTA_BUDGET_MS,
@@ -61,7 +69,7 @@ export function buildClubCustomClaims(
   allowedModules: string[] = []
 ): Record<string, unknown> {
   const validModules = new Set(["scouting", "campograma", "needs", "gestion-equipo", "estadisticas-rivales"]);
-  const safeModules = appRole === "admin" || !active
+  const safeModules = isClubAdminRole(appRole) || !active
     ? []
     : [...new Set(allowedModules.filter((module) => validModules.has(module)))];
   const preserved = { ...existingClaims };
@@ -169,22 +177,37 @@ function requireClubAuth(requiredModules: string[] = [], adminOnly = false) {
       }
 
       const decoded = await verifyClubIdToken(idToken);
+      const cleanEmail = (decoded.email || "").trim().toLowerCase();
       let scoutAccess: ServerScoutAccessState | null = null;
-      if ((decoded.email || "").trim().toLowerCase() === ALEJANDRO_AUTHORIZED_EMAIL) {
+      let clubUserAccess: ServerClubUserAccessState | null = null;
+      if (cleanEmail === ALEJANDRO_AUTHORIZED_EMAIL) {
         try {
           scoutAccess = await readScoutAccessFromFirestore();
         } catch (firestoreError) {
           console.error("Firestore authorization lookup failed:", firestoreError);
           return res.status(503).json({ error: "No se pudo verificar el perfil de acceso. Inténtalo de nuevo." });
         }
+      } else if (cleanEmail !== ADMIN_AUTHORIZED_EMAIL && cleanEmail) {
+        try {
+          clubUserAccess = await readClubUserAccessFromFirestore(cleanEmail);
+        } catch (firestoreError) {
+          console.error("Firestore club_users lookup failed:", firestoreError);
+          return res.status(503).json({ error: "No se pudo verificar el perfil de acceso. Inténtalo de nuevo." });
+        }
       }
-      const evaluation = evaluateDecodedClubToken(decoded, requiredModules, scoutAccess);
+      const evaluation = evaluateDecodedClubToken(
+        decoded,
+        requiredModules,
+        scoutAccess,
+        undefined,
+        clubUserAccess
+      );
 
       if (!evaluation.allowed) {
         return res.status(evaluation.statusCode).json({ error: evaluation.error });
       }
 
-      if (adminOnly && evaluation.role !== "admin") {
+      if (adminOnly && !isClubAdminRole(evaluation.role)) {
         return res.status(403).json({
           error: "Acceso restringido exclusivamente al Administrador Principal (angel.saguar@telefonica.net).",
         });
@@ -242,6 +265,28 @@ async function startServer() {
       console.error("Firestore scout access read failed:", error);
       return res.status(503).json({ error: "No se pudo consultar el perfil de acceso." });
     }
+  });
+
+  // Admin-only multi-user management endpoints (shared with Vercel Serverless Functions)
+  app.get("/api/admin/users", createRateLimiter(30), async (req, res) => {
+    const result = await handleGetAdminUsers(req.headers.authorization);
+    return res.status(result.statusCode).json(result.body);
+  });
+
+  app.post("/api/admin/users", createRateLimiter(20), async (req, res) => {
+    const result = await handleUpsertAdminUser(req.headers.authorization, req.body);
+    return res.status(result.statusCode).json(result.body);
+  });
+
+  // Verified session & Supabase public.users synchronization endpoint (shared with Vercel)
+  app.post("/api/club/session", createRateLimiter(30), async (req, res) => {
+    const result = await handleClubSessionSync(req.headers.authorization);
+    return res.status(result.statusCode).json(result.body);
+  });
+
+  app.get("/api/club/session", createRateLimiter(30), async (req, res) => {
+    const result = await handleClubSessionSync(req.headers.authorization);
+    return res.status(result.statusCode).json(result.body);
   });
 
   // Compatibility endpoint: validates UID against Firestore without changing it.

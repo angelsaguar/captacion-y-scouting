@@ -13,6 +13,8 @@ import {
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 
 interface VideoAnalysis {
   id: string;
@@ -32,6 +34,8 @@ const getYoutubeId = (url: string) => {
 };
 
 export default function Videoteca() {
+  const { user } = useAuthStore();
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(CLUB_TEAMS[0]);
   const [videos, setVideos] = useState<VideoAnalysis[]>([]);
   const [activeVideo, setActiveVideo] = useState<VideoAnalysis | null>(null);
@@ -119,6 +123,10 @@ export default function Videoteca() {
   };
 
   const handleDeleteVideo = (id: string, title: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (confirm(`¿Estás seguro de eliminar "${title}" de la videoteca?`)) {
       const updated = videos.filter(v => v.id !== id);
       saveVideos(updated);
@@ -327,16 +335,18 @@ export default function Videoteca() {
                       <span className="text-[9px] text-slate-500 font-bold mt-1.5">{vid.fecha}</span>
                     </div>
 
-                    {/* Delete button */}
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleDeleteVideo(vid.id, vid.titulo);
-                      }}
-                      className="absolute right-3 bottom-3 text-slate-500 hover:text-red-400 p-1 opacity-0 group-hover:opacity-100 transition-opacity"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    {/* Delete button (Admin only) */}
+                    {canDelete && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleDeleteVideo(vid.id, vid.titulo);
+                        }}
+                        className="absolute right-3 bottom-3 text-slate-500 hover:text-red-400 p-1 opacity-0 group-hover:opacity-100 transition-opacity"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
                 );
               })

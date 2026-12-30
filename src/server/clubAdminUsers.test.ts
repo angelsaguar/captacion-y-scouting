@@ -1,0 +1,861 @@
+import { describe, it } from "node:test";
+import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+process.env.SKIP_SERVER_AUTOSTART = "true";
+
+import {
+  ADMIN_AUTHORIZED_EMAIL,
+  ALEJANDRO_AUTHORIZED_EMAIL,
+  EXPECTED_FIREBASE_PROJECT_ID,
+  JAVIER_AUTHORIZED_EMAIL,
+  authorizeClubRequest,
+  clubUserEmailToDocId,
+  getAllowedApiOrigins,
+  type ServerClubUserAccessState,
+  type ServerScoutAccessState,
+} from "./clubAuth.ts";
+import {
+  createSupabaseAdminUsersRepository,
+  extractSupabaseErrorInfo,
+  handleClubSessionSync,
+  handleGetAdminUsers,
+  handleUpsertAdminUser,
+  sanitizeServerErrorMessage,
+  type ClubAdminUsersDependencies,
+  type FirestoreUsersRepository,
+  type SupabaseUserRecord,
+  type SupabaseUsersRepository,
+} from "./clubAdminUsers.ts";
+import adminUsersHandler from "../../api/admin/users.ts";
+import clubSessionHandler from "../../api/club/session.ts";
+
+function createInMemoryRepos() {
+  const firestoreMap = new Map<string, ServerClubUserAccessState & { id: string; updatedBy?: string }>();
+  const supabaseMap = new Map<string, SupabaseUserRecord>();
+  let supabaseForceError: string | null = null;
+  let supabaseConfigured = true;
+  let missingServiceKey = false;
+  let scoutAccess: ServerScoutAccessState | null = null;
+
+  const firestoreRepo: FirestoreUsersRepository = {
+    async listClubUsers() {
+      return Array.from(firestoreMap.values()).map((u) => ({ ...u, allowedModules: [...u.allowedModules] }));
+    },
+    async getClubUser(email: string) {
+      const item = firestoreMap.get(email.trim().toLowerCase());
+      return item ? { ...item, allowedModules: [...item.allowedModules] } : null;
+    },
+    async upsertClubUser(params) {
+      const cleanEmail = params.email.trim().toLowerCase();
+      const docId = clubUserEmailToDocId(cleanEmail);
+      const saved: ServerClubUserAccessState & { id: string; updatedBy?: string } = {
+        id: docId,
+        email: cleanEmail,
+        nombre: params.nombre,
+        role: params.role,
+        active: params.active,
+        allowedModules: [...params.allowedModules],
+        uid: params.uid,
+        uidLocked: params.uidLocked,
+        updatedBy: params.updatedBy,
+      };
+      firestoreMap.set(cleanEmail, saved);
+      return { ...saved, allowedModules: [...saved.allowedModules] };
+    },
+    async sealClubUserUid(email: string, uid: string) {
+      const cleanEmail = email.trim().toLowerCase();
+      const existing = firestoreMap.get(cleanEmail);
+      if (!existing || !existing.active) {
+        throw new Error("Cuenta no autorizada o inactiva.");
+      }
+      if (existing.uidLocked || existing.uid) {
+        if (existing.uid !== uid) throw new Error("UID conflict");
+        return existing;
+      }
+      const updated = { ...existing, uid, uidLocked: true, updatedBy: cleanEmail };
+      firestoreMap.set(cleanEmail, updated);
+      return { ...updated, allowedModules: [...updated.allowedModules] };
+    },
+    async getScoutAccess() {
+      return scoutAccess;
+    },
+  };
+
+  const supabaseRepo: SupabaseUsersRepository = {
+    get isConfigured() {
+      return supabaseConfigured && !missingServiceKey;
+    },
+    get hasUrlOnlyMissingServiceKey() {
+      return missingServiceKey;
+    },
+    async listUsers() {
+      if (supabaseForceError) return { data: [], error: supabaseForceError };
+      return { data: Array.from(supabaseMap.values()), error: null };
+    },
+    async upsertUserByEmail(row) {
+      if (supabaseForceError) return { data: null, error: supabaseForceError };
+      const cleanEmail = row.email.trim().toLowerCase();
+      const prev = supabaseMap.get(cleanEmail);
+      const saved: SupabaseUserRecord = {
+        id: prev?.id || `sb-uuid-${supabaseMap.size + 1}`,
+        ...row,
+        email: cleanEmail,
+        invited_by: row.invited_by ?? prev?.invited_by ?? null,
+      };
+      supabaseMap.set(cleanEmail, saved);
+      return { data: saved, error: null };
+    },
+  };
+
+  return {
+    firestoreMap,
+    supabaseMap,
+    firestoreRepo,
+    supabaseRepo,
+    setSupabaseError: (msg: string | null) => {
+      supabaseForceError = msg;
+    },
+    setSupabaseConfigured: (configured: boolean, missingKey = false) => {
+      supabaseConfigured = configured;
+      missingServiceKey = missingKey;
+    },
+    setScoutAccess: (cfg: ServerScoutAccessState | null) => {
+      scoutAccess = cfg;
+    },
+  };
+}
+
+function buildDeps(
+  repos: ReturnType<typeof createInMemoryRepos>,
+  tokens: Record<string, any>
+): ClubAdminUsersDependencies {
+  const verifyIdToken = async (token: string) => {
+    const decoded = tokens[token];
+    if (!decoded) {
+      const err = new Error("Sesión no válida o revocada.") as Error & { statusCode?: number; code?: string };
+      err.statusCode = 401;
+      err.code = "auth/id-token-revoked";
+      throw err;
+    }
+    return decoded;
+  };
+
+  return {
+    getAdminConfiguredUid: () => "uid-admin-angel",
+    verifyIdToken,
+    firestoreRepo: repos.firestoreRepo,
+    supabaseRepo: repos.supabaseRepo,
+    async authorizeAdmin(authorizationHeader) {
+      if (typeof authorizationHeader !== "string" || !authorizationHeader.startsWith("Bearer ")) {
+        return { ok: false, statusCode: 401, error: "No autenticado: se requiere una sesión válida." };
+      }
+      const token = authorizationHeader.slice("Bearer ".length).trim();
+      if (!token) {
+        return { ok: false, statusCode: 401, error: "No autenticado: token vacío." };
+      }
+      let decoded: any;
+      try {
+        decoded = await verifyIdToken(token);
+      } catch (err: any) {
+        return { ok: false, statusCode: err?.statusCode || 401, error: err?.message || "Token inválido." };
+      }
+      const email = String(decoded.email || "").trim().toLowerCase();
+      if (!decoded.email_verified || decoded.aud !== EXPECTED_FIREBASE_PROJECT_ID) {
+        return { ok: false, statusCode: 403, error: "Acceso denegado." };
+      }
+      if (email === ADMIN_AUTHORIZED_EMAIL && decoded.uid === "uid-admin-angel") {
+        return { ok: true, identity: { uid: decoded.uid, email, role: "ADMIN" } };
+      }
+      const cu = await repos.firestoreRepo.getClubUser(email);
+      if (!cu || !cu.active || !cu.uidLocked || cu.uid !== decoded.uid) {
+        return { ok: false, statusCode: 403, error: "Cuenta no autorizada." };
+      }
+      if (cu.role !== "ADMIN") {
+        return {
+          ok: false,
+          statusCode: 403,
+          error: "Acceso restringido exclusivamente al Administrador Principal.",
+        };
+      }
+      return { ok: true, identity: { uid: decoded.uid, email, role: "ADMIN" } };
+    },
+  };
+}
+
+function createMockRes() {
+  const headers: Record<string, string> = {};
+  let statusCode = 200;
+  let jsonBody: any = null;
+  let ended = false;
+  const res = {
+    setHeader(k: string, v: string) {
+      headers[k.toLowerCase()] = v;
+    },
+    status(code: number) {
+      statusCode = code;
+      return res;
+    },
+    json(body: any) {
+      jsonBody = body;
+      return res;
+    },
+    end() {
+      ended = true;
+      return res;
+    },
+  };
+  return {
+    res,
+    getStatus: () => statusCode,
+    getBody: () => jsonBody,
+    getHeaders: () => headers,
+    isEnded: () => ended,
+  };
+}
+
+describe("FASE 2 — Backend compartido y endpoints Vercel (/api/admin/users y /api/club/session)", () => {
+  it("permite al ADMIN listar, crear y sincronizar usuarios en Firestore y Supabase sin duplicados", async () => {
+    const repos = createInMemoryRepos();
+    const deps = buildDeps(repos, {
+      "token-admin": {
+        uid: "uid-admin-angel",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: ADMIN_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+    });
+
+    // POST /api/admin/users crea ayudante en Firestore y Supabase
+    const postRes = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      {
+        email: "ayudante1@club.es",
+        nombre: "Ayudante Uno",
+        role: "SCOUT_EDITOR",
+        active: true,
+        allowedModules: ["scouting", "campograma", "needs", "gestion-equipo", "estadisticas-rivales"],
+      },
+      deps
+    );
+    assert.equal(postRes.statusCode, 200);
+    assert.equal(postRes.body.ok, true);
+    assert.equal((postRes.body.syncState as any).status, "synced");
+    assert.equal(repos.firestoreMap.size, 1);
+    assert.equal(repos.supabaseMap.size, 1);
+    assert.equal(repos.supabaseMap.get("ayudante1@club.es")?.role, "SCOUT_EDITOR");
+
+    // Re-upsert es idempotente y no duplica usuarios
+    const updateRes = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      {
+        email: "ayudante1@club.es",
+        nombre: "Ayudante Uno Editado",
+        role: "SCOUT_EDITOR",
+        allowedModules: ["scouting", "gestion-equipo"],
+      },
+      deps
+    );
+    assert.equal(updateRes.statusCode, 200);
+    assert.equal(repos.firestoreMap.size, 1);
+    assert.equal(repos.supabaseMap.size, 1);
+    assert.deepEqual(repos.supabaseMap.get("ayudante1@club.es")?.allowed_modules, [
+      "scouting",
+      "gestion-equipo",
+    ]);
+
+    // GET /api/admin/users devuelve usuarios con estado de sincronización "synced"
+    const getRes = await handleGetAdminUsers("Bearer token-admin", deps);
+    assert.equal(getRes.statusCode, 200);
+    assert.equal(getRes.body.ok, true);
+    const list = getRes.body.users as any[];
+    assert.equal(list.length, 1);
+    assert.equal(list[0].syncState.status, "synced");
+  });
+
+  it("bloquea con 403 a SCOUT_EDITOR y a usuarios no autorizados en /api/admin/users, y con 401 a sesiones inválidas", async () => {
+    const repos = createInMemoryRepos();
+    await repos.firestoreRepo.upsertClubUser({
+      email: "ayudante1@club.es",
+      nombre: "Ayudante",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: ["scouting"],
+      uid: "uid-assistant-1",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    const deps = buildDeps(repos, {
+      "token-assistant": {
+        uid: "uid-assistant-1",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: "ayudante1@club.es",
+        email_verified: true,
+      },
+      "token-intruder": {
+        uid: "uid-intruder",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: "intruso@gmail.com",
+        email_verified: true,
+      },
+    });
+
+    // 401 sin token o token inválido/revocado
+    assert.equal((await handleGetAdminUsers(undefined, deps)).statusCode, 401);
+    assert.equal((await handleGetAdminUsers("Bearer token-revoked", deps)).statusCode, 401);
+    assert.equal((await handleUpsertAdminUser("Bearer ", { email: "x@y.com" }, deps)).statusCode, 401);
+
+    // 403 para SCOUT_EDITOR en GET y POST /api/admin/users
+    const assistantGet = await handleGetAdminUsers("Bearer token-assistant", deps);
+    assert.equal(assistantGet.statusCode, 403);
+    const assistantPost = await handleUpsertAdminUser(
+      "Bearer token-assistant",
+      { email: "ayudante1@club.es", role: "ADMIN" },
+      deps
+    );
+    assert.equal(assistantPost.statusCode, 403);
+
+    // 403 para usuario externo no autorizado
+    assert.equal((await handleGetAdminUsers("Bearer token-intruder", deps)).statusCode, 403);
+    assert.equal(
+      (await handleUpsertAdminUser("Bearer token-intruder", { email: "a@b.com" }, deps)).statusCode,
+      403
+    );
+  });
+
+  it("impide degradar o desactivar al Administrador Principal y rechaza roles inválidos", async () => {
+    const repos = createInMemoryRepos();
+    const deps = buildDeps(repos, {
+      "token-admin": {
+        uid: "uid-admin-angel",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: ADMIN_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+    });
+
+    const demoteRes = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      { email: ADMIN_AUTHORIZED_EMAIL, role: "SCOUT_EDITOR" },
+      deps
+    );
+    assert.equal(demoteRes.statusCode, 403);
+
+    const deactivateRes = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      { email: ADMIN_AUTHORIZED_EMAIL, active: false },
+      deps
+    );
+    assert.equal(deactivateRes.statusCode, 403);
+
+    const invalidRoleRes = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      { email: "nuevo@club.es", role: "SUPERUSER" },
+      deps
+    );
+    assert.equal(invalidRoleRes.statusCode, 400);
+  });
+
+  it("valida /api/club/session: sella primer UID, sincroniza firebase_uid en Supabase y nunca emite claims automáticos ni permite auto-escalado", async () => {
+    const repos = createInMemoryRepos();
+    await repos.firestoreRepo.upsertClubUser({
+      email: "ayudante2@club.es",
+      nombre: "Ayudante Dos",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: ["scouting", "gestion-equipo"],
+      uid: "",
+      uidLocked: false,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    const deps = buildDeps(repos, {
+      "token-assistant-2": {
+        uid: "FirebaseUidAyudante2_28chars",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: "ayudante2@club.es",
+        email_verified: true,
+      },
+      "token-impersonator": {
+        uid: "DifferentUidAttacker",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: "ayudante2@club.es",
+        email_verified: true,
+      },
+      "token-unverified": {
+        uid: "FirebaseUidAyudante2_28chars",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: "ayudante2@club.es",
+        email_verified: false,
+      },
+      "token-unknown": {
+        uid: "UidDesconocido",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: "desconocido@gmail.com",
+        email_verified: true,
+      },
+    });
+
+    // 401 si falta token o está revocado
+    assert.equal((await handleClubSessionSync(undefined, deps)).statusCode, 401);
+    assert.equal((await handleClubSessionSync("Bearer bad-token", deps)).statusCode, 401);
+
+    // 403 si email no verificado o no autorizado
+    assert.equal((await handleClubSessionSync("Bearer token-unverified", deps)).statusCode, 403);
+    assert.equal((await handleClubSessionSync("Bearer token-unknown", deps)).statusCode, 403);
+
+    // Primer login válido: sella UID en Firestore y sincroniza firebase_uid en Supabase manteniendo SCOUT_EDITOR
+    const firstSession = await handleClubSessionSync("Bearer token-assistant-2", deps);
+    assert.equal(firstSession.statusCode, 200);
+    assert.equal(firstSession.body.ok, true);
+    assert.equal(firstSession.body.claimsIssuanceEnabled, false);
+    assert.equal(firstSession.body.hasSupabaseRoleClaim, false);
+    assert.equal((firstSession.body.identity as any).role, "SCOUT_EDITOR");
+    assert.equal(
+      repos.firestoreMap.get("ayudante2@club.es")?.uid,
+      "FirebaseUidAyudante2_28chars"
+    );
+    assert.equal(repos.firestoreMap.get("ayudante2@club.es")?.uidLocked, true);
+    assert.equal(
+      repos.supabaseMap.get("ayudante2@club.es")?.firebase_uid,
+      "FirebaseUidAyudante2_28chars"
+    );
+    assert.equal(repos.supabaseMap.get("ayudante2@club.es")?.role, "SCOUT_EDITOR");
+
+    // Intento con distinto UID tras sellado -> 403
+    const spoofed = await handleClubSessionSync("Bearer token-impersonator", deps);
+    assert.equal(spoofed.statusCode, 403);
+
+    // Suspensión -> 403
+    await repos.firestoreRepo.upsertClubUser({
+      email: "ayudante2@club.es",
+      nombre: "Ayudante Dos",
+      role: "SCOUT_EDITOR",
+      active: false,
+      allowedModules: ["scouting"],
+      uid: "FirebaseUidAyudante2_28chars",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    const suspended = await handleClubSessionSync("Bearer token-assistant-2", deps);
+    assert.equal(suspended.statusCode, 403);
+  });
+
+  it("reporta fallo explícito de sincronización si Supabase falla o falta SUPABASE_SERVICE_ROLE_KEY y permite reintentar sin duplicar", async () => {
+    const repos = createInMemoryRepos();
+    const deps = buildDeps(repos, {
+      "token-admin": {
+        uid: "uid-admin-angel",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: ADMIN_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+    });
+
+    // 1. Error en Supabase durante alta -> 502 (ok: false, recoverable: true)
+    repos.setSupabaseError("connection timeout");
+    const failedUpsert = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      { email: "ayudante3@club.es", role: "SCOUT_EDITOR" },
+      deps
+    );
+    assert.equal(failedUpsert.statusCode, 502);
+    assert.equal(failedUpsert.body.ok, false);
+    assert.equal((failedUpsert.body.syncState as any).firestoreSynced, true);
+    assert.equal((failedUpsert.body.syncState as any).supabaseSynced, false);
+    assert.equal((failedUpsert.body.syncState as any).recoverable, true);
+
+    // 2. Recuperación al reintentar cuando Supabase vuelve -> 200 y solo 1 fila en ambos almacenes
+    repos.setSupabaseError(null);
+    const retryUpsert = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      { email: "ayudante3@club.es", role: "SCOUT_EDITOR" },
+      deps
+    );
+    assert.equal(retryUpsert.statusCode, 200);
+    assert.equal(retryUpsert.body.ok, true);
+    assert.equal((retryUpsert.body.syncState as any).status, "synced");
+    assert.equal(repos.firestoreMap.size, 1);
+    assert.equal(repos.supabaseMap.size, 1);
+
+    // 3. Falta SUPABASE_SERVICE_ROLE_KEY cuando URL sí está configurada -> 503 en alta y en sesión
+    repos.setSupabaseConfigured(false, true);
+    const missingKeyPost = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      { email: "ayudante3@club.es", role: "SCOUT_EDITOR" },
+      deps
+    );
+    assert.equal(missingKeyPost.statusCode, 503);
+    assert.equal(missingKeyPost.body.ok, false);
+
+    const missingKeySession = await handleClubSessionSync("Bearer token-admin", deps);
+    assert.equal(missingKeySession.statusCode, 503);
+    assert.equal(missingKeySession.body.ok, false);
+  });
+
+  it("handlers Vercel (/api/admin/users y /api/club/session) responden correctamente a OPTIONS, métodos no permitidos y falta de auth sin exponer claves privadas", async () => {
+    const mockOpt = createMockRes();
+    await adminUsersHandler(
+      { method: "OPTIONS", headers: { origin: "http://localhost:3000" } },
+      mockOpt.res
+    );
+    assert.equal(mockOpt.getStatus(), 204);
+    assert.equal(mockOpt.isEnded(), true);
+
+    const mockMethod = createMockRes();
+    await adminUsersHandler(
+      { method: "DELETE", headers: { origin: "http://localhost:3000" } },
+      mockMethod.res
+    );
+    assert.equal(mockMethod.getStatus(), 405);
+
+    const mockUnauth = createMockRes();
+    await adminUsersHandler(
+      { method: "GET", headers: { origin: "http://localhost:3000" } },
+      mockUnauth.res
+    );
+    assert.equal(mockUnauth.getStatus(), 401);
+
+    const mockSessionUnauth = createMockRes();
+    await clubSessionHandler(
+      { method: "POST", headers: { origin: "http://localhost:3000" } },
+      mockSessionUnauth.res
+    );
+    assert.equal(mockSessionUnauth.getStatus(), 401);
+
+    const mockSessionMethod = createMockRes();
+    await clubSessionHandler(
+      { method: "DELETE", headers: { origin: "http://localhost:3000" } },
+      mockSessionMethod.res
+    );
+    assert.equal(mockSessionMethod.getStatus(), 405);
+
+    // Verificar que ningún código cliente (src/pages, src/lib, src/components, src/store) referencia secretos de servidor
+    const secretIdentifiers = ["SUPABASE_SERVICE_ROLE_KEY", "FIREBASE_SERVICE_ACCOUNT_JSON"];
+    const clientFiles = [
+      "src/lib/supabase.ts",
+      "src/lib/clubAccessAndSync.ts",
+      "src/store/useAuthStore.ts",
+      "src/pages/Admin.tsx",
+      "src/pages/Login.tsx",
+    ];
+    for (const rel of clientFiles) {
+      const text = fs.readFileSync(path.resolve(process.cwd(), rel), "utf8");
+      for (const secret of secretIdentifiers) {
+        assert.equal(text.includes(secret), false, `${rel} no debe referenciar ${secret}`);
+      }
+    }
+
+    // Compatibilidad de authorizeClubRequest con endpoints RFFM / tactical-advice y orígenes
+    const unauthCheck = await authorizeClubRequest(undefined, ["gestion-equipo"]);
+    assert.equal(unauthCheck.ok, false);
+    if (!unauthCheck.ok) {
+      assert.equal(unauthCheck.statusCode, 401);
+    }
+    assert.equal(getAllowedApiOrigins().has("https://captacion-y-scouting.vercel.app"), true);
+  });
+
+  it("extrae code, status, message, details y hint de errores PostgREST/Supabase sin devolver [object Object] y redactando secretos/PII", async () => {
+    const pgError = {
+      code: "P0001",
+      message: "Solo el administrador principal puede modificar rol, estado activo o permisos",
+      details: "Trigger protect_users_privileged_columns bloqueó UPDATE",
+      hint: "Ejecuta la operación con contexto permitido",
+    };
+
+    const formatted = sanitizeServerErrorMessage(pgError, "Error fallback", 400);
+    assert.equal(formatted.includes("[object Object]"), false);
+    assert.equal(formatted.includes("status=400"), true);
+    assert.equal(formatted.includes("code=P0001"), true);
+    assert.equal(formatted.includes("protect_users_privileged_columns"), true);
+    assert.equal(formatted.includes("hint: Ejecuta la operación"), true);
+
+    // Objeto vacío no produce [object Object]
+    assert.equal(sanitizeServerErrorMessage({}, "Fallback seguro"), "Fallback seguro");
+
+    // Error de red con cause
+    const netErr = Object.assign(new TypeError("fetch failed"), {
+      cause: { code: "ENOTFOUND", message: "getaddrinfo ENOTFOUND example.supabase.co" },
+    });
+    const netFormatted = sanitizeServerErrorMessage(netErr, "Fallback red");
+    assert.equal(netFormatted.includes("code=ENOTFOUND"), true);
+    assert.equal(netFormatted.includes("fetch failed"), true);
+    assert.equal(netFormatted.includes("getaddrinfo ENOTFOUND"), true);
+
+    // Redacción de credenciales y PII para logs
+    const sensitiveErr = {
+      code: "23505",
+      status: 409,
+      message:
+        "Authorization Bearer secret.token.123 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig apikey=sb_secret_123456 usuario@club.es",
+      details: "Key (email)=(usuario@club.es) already exists.",
+    };
+    const safeDiag = extractSupabaseErrorInfo(sensitiveErr, 409, { redactPii: true });
+    assert.equal(safeDiag.status, 409);
+    assert.equal(safeDiag.code, "23505");
+    assert.equal(safeDiag.message?.includes("secret.token.123"), false);
+    assert.equal(safeDiag.message?.includes("eyJhbGciOiJIUzI1NiJ9"), false);
+    assert.equal(safeDiag.message?.includes("sb_secret_123456"), false);
+    assert.equal(safeDiag.message?.includes("usuario@club.es"), false);
+    assert.equal(safeDiag.details?.includes("usuario@club.es"), false);
+
+    // Flujo /api/club/session propaga el mensaje real formateado sin [object Object]
+    const repos = createInMemoryRepos();
+    repos.setSupabaseError(formatted);
+    const deps = buildDeps(repos, {
+      "token-admin": {
+        uid: "uid-admin-angel",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: ADMIN_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+    });
+    const sessionRes = await handleClubSessionSync("Bearer token-admin", deps);
+    assert.equal(sessionRes.statusCode, 502);
+    assert.equal(String(sessionRes.body.error).includes("[object Object]"), false);
+    assert.equal(String(sessionRes.body.error).includes("code=P0001"), true);
+    assert.equal(String(sessionRes.body.error).includes("status=400"), true);
+  });
+
+  it("aprovisiona a Javier en Firestore desde el servidor copiando los 5 módulos de Alejandro y conserva UUID/firebase_uid sin tocar Ángel ni Alejandro", async () => {
+    const repos = createInMemoryRepos();
+    const fiveModules = [
+      "scouting",
+      "campograma",
+      "needs",
+      "gestion-equipo",
+      "estadisticas-rivales",
+    ];
+    repos.setScoutAccess({
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      uid: "uid-alejandro-real",
+      uidLocked: true,
+      active: true,
+      allowedModules: fiveModules,
+    });
+
+    // Ángel ya existente en Firestore y Supabase
+    await repos.firestoreRepo.upsertClubUser({
+      email: ADMIN_AUTHORIZED_EMAIL,
+      nombre: "Ángel Saguar",
+      role: "ADMIN",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-admin-angel",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    repos.supabaseMap.set(ADMIN_AUTHORIZED_EMAIL, {
+      id: "74f2aee6-084a-468e-bc79-7cde770884fd",
+      nombre: "Ángel Saguar",
+      email: ADMIN_AUTHORIZED_EMAIL,
+      role: "ADMIN",
+      firebase_uid: "uid-admin-angel",
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    // Javier ya existe en Supabase Auth y public.users con su UUID real y allowed_modules=[], pero aún falta en club_users
+    const javierSupabaseUuid = "c359adfd-a10e-479d-978e-a91c1ae90ffe";
+    repos.supabaseMap.set(JAVIER_AUTHORIZED_EMAIL, {
+      id: javierSupabaseUuid,
+      nombre: "Javier",
+      email: JAVIER_AUTHORIZED_EMAIL,
+      role: "SCOUT_EDITOR",
+      firebase_uid: null,
+      active: true,
+      allowed_modules: [],
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    const deps = buildDeps(repos, {
+      "token-admin": {
+        uid: "uid-admin-angel",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: ADMIN_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+      "token-javier": {
+        uid: "uid-javier-real-firebase",
+        aud: EXPECTED_FIREBASE_PROJECT_ID,
+        email: JAVIER_AUTHORIZED_EMAIL,
+        email_verified: true,
+      },
+    });
+
+    // GET /api/admin/users aprovisiona Javier en Firestore desde el servidor y sincroniza los 5 módulos en Supabase
+    const getRes = await handleGetAdminUsers("Bearer token-admin", deps);
+    assert.equal(getRes.statusCode, 200);
+    assert.equal(getRes.body.ok, true);
+
+    const javierFs = repos.firestoreMap.get(JAVIER_AUTHORIZED_EMAIL);
+    assert.ok(javierFs, "Javier debe quedar aprovisionado en Firestore /club_users");
+    assert.equal(javierFs?.id, "javier_futbol_gmail_com");
+    assert.equal(javierFs?.role, "SCOUT_EDITOR");
+    assert.equal(javierFs?.active, true);
+    assert.equal(javierFs?.uid, "");
+    assert.equal(javierFs?.uidLocked, false);
+    assert.deepEqual(javierFs?.allowedModules, fiveModules);
+
+    const javierSb = repos.supabaseMap.get(JAVIER_AUTHORIZED_EMAIL);
+    assert.equal(javierSb?.id, javierSupabaseUuid, "Debe conservar su UUID real de Supabase");
+    assert.equal(javierSb?.role, "SCOUT_EDITOR");
+    assert.equal(javierSb?.active, true);
+    assert.deepEqual(javierSb?.allowed_modules, fiveModules);
+
+    const usersList = getRes.body.users as any[];
+    const javierItem = usersList.find((u) => u.email === JAVIER_AUTHORIZED_EMAIL);
+    assert.ok(javierItem);
+    assert.equal(javierItem.syncState.status, "synced");
+
+    // Ángel y Alejandro siguen intactos
+    assert.equal(repos.firestoreMap.get(ADMIN_AUTHORIZED_EMAIL)?.role, "ADMIN");
+    assert.equal(
+      repos.supabaseMap.get(ADMIN_AUTHORIZED_EMAIL)?.id,
+      "74f2aee6-084a-468e-bc79-7cde770884fd"
+    );
+    const scoutAfter = await repos.firestoreRepo.getScoutAccess();
+    assert.equal(scoutAfter?.uid, "uid-alejandro-real");
+    assert.deepEqual(scoutAfter?.allowedModules, fiveModules);
+
+    // Javier sigue bloqueado para administrar usuarios incluso tras iniciar sesión con su UID real
+    const javierSession = await handleClubSessionSync("Bearer token-javier", deps);
+    assert.equal(javierSession.statusCode, 200);
+    assert.equal(repos.supabaseMap.get(JAVIER_AUTHORIZED_EMAIL)?.id, javierSupabaseUuid);
+    assert.equal(
+      repos.supabaseMap.get(JAVIER_AUTHORIZED_EMAIL)?.firebase_uid,
+      "uid-javier-real-firebase"
+    );
+    const javierAdminAttempt = await handleGetAdminUsers("Bearer token-javier", deps);
+    assert.equal(javierAdminAttempt.statusCode, 403);
+  });
+
+  it("createSupabaseAdminUsersRepository.upsertUserByEmail nunca usa onConflict:'email' y conserva id y firebase_uid", async () => {
+    const javierUuid = "c359adfd-a10e-479d-978e-a91c1ae90ffe";
+    const rows: SupabaseUserRecord[] = [
+      {
+        id: javierUuid,
+        nombre: "Javier",
+        email: JAVIER_AUTHORIZED_EMAIL,
+        role: "SCOUT_EDITOR",
+        firebase_uid: "fb-uid-javier-existente",
+        active: true,
+        allowed_modules: [],
+        invited_by: ADMIN_AUTHORIZED_EMAIL,
+      },
+    ];
+    let upsertCalled = false;
+    let updatedById: string | null = null;
+    let lastUpdatePayload: Record<string, unknown> | null = null;
+
+    const fakeSupabaseClient = {
+      from(table: string) {
+        assert.equal(table, "users");
+        const state: {
+          mode: "select" | "update" | "insert";
+          ilikeEmail?: string;
+          eqId?: string;
+          payload?: Record<string, unknown>;
+        } = { mode: "select" };
+
+        const builder: any = {
+          select() {
+            return builder;
+          },
+          upsert() {
+            upsertCalled = true;
+            throw new Error("42P10: upsert con onConflict:email prohibido");
+          },
+          update(payload: Record<string, unknown>) {
+            state.mode = "update";
+            state.payload = payload;
+            lastUpdatePayload = payload;
+            return builder;
+          },
+          insert(payload: Record<string, unknown>) {
+            state.mode = "insert";
+            state.payload = payload;
+            return builder;
+          },
+          ilike(_col: string, pattern: string) {
+            state.ilikeEmail = pattern.replace(/\\/g, "").toLowerCase();
+            return builder;
+          },
+          eq(col: string, val: string) {
+            if (col === "id") state.eqId = val;
+            return builder;
+          },
+          single() {
+            if (state.mode === "update") {
+              updatedById = state.eqId || null;
+              const idx = rows.findIndex((r) => r.id === state.eqId);
+              if (idx < 0) return Promise.resolve({ data: null, error: { message: "Not found" }, status: 404 });
+              rows[idx] = { ...rows[idx], ...(state.payload as any) };
+              return Promise.resolve({ data: rows[idx], error: null, status: 200 });
+            }
+            if (state.mode === "insert") {
+              const inserted = state.payload as unknown as SupabaseUserRecord;
+              rows.push(inserted);
+              return Promise.resolve({ data: inserted, error: null, status: 201 });
+            }
+            return Promise.resolve({ data: rows[0] || null, error: null, status: 200 });
+          },
+          then(onfulfilled?: (v: any) => any, onrejected?: (e: any) => any) {
+            const matched = state.ilikeEmail
+              ? rows.filter((r) => r.email.toLowerCase() === state.ilikeEmail)
+              : rows;
+            return Promise.resolve({ data: matched, error: null, status: 200 }).then(
+              onfulfilled,
+              onrejected
+            );
+          },
+        };
+        return builder;
+      },
+      auth: {
+        admin: {
+          async listUsers() {
+            return {
+              data: {
+                users: [{ id: javierUuid, email: JAVIER_AUTHORIZED_EMAIL }],
+              },
+              error: null,
+            };
+          },
+        },
+      },
+    };
+
+    const repo = createSupabaseAdminUsersRepository(fakeSupabaseClient);
+    const fiveModules = [
+      "scouting",
+      "campograma",
+      "needs",
+      "gestion-equipo",
+      "estadisticas-rivales",
+    ];
+
+    // Actualización con firebase_uid: null (antes del login del admin o al sincronizar módulos) NO borra firebase_uid existente ni el UUID
+    const res = await repo.upsertUserByEmail({
+      nombre: "Javier",
+      email: JAVIER_AUTHORIZED_EMAIL,
+      role: "SCOUT_EDITOR",
+      firebase_uid: null,
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    assert.equal(upsertCalled, false);
+    assert.equal(res.error, null);
+    assert.equal(updatedById, javierUuid);
+    assert.equal((lastUpdatePayload as any)?.id, undefined);
+    assert.equal(res.data?.id, javierUuid);
+    assert.equal(res.data?.firebase_uid, "fb-uid-javier-existente");
+    assert.equal(res.data?.role, "SCOUT_EDITOR");
+    assert.deepEqual(res.data?.allowed_modules, fiveModules);
+  });
+});

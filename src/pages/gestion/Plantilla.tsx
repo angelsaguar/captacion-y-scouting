@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase } from '@/lib/supabase';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 import { Player, CLUB_TEAMS, POSITION_STRUCTURED_ATTRIBUTES, COMMON_ATTRIBUTES } from '@/types';
 import { getCategoryMatchDuration } from '@/lib/matchDuration';
 import {
@@ -2785,6 +2787,8 @@ const calculateFifaStatsFromScouting = (position: string, scoutAttrs: Record<str
 };
 
 export default function Plantilla() {
+  const { user } = useAuthStore();
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(() => {
     try {
       const saved = localStorage.getItem('afe_active_team');
@@ -4013,18 +4017,20 @@ export default function Plantilla() {
         saveRoster(updatedPlayers);
       }
 
-      // Purge deleted players from Supabase for this team
-      const deletedKey = `team_deleted_players_${selectedTeam}`;
-      const deletedSaved = localStorage.getItem(deletedKey);
-      if (deletedSaved) {
-        try {
-          const deletedPlayersArr: { id?: string; fullName: string }[] = JSON.parse(deletedSaved);
-          for (const dp of deletedPlayersArr) {
-            if (dp.id) {
-              await supabase.from('players').delete().eq('id', dp.id);
+      // Purge deleted players from Supabase for this team (Admin only)
+      if (canDelete) {
+        const deletedKey = `team_deleted_players_${selectedTeam}`;
+        const deletedSaved = localStorage.getItem(deletedKey);
+        if (deletedSaved) {
+          try {
+            const deletedPlayersArr: { id?: string; fullName: string }[] = JSON.parse(deletedSaved);
+            for (const dp of deletedPlayersArr) {
+              if (dp.id) {
+                await supabase.from('players').delete().eq('id', dp.id);
+              }
             }
-          }
-        } catch {}
+          } catch {}
+        }
       }
 
       // 2. Sync Matches
@@ -4315,13 +4321,10 @@ export default function Plantilla() {
 
       const combinedPayloads = [...basePayloads, ...evalPayloads];
 
-      // Delete existing attributes for clean write
-      await supabase.from('player_attributes').delete().eq('player_id', dbPlayerId);
-
-      // Save to Supabase
+      // Save to Supabase via conflict-safe upsert (no hidden delete)
       const { error: attrError } = await supabase
         .from('player_attributes')
-        .upsert(combinedPayloads);
+        .upsert(combinedPayloads, { onConflict: 'player_id,atributo' });
 
       if (attrError) {
         console.error("Error upserting player attributes in Plantilla:", attrError);
@@ -4442,6 +4445,10 @@ export default function Plantilla() {
   };
 
   const handleDeletePlayer = async (player: TeamPlayer) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     const playerNormKey = normalizePlayerNameKey(player.nombre, player.apellidos);
     const simpleFullName = `${player.nombre.trim()} ${player.apellidos.trim()}`.toLowerCase();
 
@@ -4925,18 +4932,20 @@ export default function Plantilla() {
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </Button>
-                      <Button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setPlayerToDelete(player);
-                        }}
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer"
-                        title="Eliminar de la plantilla"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </Button>
+                      {canDelete && (
+                        <Button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPlayerToDelete(player);
+                          }}
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer"
+                          title="Eliminar de la plantilla"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </Button>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -5878,16 +5887,18 @@ export default function Plantilla() {
                 </div>
 
                 <div className="flex gap-2">
-                  <Button 
-                    onClick={() => {
-                      setPlayerToDelete(selectedPlayerProfile);
-                    }}
-                    variant="ghost" 
-                    className="text-xs text-red-500 hover:text-red-400 hover:bg-red-500/10 border border-transparent hover:border-red-500/20 rounded-xl px-4 py-2.5 flex items-center gap-1"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>Eliminar Jugadora</span>
-                  </Button>
+                  {canDelete && (
+                    <Button 
+                      onClick={() => {
+                        setPlayerToDelete(selectedPlayerProfile);
+                      }}
+                      variant="ghost" 
+                      className="text-xs text-red-500 hover:text-red-400 hover:bg-red-500/10 border border-transparent hover:border-red-500/20 rounded-xl px-4 py-2.5 flex items-center gap-1"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Eliminar Jugadora</span>
+                    </Button>
+                  )}
 
                   <Button 
                     variant="outline" 

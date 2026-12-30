@@ -8,9 +8,11 @@ import {
   setDoc,
   updateDoc,
 } from 'firebase/firestore';
+import { signOut as firebaseSignOut } from 'firebase/auth';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { canManageUsers, getRegisteredRbacActor } from './permissions';
 import { supabase } from './supabase';
-import { CLUB_TEAMS } from '@/types';
+import { CLUB_TEAMS, Role, User } from '@/types';
 import {
   addDeletedMatchTombstone,
   addDeletedPlanTombstone,
@@ -173,7 +175,11 @@ export function mergeAndFilterTeamSessionsForTargetTeam(
 
 export const ADMIN_EMAIL = 'angel.saguar@telefonica.net';
 export const ALEJANDRO_EMAIL = 'asaguar04@gmail.com';
+export const JAVIER_EMAIL = 'javier.futbol@gmail.com';
 export const ALEJANDRO_ACCESS_DOC_ID = 'alejandro_scout';
+export const CLUB_USERS_COLLECTION = 'club_users';
+
+export type ClubUserRole = 'ADMIN' | 'SCOUT_EDITOR';
 
 export type ClubModuleId =
   | 'scouting'
@@ -222,6 +228,8 @@ export const CLUB_MODULES: ClubModuleDefinition[] = [
   },
 ];
 
+export const ALL_CLUB_MODULES: ClubModuleId[] = CLUB_MODULES.map((m) => m.id);
+
 export interface ScoutAccessConfig {
   email: string;
   uid: string;
@@ -232,6 +240,64 @@ export interface ScoutAccessConfig {
   allowedModules: ClubModuleId[];
   updatedBy: string;
   updatedAt?: any;
+}
+
+export type ClubUserSyncStatus =
+  | 'synced'
+  | 'pending_supabase'
+  | 'mismatch'
+  | 'supabase_not_configured'
+  | 'supabase_error'
+  | 'firestore_error';
+
+export interface ClubUserSyncState {
+  firestoreSynced: boolean;
+  supabaseSynced: boolean;
+  status: ClubUserSyncStatus;
+  recoverable: boolean;
+  mismatchFields?: string[];
+  detail?: string;
+}
+
+export interface ClubUserAccessRecord {
+  id: string;
+  email: string;
+  uid: string;
+  uidLocked: boolean;
+  nombre: string;
+  role: ClubUserRole;
+  active: boolean;
+  allowedModules: ClubModuleId[];
+  updatedBy: string;
+  updatedAt?: any;
+  syncState?: ClubUserSyncState;
+}
+
+export interface ListClubUsersResponse {
+  users: ClubUserAccessRecord[];
+  scoutAccess?: ScoutAccessConfig | null;
+  supabaseConfigured: boolean;
+  supabaseMissingServiceKey: boolean;
+  supabaseError?: string;
+}
+
+export class ClubUserSyncError extends Error {
+  statusCode: number;
+  user?: ClubUserAccessRecord;
+  syncState?: ClubUserSyncState;
+
+  constructor(
+    message: string,
+    statusCode = 500,
+    user?: ClubUserAccessRecord,
+    syncState?: ClubUserSyncState
+  ) {
+    super(message);
+    this.name = 'ClubUserSyncError';
+    this.statusCode = statusCode;
+    this.user = user;
+    this.syncState = syncState;
+  }
 }
 
 export const DEFAULT_ALEJANDRO_ACCESS: ScoutAccessConfig = {
@@ -245,6 +311,18 @@ export const DEFAULT_ALEJANDRO_ACCESS: ScoutAccessConfig = {
   updatedBy: ADMIN_EMAIL,
 };
 
+export const DEFAULT_JAVIER_ACCESS: ClubUserAccessRecord = {
+  id: 'javier_futbol_gmail_com',
+  email: JAVIER_EMAIL,
+  uid: '',
+  uidLocked: false,
+  nombre: 'Javier',
+  role: 'SCOUT_EDITOR',
+  active: true,
+  allowedModules: [],
+  updatedBy: ADMIN_EMAIL,
+};
+
 export function isStrictAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === ADMIN_EMAIL;
 }
@@ -253,8 +331,28 @@ export function isStrictAlejandroEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === ALEJANDRO_EMAIL;
 }
 
+export function isStrictJavierEmail(email?: string | null): boolean {
+  return (email || '').trim().toLowerCase() === JAVIER_EMAIL;
+}
+
 export function isAuthorizedClubEmail(email?: string | null): boolean {
-  return isStrictAdminEmail(email) || isStrictAlejandroEmail(email);
+  return isStrictAdminEmail(email) || isStrictAlejandroEmail(email) || isStrictJavierEmail(email);
+}
+
+export function clubUserEmailToDocId(email: string): string {
+  return email
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '_')
+    .slice(0, 128);
+}
+
+export function sanitizeClubModules(rawModules: unknown): ClubModuleId[] {
+  const validMods = new Set<string>(CLUB_MODULES.map((m) => m.id));
+  if (!Array.isArray(rawModules)) return [];
+  return Array.from(
+    new Set(rawModules.map((m) => String(m)).filter((m) => validMods.has(m)))
+  ) as ClubModuleId[];
 }
 
 export type ClubSyncScope =
@@ -277,7 +375,24 @@ export interface ClubSyncUserLike {
   uid: string;
   email?: string | null;
   emailVerified: boolean;
-  getIdToken?: () => Promise<string>;
+  displayName?: string | null;
+  getIdToken?: (forceRefresh?: boolean) => Promise<string>;
+}
+
+export interface ClubSessionIdentity {
+  uid: string;
+  email: string;
+  nombre: string;
+  role: Role;
+  allowedModules: ClubModuleId[];
+}
+
+export interface ClubSessionSyncResult {
+  user: User;
+  identity: ClubSessionIdentity;
+  hasSupabaseRoleClaim: boolean;
+  claimsIssuanceEnabled: boolean;
+  syncState?: ClubUserSyncState;
 }
 
 export interface ClubSyncDriver {
@@ -285,6 +400,23 @@ export interface ClubSyncDriver {
   fetchClubSyncDocs: () => Promise<Array<{ id: string; data: Record<string, any> }>>;
   writeClubSyncDoc: (docId: string, record: Record<string, any>) => Promise<void>;
   getAlejandroAccessConfig: () => Promise<ScoutAccessConfig>;
+  getClubUserAccessByEmail?: (email: string) => Promise<ClubUserAccessRecord | null>;
+  ensureAlejandroAccessInitializedByAdmin?: () => Promise<ScoutAccessConfig>;
+  ensureJavierAccessInitializedByAdmin?: (
+    allowedModulesOverride?: ClubModuleId[]
+  ) => Promise<ClubUserAccessRecord | null>;
+  ensurePrimaryAdminInClubUsers?: (fbUser: ClubSyncUserLike) => Promise<void>;
+  bindAndVerifyAlejandroUid?: (fbUser: {
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+  }) => Promise<ScoutAccessConfig>;
+  bindAndVerifyClubUser?: (fbUser: {
+    uid: string;
+    email: string | null;
+    emailVerified: boolean;
+  }) => Promise<ClubUserAccessRecord>;
+  signOutFirebase?: () => Promise<void>;
   fetchTeamMatchesFromFirestore: (team: string) => Promise<any[]>;
   upsertTeamMatchesToFirestore: (matches: any[], team: string) => Promise<void>;
   fetchMatchPlansFromFirestore: (team: string) => Promise<any[]>;
@@ -304,6 +436,14 @@ const defaultClubSyncDriver: ClubSyncDriver = {
     await setDoc(doc(db, 'club_sync', docId), record);
   },
   getAlejandroAccessConfig: () => getAlejandroAccessConfig(),
+  getClubUserAccessByEmail: (email: string) => getClubUserAccessByEmail(email),
+  ensureAlejandroAccessInitializedByAdmin: () => ensureAlejandroAccessInitializedByAdmin(),
+  ensureJavierAccessInitializedByAdmin: (allowedModulesOverride?: ClubModuleId[]) =>
+    ensureJavierAccessInitializedByAdmin(allowedModulesOverride),
+  ensurePrimaryAdminInClubUsers: (fbUser) => ensurePrimaryAdminInClubUsers(fbUser),
+  bindAndVerifyAlejandroUid: (fbUser) => bindAndVerifyAlejandroUid(fbUser),
+  bindAndVerifyClubUser: (fbUser) => bindAndVerifyClubUser(fbUser),
+  signOutFirebase: () => firebaseSignOut(auth),
   fetchTeamMatchesFromFirestore: (team) => fetchTeamMatchesFromFirestore(team),
   upsertTeamMatchesToFirestore: (matches, team) => upsertTeamMatchesToFirestore(matches, team),
   fetchMatchPlansFromFirestore: (team) => fetchMatchPlansFromFirestore(team),
@@ -320,6 +460,18 @@ export function setClubSyncDriverForTests(overrides?: Partial<ClubSyncDriver> | 
   activeClubSyncDriver = overrides
     ? { ...defaultClubSyncDriver, ...overrides }
     : defaultClubSyncDriver;
+}
+
+export function getActiveClubAuthUser(): ClubSyncUserLike | null {
+  return activeClubSyncDriver.getCurrentUser();
+}
+
+export async function signOutFirebaseSession(): Promise<void> {
+  if (typeof activeClubSyncDriver.signOutFirebase === 'function') {
+    await activeClubSyncDriver.signOutFirebase();
+    return;
+  }
+  await firebaseSignOut(auth);
 }
 
 /**
@@ -550,23 +702,580 @@ export function subscribeToAlejandroAccessConfig(
   );
 }
 
+function parseClubUserAccessDoc(
+  docId: string,
+  data: Record<string, any> | undefined,
+  expectedEmail?: string
+): ClubUserAccessRecord | null {
+  if (!data) return null;
+  const email = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+  if (!email) return null;
+  if (expectedEmail && email !== expectedEmail.trim().toLowerCase()) return null;
+
+  const role: ClubUserRole = data.role === 'ADMIN' ? 'ADMIN' : 'SCOUT_EDITOR';
+  const allowedModules =
+    role === 'ADMIN' ? [...ALL_CLUB_MODULES] : sanitizeClubModules(data.allowedModules);
+
+  return {
+    id: docId,
+    email,
+    uid: typeof data.uid === 'string' ? data.uid.trim() : '',
+    uidLocked: Boolean(data.uidLocked),
+    nombre: typeof data.nombre === 'string' && data.nombre.trim() ? data.nombre.trim() : email.split('@')[0],
+    role,
+    active: data.active === true,
+    allowedModules,
+    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : ADMIN_EMAIL,
+    updatedAt: data.updatedAt,
+  };
+}
+
+/**
+ * Reads an authorized user's access configuration from /club_users/{docId}.
+ */
+export async function getClubUserAccessByEmail(email: string): Promise<ClubUserAccessRecord | null> {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (!cleanEmail) return null;
+  const docId = clubUserEmailToDocId(cleanEmail);
+  if (!docId) return null;
+  try {
+    const snap = await getDoc(doc(db, CLUB_USERS_COLLECTION, docId));
+    if (!snap.exists()) return null;
+    return parseClubUserAccessDoc(snap.id, snap.data() as Record<string, any>, cleanEmail);
+  } catch (err) {
+    console.warn(`Could not read /${CLUB_USERS_COLLECTION}/${docId}:`, err);
+    return null;
+  }
+}
+
+/**
+ * Best-effort sync of the primary administrator into /club_users on login.
+ */
+export async function ensurePrimaryAdminInClubUsers(fbUser: {
+  uid: string;
+  email?: string | null;
+  emailVerified: boolean;
+  displayName?: string | null;
+}): Promise<void> {
+  const cleanEmail = (fbUser.email || '').trim().toLowerCase();
+  if (!fbUser.emailVerified || !isStrictAdminEmail(cleanEmail) || !fbUser.uid) return;
+  const docId = clubUserEmailToDocId(ADMIN_EMAIL);
+  const docRef = doc(db, CLUB_USERS_COLLECTION, docId);
+  try {
+    const snap = await getDoc(docRef);
+    if (!snap.exists()) {
+      await setDoc(docRef, {
+        email: ADMIN_EMAIL,
+        uid: fbUser.uid,
+        uidLocked: true,
+        nombre: fbUser.displayName || 'Ángel Saguar',
+        role: 'ADMIN' as ClubUserRole,
+        active: true,
+        allowedModules: [...ALL_CLUB_MODULES],
+        updatedBy: ADMIN_EMAIL,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const existing = snap.data() as Record<string, any>;
+      if (existing.role !== 'ADMIN' || existing.active !== true || existing.uid !== fbUser.uid || !existing.uidLocked) {
+        await updateDoc(docRef, {
+          role: 'ADMIN' as ClubUserRole,
+          active: true,
+          uid: fbUser.uid,
+          uidLocked: true,
+          allowedModules: [...ALL_CLUB_MODULES],
+          updatedBy: ADMIN_EMAIL,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('Notice ensuring primary admin in /club_users:', err);
+  }
+}
+
+/**
+ * Ensures Javier (javier.futbol@gmail.com) exists in /club_users as SCOUT_EDITOR
+ * with the same enabled sports modules as Alejandro and synchronized in Supabase public.users.
+ * Uses the authoritative /api/admin/users backend (Firebase Admin SDK) so it never depends
+ * on client-side Firestore writes that could fail silently, and never invents a UID.
+ */
+export async function ensureJavierAccessInitializedByAdmin(
+  allowedModulesOverride?: ClubModuleId[],
+  options: { skipBackendApi?: boolean } = {}
+): Promise<ClubUserAccessRecord | null> {
+  const currentUser = activeClubSyncDriver.getCurrentUser();
+  if (!currentUser || !currentUser.emailVerified || !isStrictAdminEmail(currentUser.email)) {
+    return getClubUserAccessByEmail(JAVIER_EMAIL);
+  }
+
+  const targetModules = Array.isArray(allowedModulesOverride)
+    ? sanitizeClubModules(allowedModulesOverride)
+    : auth.currentUser
+      ? [...(await getAlejandroAccessConfig()).allowedModules]
+      : [];
+
+  if (!options.skipBackendApi) {
+    try {
+      const listRes = await listClubUsersWithSyncStatusByAdmin();
+      const existing = listRes.users.find((u) => isStrictJavierEmail(u.email)) || null;
+
+      if (!existing) {
+        return await upsertClubUserByAdmin({
+          email: JAVIER_EMAIL,
+          nombre: 'Javier',
+          role: 'SCOUT_EDITOR',
+          active: true,
+          allowedModules: targetModules,
+        });
+      }
+
+      const needsModuleSync =
+        existing.role === 'SCOUT_EDITOR' &&
+        existing.allowedModules.length === 0 &&
+        targetModules.length > 0;
+      const needsSupabaseSync =
+        existing.syncState?.status === 'pending_supabase' ||
+        existing.syncState?.status === 'mismatch';
+
+      if (needsModuleSync || needsSupabaseSync) {
+        return await upsertClubUserByAdmin({
+          email: JAVIER_EMAIL,
+          nombre: existing.nombre || 'Javier',
+          role: 'SCOUT_EDITOR',
+          active: existing.active,
+          allowedModules:
+            needsModuleSync && targetModules.length > 0
+              ? targetModules
+              : existing.allowedModules,
+        });
+      }
+
+      return existing;
+    } catch (err) {
+      if (err instanceof ClubUserSyncError && err.user) {
+        return err.user;
+      }
+      if (!auth.currentUser) {
+        throw err;
+      }
+    }
+  }
+
+  if (!auth.currentUser || !auth.currentUser.emailVerified || !isStrictAdminEmail(auth.currentUser.email)) {
+    return null;
+  }
+
+  // Fallback cliente únicamente cuando hay sesión Firebase real en navegador
+  const docId = clubUserEmailToDocId(JAVIER_EMAIL);
+  const docRef = doc(db, CLUB_USERS_COLLECTION, docId);
+  try {
+    const snap = await getDoc(docRef);
+    if (snap.exists()) {
+      const parsed = parseClubUserAccessDoc(snap.id, snap.data() as Record<string, any>, JAVIER_EMAIL);
+      if (
+        parsed &&
+        parsed.role === 'SCOUT_EDITOR' &&
+        parsed.allowedModules.length === 0 &&
+        targetModules.length > 0
+      ) {
+        await updateDoc(docRef, {
+          allowedModules: targetModules,
+          updatedBy: ADMIN_EMAIL,
+          updatedAt: serverTimestamp(),
+        });
+        return { ...parsed, allowedModules: targetModules };
+      }
+      return parsed;
+    }
+
+    await setDoc(docRef, {
+      email: JAVIER_EMAIL,
+      uid: '',
+      uidLocked: false,
+      nombre: 'Javier',
+      role: 'SCOUT_EDITOR' as ClubUserRole,
+      active: true,
+      allowedModules: targetModules,
+      updatedBy: ADMIN_EMAIL,
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      ...DEFAULT_JAVIER_ACCESS,
+      allowedModules: targetModules,
+    };
+  } catch (fallbackErr) {
+    console.warn('Notice ensuring Javier in /club_users:', fallbackErr);
+    return await getClubUserAccessByEmail(JAVIER_EMAIL);
+  }
+}
+
+function normalizeApiClubUserRecord(
+  raw: Record<string, any> | null | undefined,
+  fallbackSyncState?: ClubUserSyncState
+): ClubUserAccessRecord | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const email = typeof raw.email === 'string' ? raw.email.trim().toLowerCase() : '';
+  if (!email) return null;
+  const role: ClubUserRole = raw.role === 'ADMIN' ? 'ADMIN' : 'SCOUT_EDITOR';
+  const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : clubUserEmailToDocId(email);
+  const syncState =
+    raw.syncState && typeof raw.syncState === 'object'
+      ? (raw.syncState as ClubUserSyncState)
+      : fallbackSyncState;
+
+  return {
+    id,
+    email,
+    uid: typeof raw.uid === 'string' ? raw.uid.trim() : '',
+    uidLocked: Boolean(raw.uidLocked),
+    nombre:
+      typeof raw.nombre === 'string' && raw.nombre.trim()
+        ? raw.nombre.trim()
+        : email.split('@')[0],
+    role,
+    active: raw.active === true,
+    allowedModules:
+      role === 'ADMIN' ? [...ALL_CLUB_MODULES] : sanitizeClubModules(raw.allowedModules),
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : ADMIN_EMAIL,
+    updatedAt: raw.updatedAt,
+    ...(syncState ? { syncState } : {}),
+  };
+}
+
+function deduplicateAndSortClubUsers(records: ClubUserAccessRecord[]): ClubUserAccessRecord[] {
+  const byEmail = new Map<string, ClubUserAccessRecord>();
+  for (const record of records) {
+    const cleanEmail = record.email.trim().toLowerCase();
+    if (!cleanEmail) continue;
+    const canonicalId = clubUserEmailToDocId(cleanEmail);
+    const existing = byEmail.get(cleanEmail);
+    if (!existing || (record.id === canonicalId && existing.id !== canonicalId)) {
+      byEmail.set(cleanEmail, { ...record, email: cleanEmail });
+    }
+  }
+  return Array.from(byEmail.values()).sort((a, b) => {
+    if (isStrictAdminEmail(a.email)) return -1;
+    if (isStrictAdminEmail(b.email)) return 1;
+    if (a.role !== b.role) return a.role === 'ADMIN' ? -1 : 1;
+    return a.email.localeCompare(b.email);
+  });
+}
+
+async function assertAdminApiSessionReady(): Promise<Record<string, string>> {
+  const actor = getRegisteredRbacActor();
+  if (actor && !canManageUsers(actor)) {
+    throw new ClubUserSyncError(
+      'Permiso denegado: solo el Administrador Principal puede gestionar usuarios.',
+      403
+    );
+  }
+  const currentUser = activeClubSyncDriver.getCurrentUser();
+  if (!currentUser || !currentUser.emailVerified) {
+    throw new ClubUserSyncError(
+      'Operación restringida exclusivamente a administradores autenticados.',
+      401
+    );
+  }
+  const headers = await getAuthBearerHeaders({ 'Content-Type': 'application/json' });
+  if (!headers.Authorization) {
+    throw new ClubUserSyncError(
+      'No se pudo obtener el token de sesión de Firebase para autenticar la petición.',
+      401
+    );
+  }
+  return headers;
+}
+
+/**
+ * Administrator-only: lists all user access profiles from Firestore /club_users
+ * enriched with their real synchronization status in Supabase public.users via GET /api/admin/users.
+ */
+export async function listClubUsersWithSyncStatusByAdmin(): Promise<ListClubUsersResponse> {
+  const headers = await assertAdminApiSessionReady();
+  const response = await fetch('/api/admin/users', {
+    method: 'GET',
+    headers,
+  });
+
+  let data: any = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok || !data || data.ok === false) {
+    throw new ClubUserSyncError(
+      data?.error || 'No se pudieron consultar los usuarios autorizados en el servidor.',
+      response.status || 500
+    );
+  }
+
+  const parsedUsers = Array.isArray(data.users)
+    ? data.users
+        .map((row: any) => normalizeApiClubUserRecord(row))
+        .filter((u: ClubUserAccessRecord | null): u is ClubUserAccessRecord => u !== null)
+    : [];
+
+  return {
+    users: deduplicateAndSortClubUsers(parsedUsers),
+    scoutAccess: data.scoutAccess ?? null,
+    supabaseConfigured: Boolean(data.supabaseConfigured),
+    supabaseMissingServiceKey: Boolean(data.supabaseMissingServiceKey),
+    ...(typeof data.supabaseError === 'string' && data.supabaseError
+      ? { supabaseError: data.supabaseError }
+      : {}),
+  };
+}
+
+/**
+ * Administrator-only: lists all user access profiles via /api/admin/users.
+ */
+export async function listClubUsersByAdmin(): Promise<ClubUserAccessRecord[]> {
+  const res = await listClubUsersWithSyncStatusByAdmin();
+  return res.users;
+}
+
+/**
+ * Administrator-only: creates or updates a user in Firestore /club_users and
+ * synchronizes public.users in Supabase exclusively through POST /api/admin/users.
+ * Protects angel.saguar@telefonica.net against demotion or deactivation and throws
+ * ClubUserSyncError if backend synchronization fails.
+ */
+export async function upsertClubUserByAdmin(params: {
+  email: string;
+  nombre?: string;
+  role?: ClubUserRole;
+  active?: boolean;
+  allowedModules?: ClubModuleId[];
+  resetUidBinding?: boolean;
+}): Promise<ClubUserAccessRecord> {
+  const headers = await assertAdminApiSessionReady();
+
+  const cleanEmail = (params.email || '').trim().toLowerCase();
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.length > 128) {
+    throw new ClubUserSyncError(
+      'Introduce una dirección de correo electrónico válida (máximo 128 caracteres).',
+      400
+    );
+  }
+
+  if (isStrictAlejandroEmail(cleanEmail)) {
+    throw new ClubUserSyncError(
+      `La cuenta ${ALEJANDRO_EMAIL} se gestiona desde su panel dedicado de observador.`,
+      400
+    );
+  }
+
+  if (isStrictAdminEmail(cleanEmail)) {
+    if (params.role && params.role !== 'ADMIN') {
+      throw new ClubUserSyncError(
+        'No se puede degradar el rol del Administrador Principal.',
+        403
+      );
+    }
+    if (params.active === false) {
+      throw new ClubUserSyncError(
+        'No se puede desactivar al Administrador Principal.',
+        403
+      );
+    }
+  }
+
+  const requestBody: Record<string, unknown> = { email: cleanEmail };
+  if (params.nombre !== undefined) requestBody.nombre = params.nombre.trim().slice(0, 80);
+  if (params.role !== undefined) requestBody.role = params.role;
+  if (params.active !== undefined) requestBody.active = Boolean(params.active);
+  if (params.allowedModules !== undefined) {
+    requestBody.allowedModules =
+      params.role === 'ADMIN' ? [...ALL_CLUB_MODULES] : sanitizeClubModules(params.allowedModules);
+  }
+  if (params.resetUidBinding) {
+    requestBody.resetUidBinding = true;
+  }
+
+  const response = await fetch('/api/admin/users', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(requestBody),
+  });
+
+  let data: any = null;
+  try {
+    data = await response.json();
+  } catch {
+    data = null;
+  }
+
+  const syncState =
+    data?.syncState && typeof data.syncState === 'object'
+      ? (data.syncState as ClubUserSyncState)
+      : undefined;
+  const parsedUser = data?.user
+    ? normalizeApiClubUserRecord(data.user, syncState) ?? undefined
+    : undefined;
+
+  if (!response.ok || !data || data.ok === false) {
+    throw new ClubUserSyncError(
+      data?.error ||
+        'No se pudo completar el alta o actualización porque falló la sincronización entre Firestore y Supabase.',
+      response.status || 502,
+      parsedUser,
+      syncState
+    );
+  }
+
+  if (!parsedUser) {
+    throw new ClubUserSyncError(
+      'Respuesta inesperada del servidor al sincronizar el usuario.',
+      502,
+      undefined,
+      syncState
+    );
+  }
+
+  if (
+    syncState &&
+    (syncState.status === 'supabase_error' ||
+      syncState.status === 'pending_supabase' ||
+      syncState.status === 'firestore_error' ||
+      syncState.status === 'mismatch')
+  ) {
+    throw new ClubUserSyncError(
+      syncState.detail ||
+        'El registro en Firestore no pudo sincronizarse correctamente con Supabase.',
+      502,
+      parsedUser,
+      syncState
+    );
+  }
+
+  return parsedUser;
+}
+
+/**
+ * Retries idempotent Firestore -> Supabase synchronization for an existing user without duplicating rows.
+ */
+export async function retryClubUserSyncByAdmin(
+  user: Pick<ClubUserAccessRecord, 'email' | 'nombre' | 'role' | 'active' | 'allowedModules'>
+): Promise<ClubUserAccessRecord> {
+  return await upsertClubUserByAdmin({
+    email: user.email,
+    nombre: user.nombre,
+    role: user.role,
+    active: user.active,
+    allowedModules: user.role === 'ADMIN' ? [...ALL_CLUB_MODULES] : user.allowedModules,
+  });
+}
+
+/**
+ * Binds and verifies an invited assistant or additional admin in /club_users upon Google sign-in.
+ */
+export async function bindAndVerifyClubUser(fbUser: {
+  uid: string;
+  email: string | null;
+  emailVerified: boolean;
+}): Promise<ClubUserAccessRecord> {
+  const cleanEmail = (fbUser.email || '').trim().toLowerCase();
+  if (!fbUser.emailVerified || !cleanEmail || !fbUser.uid) {
+    throw new Error('Acceso denegado: Se requiere una cuenta Google con correo verificado.');
+  }
+
+  const docId = clubUserEmailToDocId(cleanEmail);
+  const docRef = doc(db, CLUB_USERS_COLLECTION, docId);
+  const snap = await getDoc(docRef);
+
+  if (!snap.exists()) {
+    throw new Error(
+      `Acceso denegado: La cuenta "${cleanEmail}" no está autorizada en Captación y Scouting. Solicita al Administrador Principal que la dé de alta.`
+    );
+  }
+
+  const data = snap.data() as Record<string, any>;
+  const recordEmail = typeof data.email === 'string' ? data.email.trim().toLowerCase() : '';
+  if (recordEmail !== cleanEmail) {
+    throw new Error('Acceso denegado: El registro de usuario no coincide con la cuenta Google verificada.');
+  }
+  if (data.active !== true) {
+    throw new Error(`El acceso para ${cleanEmail} se encuentra desactivado por el administrador.`);
+  }
+
+  const existingUid = typeof data.uid === 'string' ? data.uid.trim() : '';
+  const isLocked = Boolean(data.uidLocked);
+
+  if (!existingUid && !isLocked) {
+    await updateDoc(docRef, {
+      uid: fbUser.uid,
+      uidLocked: true,
+      updatedBy: cleanEmail,
+      updatedAt: serverTimestamp(),
+    });
+  } else if (existingUid !== fbUser.uid) {
+    throw new Error(
+      `Alerta de seguridad: El UID de Firebase Authentication no coincide con el UID sellado para ${cleanEmail}.`
+    );
+  }
+
+  const updated = await getClubUserAccessByEmail(cleanEmail);
+  if (!updated) {
+    throw new Error('No se pudo cargar el perfil de permisos del usuario.');
+  }
+  return updated;
+}
+
+/**
+ * Subscribe in real time to a /club_users/{docId} record so deactivation or role/module updates
+ * apply immediately across active sessions.
+ */
+export function subscribeToClubUserAccess(
+  email: string,
+  onUpdate: (record: ClubUserAccessRecord | null) => void
+): () => void {
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (!auth.currentUser || !auth.currentUser.emailVerified || !cleanEmail) {
+    return () => {};
+  }
+  const docId = clubUserEmailToDocId(cleanEmail);
+  const docRef = doc(db, CLUB_USERS_COLLECTION, docId);
+  return onSnapshot(
+    docRef,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate(null);
+        return;
+      }
+      onUpdate(parseClubUserAccessDoc(snap.id, snap.data() as Record<string, any>, cleanEmail));
+    },
+    (err) => {
+      console.warn(`Subscription to /${CLUB_USERS_COLLECTION}/${docId} closed or denied:`, err.message);
+    }
+  );
+}
+
 /**
  * Checks if a route pathname is permitted for the given user role and allowedModules.
  */
 export function isRouteAllowedForUser(
   pathname: string,
-  role?: 'admin' | 'scout',
+  role?: Role,
   allowedModules: ClubModuleId[] = []
 ): boolean {
-  if (role === 'admin') return true;
-  if (role !== 'scout') return false;
+  if (role === 'admin' || role === 'ADMIN') return true;
+  if (role !== 'scout' && role !== 'SCOUT_EDITOR') return false;
 
-  // Root home and profile are always accessible to authenticated Alejandro so he can see enabled modules
+  // Root home and profile are always accessible to authenticated staff
   if (pathname === '/' || pathname === '/profile') return true;
 
-  // Admin and Observer management routes are strictly forbidden for scout
-  if (pathname.startsWith('/admin') || pathname.startsWith('/observers')) {
+  // Admin panel is strictly forbidden for non-admin roles
+  if (pathname.startsWith('/admin')) {
     return false;
+  }
+
+  // Observers management is available to SCOUT_EDITOR (without delete permissions), denied to legacy scout
+  if (pathname === '/observers' || pathname.startsWith('/observers/')) {
+    return role === 'SCOUT_EDITOR';
   }
 
   for (const mod of CLUB_MODULES) {
@@ -576,6 +1285,296 @@ export function isRouteAllowedForUser(
   }
 
   return false;
+}
+
+let inFlightSessionSyncPromise: Promise<ClubSessionSyncResult> | null = null;
+let inFlightSessionSyncKey: string | null = null;
+
+function isValidClubApplicationRole(raw: unknown): raw is Role {
+  return raw === 'admin' || raw === 'scout' || raw === 'ADMIN' || raw === 'SCOUT_EDITOR';
+}
+
+async function runVerifiedFirestorePrecheck(
+  targetUser: ClubSyncUserLike,
+  cleanEmail: string
+): Promise<void> {
+  if (isStrictAdminEmail(cleanEmail)) {
+    const initAlejandro = activeClubSyncDriver.ensureAlejandroAccessInitializedByAdmin;
+    const initJavier = activeClubSyncDriver.ensureJavierAccessInitializedByAdmin;
+    const ensureAdminDoc = activeClubSyncDriver.ensurePrimaryAdminInClubUsers;
+    let alejandroCfg: ScoutAccessConfig | undefined;
+    if (initAlejandro) {
+      alejandroCfg = await initAlejandro().catch(() => undefined);
+    }
+    if (initJavier) {
+      const hasCustomJavierInit =
+        initJavier !== defaultClubSyncDriver.ensureJavierAccessInitializedByAdmin;
+      if (hasCustomJavierInit) {
+        await initJavier(alejandroCfg?.allowedModules).catch(() => undefined);
+      } else {
+        await ensureJavierAccessInitializedByAdmin(alejandroCfg?.allowedModules, {
+          skipBackendApi: true,
+        }).catch(() => undefined);
+      }
+    }
+    if (ensureAdminDoc) {
+      await ensureAdminDoc(targetUser).catch(() => undefined);
+    }
+    return;
+  }
+
+  if (isStrictAlejandroEmail(cleanEmail)) {
+    const hasCustomBinder =
+      activeClubSyncDriver.bindAndVerifyAlejandroUid !== defaultClubSyncDriver.bindAndVerifyAlejandroUid;
+    const hasCustomGetter =
+      activeClubSyncDriver.getAlejandroAccessConfig !== defaultClubSyncDriver.getAlejandroAccessConfig;
+
+    let scoutCfg: ScoutAccessConfig;
+    try {
+      if (hasCustomBinder || !hasCustomGetter) {
+        scoutCfg = await (activeClubSyncDriver.bindAndVerifyAlejandroUid ?? bindAndVerifyAlejandroUid)({
+          uid: targetUser.uid,
+          email: cleanEmail,
+          emailVerified: targetUser.emailVerified,
+        });
+      } else {
+        scoutCfg = await activeClubSyncDriver.getAlejandroAccessConfig();
+      }
+    } catch (err) {
+      if (err instanceof ClubUserSyncError) throw err;
+      throw new ClubUserSyncError(
+        err instanceof Error ? err.message : 'No se pudo verificar el perfil del observador en Firestore.',
+        403
+      );
+    }
+
+    if (!scoutCfg.active) {
+      throw new ClubUserSyncError(
+        `El acceso para ${ALEJANDRO_EMAIL} se encuentra temporalmente desactivado por el administrador.`,
+        403
+      );
+    }
+    if ((scoutCfg.uidLocked || scoutCfg.uid) && scoutCfg.uid !== targetUser.uid) {
+      throw new ClubUserSyncError(
+        `Alerta de seguridad: El UID de Firebase Authentication no coincide con el UID sellado para ${ALEJANDRO_EMAIL}.`,
+        403
+      );
+    }
+    return;
+  }
+
+  if (isStrictJavierEmail(cleanEmail)) {
+    const existingJavier = await (
+      activeClubSyncDriver.getClubUserAccessByEmail ?? getClubUserAccessByEmail
+    )(cleanEmail).catch(() => null);
+    if (!existingJavier) {
+      // Javier is pre-authorized by domain policy; let verified /api/club/session initialize
+      // /club_users/javier_futbol_gmail_com and seal his real Firebase UID on first login.
+      return;
+    }
+  }
+
+  const hasCustomClubBinder =
+    activeClubSyncDriver.bindAndVerifyClubUser !== defaultClubSyncDriver.bindAndVerifyClubUser;
+  const hasCustomClubGetter =
+    activeClubSyncDriver.getClubUserAccessByEmail !== defaultClubSyncDriver.getClubUserAccessByEmail;
+
+  let clubCfg: ClubUserAccessRecord | null;
+  try {
+    if (hasCustomClubBinder || !hasCustomClubGetter) {
+      clubCfg = await (activeClubSyncDriver.bindAndVerifyClubUser ?? bindAndVerifyClubUser)({
+        uid: targetUser.uid,
+        email: cleanEmail,
+        emailVerified: targetUser.emailVerified,
+      });
+    } else {
+      clubCfg = await activeClubSyncDriver.getClubUserAccessByEmail!(cleanEmail);
+    }
+  } catch (err) {
+    if (err instanceof ClubUserSyncError) throw err;
+    throw new ClubUserSyncError(
+      err instanceof Error ? err.message : 'No se pudo verificar tu perfil autorizado en Firestore.',
+      403
+    );
+  }
+
+  if (!clubCfg || clubCfg.email.trim().toLowerCase() !== cleanEmail) {
+    throw new ClubUserSyncError(
+      `Acceso denegado: La cuenta "${cleanEmail}" no está autorizada en Captación y Scouting.`,
+      403
+    );
+  }
+  if (!clubCfg.active) {
+    throw new ClubUserSyncError(
+      `El acceso para ${cleanEmail} se encuentra desactivado por el administrador.`,
+      403
+    );
+  }
+  if ((clubCfg.uidLocked || clubCfg.uid) && clubCfg.uid !== targetUser.uid) {
+    throw new ClubUserSyncError(
+      `Alerta de seguridad: El UID de Firebase Authentication no coincide con el UID sellado para ${cleanEmail}.`,
+      403
+    );
+  }
+}
+
+/**
+ * Verifies a signed-in Firebase user against Firestore authorization, active status, and UID,
+ * invokes POST /api/club/session with the Firebase ID Token (retrying once on 401 with forced token refresh),
+ * and returns the authoritative role & allowedModules resolved by the backend.
+ */
+export async function syncAuthenticatedClubSession(
+  fbUser?: ClubSyncUserLike | null,
+  options: { forceRefresh?: boolean } = {}
+): Promise<ClubSessionSyncResult> {
+  const targetUser = fbUser !== undefined ? fbUser : activeClubSyncDriver.getCurrentUser();
+  if (!targetUser || !targetUser.uid || !targetUser.email) {
+    throw new ClubUserSyncError('No hay una sesión activa válida en Firebase Authentication.', 401);
+  }
+  if (!targetUser.emailVerified) {
+    throw new ClubUserSyncError(
+      'Acceso denegado: Se requiere una cuenta Google con correo verificado.',
+      403
+    );
+  }
+
+  const cleanEmail = targetUser.email.trim().toLowerCase();
+  if (!cleanEmail) {
+    throw new ClubUserSyncError('Acceso denegado: Correo electrónico Google inválido.', 403);
+  }
+
+  const syncKey = `${targetUser.uid}:${cleanEmail}`;
+  if (!options.forceRefresh && inFlightSessionSyncPromise && inFlightSessionSyncKey === syncKey) {
+    return inFlightSessionSyncPromise;
+  }
+
+  const runPromise = (async (): Promise<ClubSessionSyncResult> => {
+    // 1. Verificar autorización, estado activo y UID en Firestore
+    await runVerifiedFirestorePrecheck(targetUser, cleanEmail);
+
+    // 2. Obtener Firebase ID Token y sincronizar con /api/club/session
+    if (typeof targetUser.getIdToken !== 'function') {
+      throw new ClubUserSyncError('No se pudo obtener el token de sesión de Firebase.', 401);
+    }
+
+    const executeSessionCall = async (forceRefreshToken: boolean) => {
+      let idToken = '';
+      try {
+        idToken = await targetUser.getIdToken!(forceRefreshToken);
+      } catch {
+        throw new ClubUserSyncError(
+          'Tu sesión de Firebase ha caducado o fue revocada. Vuelve a iniciar sesión.',
+          401
+        );
+      }
+      if (!idToken) {
+        throw new ClubUserSyncError(
+          'No se pudo obtener un token válido de Firebase Authentication.',
+          401
+        );
+      }
+
+      const response = await fetch('/api/club/session', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+
+      let data: any = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+
+      return { response, data };
+    };
+
+    let { response, data } = await executeSessionCall(Boolean(options.forceRefresh));
+    if (response.status === 401 && !options.forceRefresh) {
+      ({ response, data } = await executeSessionCall(true));
+    }
+
+    if (!response.ok || !data || data.ok !== true || !data.identity) {
+      throw new ClubUserSyncError(
+        data?.error || 'La sesión fue rechazada por el servidor de autorización.',
+        response.status || 403,
+        undefined,
+        data?.syncState && typeof data.syncState === 'object'
+          ? (data.syncState as ClubUserSyncState)
+          : undefined
+      );
+    }
+
+    const serverIdentity = data.identity as Record<string, any>;
+    const serverUid = typeof serverIdentity.uid === 'string' ? serverIdentity.uid.trim() : '';
+    const serverEmail =
+      typeof serverIdentity.email === 'string' ? serverIdentity.email.trim().toLowerCase() : '';
+    const serverRole = serverIdentity.role;
+
+    if (serverUid !== targetUser.uid || serverEmail !== cleanEmail) {
+      throw new ClubUserSyncError(
+        'Inconsistencia de identidad entre Firebase Authentication y el servidor.',
+        403
+      );
+    }
+    if (!isValidClubApplicationRole(serverRole)) {
+      throw new ClubUserSyncError('Rol de usuario devuelto por el servidor no válido.', 403);
+    }
+
+    const allowedModules: ClubModuleId[] =
+      serverRole === 'admin' || serverRole === 'ADMIN'
+        ? [...ALL_CLUB_MODULES]
+        : sanitizeClubModules(serverIdentity.allowedModules);
+
+    const nombre =
+      (typeof serverIdentity.nombre === 'string' && serverIdentity.nombre.trim()) ||
+      (typeof targetUser.displayName === 'string' && targetUser.displayName.trim()) ||
+      cleanEmail.split('@')[0];
+
+    const authoritativeUser: User = {
+      id: serverUid,
+      email: serverEmail,
+      nombre,
+      role: serverRole,
+      allowedModules,
+      uidLocked: true,
+      active: true,
+    };
+
+    return {
+      user: authoritativeUser,
+      identity: {
+        uid: serverUid,
+        email: serverEmail,
+        nombre,
+        role: serverRole,
+        allowedModules,
+      },
+      hasSupabaseRoleClaim: Boolean(data.hasSupabaseRoleClaim),
+      claimsIssuanceEnabled: Boolean(data.claimsIssuanceEnabled),
+      syncState:
+        data.syncState && typeof data.syncState === 'object'
+          ? (data.syncState as ClubUserSyncState)
+          : undefined,
+    };
+  })();
+
+  if (!options.forceRefresh) {
+    inFlightSessionSyncPromise = runPromise;
+    inFlightSessionSyncKey = syncKey;
+  }
+
+  try {
+    return await runPromise;
+  } finally {
+    if (!options.forceRefresh && inFlightSessionSyncPromise === runPromise) {
+      inFlightSessionSyncPromise = null;
+      inFlightSessionSyncKey = null;
+    }
+  }
 }
 
 const CLUB_SYNC_HASH_STORAGE_KEY = 'afe_club_sync_hashes_v1';
@@ -639,6 +1638,8 @@ export function clearClubSyncHashCache(): void {
 
 export function resetClubSyncRuntimeStateForTests(): void {
   activeClubSyncDriver = defaultClubSyncDriver;
+  inFlightSessionSyncPromise = null;
+  inFlightSessionSyncKey = null;
   inFlightFullSyncPromise = null;
   inFlightFullSyncDirection = null;
   syncSerialQueue = Promise.resolve();
@@ -763,16 +1764,28 @@ async function runSyncAllClubDataInternal(
     return { pushed: 0, pulled: 0 };
   }
 
-  const isAdmin = isStrictAdminEmail(currentUser.email);
+  const cleanEmail = (currentUser.email || '').trim().toLowerCase();
+  let isAdmin = isStrictAdminEmail(cleanEmail);
   let allowedModules: ClubModuleId[] = [];
   if (isAdmin) {
     allowedModules = CLUB_MODULES.map((m) => m.id);
-  } else if (isStrictAlejandroEmail(currentUser.email)) {
+  } else if (isStrictAlejandroEmail(cleanEmail)) {
     const cfg = await activeClubSyncDriver.getAlejandroAccessConfig();
     if (!cfg.active || cfg.uid !== currentUser.uid) {
       return { pushed: 0, pulled: 0 };
     }
     allowedModules = cfg.allowedModules;
+  } else if (activeClubSyncDriver.getClubUserAccessByEmail) {
+    const clubCfg = await activeClubSyncDriver.getClubUserAccessByEmail(cleanEmail);
+    if (!clubCfg || !clubCfg.active || !clubCfg.uidLocked || clubCfg.uid !== currentUser.uid) {
+      return { pushed: 0, pulled: 0 };
+    }
+    if (clubCfg.role === 'ADMIN') {
+      isAdmin = true;
+      allowedModules = CLUB_MODULES.map((m) => m.id);
+    } else {
+      allowedModules = clubCfg.allowedModules;
+    }
   } else {
     return { pushed: 0, pulled: 0 };
   }
@@ -1293,7 +2306,7 @@ async function runSyncAllClubDataInternal(
                   ? JSON.parse(deletedRaw)
                   : [];
 
-                if (deletedList.length > 0) {
+                if (isAdmin && deletedList.length > 0) {
                   if (
                     await upsertClubSyncDoc({
                       id: `deleted_sessions_${slug}`,
@@ -1417,7 +2430,7 @@ async function runSyncAllClubDataInternal(
                     }
                   }
 
-                  if (deletedMatchIds.size > 0) {
+                  if (isAdmin && deletedMatchIds.size > 0) {
                     if (
                       await upsertClubSyncDoc({
                         id: `deleted_matches_${slug}`,
@@ -1502,7 +2515,7 @@ async function runSyncAllClubDataInternal(
                     }
                   }
 
-                  if (deletedPlanIds.size > 0) {
+                  if (isAdmin && deletedPlanIds.size > 0) {
                     if (
                       await upsertClubSyncDoc({
                         id: `deleted_plans_${slug}`,
@@ -1751,10 +2764,20 @@ export async function pushTeamCompetitionsToCloudBestEffort(
   if (!currentUser || !currentUser.emailVerified) return false;
 
   try {
-    let hasAccess = isStrictAdminEmail(currentUser.email);
-    if (!hasAccess && isStrictAlejandroEmail(currentUser.email)) {
+    const cleanEmail = (currentUser.email || '').trim().toLowerCase();
+    let hasAccess = isStrictAdminEmail(cleanEmail);
+    if (!hasAccess && isStrictAlejandroEmail(cleanEmail)) {
       const cfg = await activeClubSyncDriver.getAlejandroAccessConfig();
       hasAccess = Boolean(cfg.active && cfg.uid === currentUser.uid && cfg.allowedModules.includes('estadisticas-rivales'));
+    } else if (!hasAccess && activeClubSyncDriver.getClubUserAccessByEmail) {
+      const clubCfg = await activeClubSyncDriver.getClubUserAccessByEmail(cleanEmail);
+      hasAccess = Boolean(
+        clubCfg &&
+          clubCfg.active &&
+          clubCfg.uidLocked &&
+          clubCfg.uid === currentUser.uid &&
+          (clubCfg.role === 'ADMIN' || clubCfg.allowedModules.includes('estadisticas-rivales'))
+      );
     }
     if (!hasAccess) return false;
 

@@ -9,6 +9,7 @@ import {
   SCOUTING_PLAYERS_META_STORE,
   SCOUTING_PLAYERS_STORE,
 } from '@/lib/fileStorage';
+import { assertCanDeleteIfActorActive } from '@/lib/permissions';
 
 export const SCOUTING_LOCAL_PLAYERS_LEGACY_KEY = 'scouting_local_players';
 export const SCOUTING_META_KEY = 'scouting_local_players_v1';
@@ -723,6 +724,7 @@ export async function deleteScoutingLocalPlayer(target: {
   apellidos?: string;
   equipo_asignado?: string;
 }): Promise<ScoutingWriteResult> {
+  assertCanDeleteIfActorActive('eliminar jugadores de scouting');
   return enqueueScoutingWrite(async () => {
     await ensureScoutingPlayersHydrated();
     const previousList = (memoryPlayers ?? getScoutingLocalPlayers()).map(clonePlayerRecord);

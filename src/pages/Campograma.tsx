@@ -38,6 +38,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
+import {
+  canCreateOrEditRecords,
+  canDeleteRecords,
+  DENY_DELETE_TOOLTIP,
+} from '@/lib/permissions';
 import { supabase } from '@/lib/supabase';
 import {
   ensureScoutingPlayersHydrated,
@@ -465,7 +470,8 @@ const SAMPLE_PLAYERS: Record<string, PlayerRoster[]> = {
 
 export default function Campograma() {
   const { user } = useAuthStore();
-  const isAdminOrScout = user?.role === 'admin' || user?.role === 'scout';
+  const isAdminOrScout = canCreateOrEditRecords(user);
+  const canDelete = canDeleteRecords(user);
 
   // Helper to format/retrieve display dorsal safely (recovers from duplicate name columns in legacy or malformed imports)
   const getDisplayDorsal = (p?: PlayerRoster) => {
@@ -1377,6 +1383,10 @@ export default function Campograma() {
 
   // Delete individual player from roster
   const handleDeleteFromRoster = (playerId: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     // If assigned, remove first
     const updatedLineup = { ...currentLineup };
     let wasAssigned = false;
@@ -1425,6 +1435,10 @@ export default function Campograma() {
 
   // Clear team roster entirely after confirmation
   const handleClearRoster = () => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (!confirm('¿Estás seguro de vaciar por completo la plantilla de este equipo? Se desasignarán de la pizarra tactica.')) return;
     
     const nextRosters = {
@@ -2832,7 +2846,7 @@ export default function Campograma() {
                   <Users className="w-4 h-4 text-blue-500" />
                   Rúbrica de Plantilla
                 </CardTitle>
-                {currentRoster.length > 0 && isAdminOrScout && (
+                {currentRoster.length > 0 && canDelete && (
                   <Button
                     size="icon"
                     variant="ghost"
@@ -3068,13 +3082,15 @@ export default function Campograma() {
                                     >
                                       <Pencil className="w-3.5 h-3.5" />
                                     </button>
-                                    <button
-                                      onClick={() => handleDeleteFromRoster(player.id)}
-                                      className="text-slate-600 hover:text-red-400 p-1 rounded hover:bg-red-950/20 transition-colors"
-                                      title="Quitar jugador de la plantilla"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
+                                    {canDelete && (
+                                      <button
+                                        onClick={() => handleDeleteFromRoster(player.id)}
+                                        className="text-slate-600 hover:text-red-400 p-1 rounded hover:bg-red-950/20 transition-colors"
+                                        title="Quitar jugador de la plantilla"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   </>
                                 )}
                               </div>

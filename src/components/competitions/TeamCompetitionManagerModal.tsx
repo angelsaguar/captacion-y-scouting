@@ -39,6 +39,8 @@ import {
   resolveCompetitionMatchDuration
 } from '@/lib/matchDuration';
 import RivalBadge from '@/components/partidos/RivalBadge';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 
 interface Props {
   isOpen: boolean;
@@ -53,6 +55,8 @@ export default function TeamCompetitionManagerModal({
   initialTeamName = CLUB_TEAMS[0],
   onSaved
 }: Props) {
+  const user = useAuthStore((s) => s.user);
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(initialTeamName);
   const [config, setConfig] = useState<TeamCompetitionConfig>(() => 
     getTeamCompetitionConfig(initialTeamName)
@@ -227,6 +231,10 @@ export default function TeamCompetitionManagerModal({
   };
 
   const handleDeleteRival = (rivalId: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     const updated = {
       ...config,
       rivals: config.rivals.filter(r => r.id !== rivalId)
@@ -251,6 +259,10 @@ export default function TeamCompetitionManagerModal({
   const isInfantilBTeam = selectedTeam.trim().toUpperCase() === 'INFANTIL B';
 
   const handleResetTeamConfig = () => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     const promptMsg = isInfantilBTeam
       ? `¿Restablecer la competición y rivales de ${selectedTeam} a los valores iniciales del Grupo 50 de Segunda Infantil?`
       : `¿Limpiar la competición RFFM vinculada de ${selectedTeam}? No modificará el resto de equipos.`;
@@ -510,13 +522,16 @@ export default function TeamCompetitionManagerModal({
                       >
                         <Shield className="w-3.5 h-3.5" />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteRival(rival.id)}
-                        className="p-1 text-slate-500 hover:text-red-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {canDelete && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteRival(rival.id)}
+                          title="Eliminar equipo"
+                          className="p-1 text-slate-500 hover:text-red-400"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}

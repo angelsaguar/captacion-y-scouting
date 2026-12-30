@@ -16,6 +16,8 @@ import {
   Swords
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { useAuthStore } from '@/store/useAuthStore';
+import { isAdminUser } from '@/lib/permissions';
 
 // Subcomponents imports
 import Plantilla from './gestion/Plantilla';
@@ -58,6 +60,9 @@ interface ModuleConfig {
 
 export default function GestionEquipo() {
   const [activeModule, setActiveModule] = useState<ModuleKey | null>(null);
+  const { user } = useAuthStore();
+  const canViewEstadisticasRivales =
+    isAdminUser(user) || (user?.allowedModules || []).includes('estadisticas-rivales');
 
   const modules: ModuleConfig[] = [
     {
@@ -181,7 +186,7 @@ export default function GestionEquipo() {
       case 'estadisticas':
         return <Estadisticas />;
       case 'estadisticas_rivales':
-        return <EstadisticasRivales />;
+        return canViewEstadisticasRivales ? <EstadisticasRivales /> : null;
       case 'competiciones_rivales':
         return <CompeticionesRivales />;
       case 'pizarra':
@@ -256,7 +261,9 @@ export default function GestionEquipo() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {modules.map((mod) => {
+          {modules
+            .filter((mod) => mod.key !== 'estadisticas_rivales' || canViewEstadisticasRivales)
+            .map((mod) => {
             const Icon = mod.icon;
             return (
               <div

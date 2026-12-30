@@ -69,6 +69,8 @@ import {
   runTrainingSessionsIsolationAuditAndMigration,
 } from '@/lib/trainingIsolation';
 import { isAttendedStatus } from '@/lib/trainingAttendance';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 
 interface TeamPlayer {
   id: string;
@@ -327,6 +329,8 @@ export const isSessionDeleted = (
 };
 
 export default function Asistencia() {
+  const user = useAuthStore((s) => s.user);
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(() => {
     try {
       const saved = localStorage.getItem('afe_active_team');
@@ -1335,6 +1339,10 @@ export default function Asistencia() {
 
   // Handler: Remove player from session
   const handleRemovePlayerFromSession = (playerId: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (!selectedSession) return;
     const p = players.find(item => item.id === playerId);
     const rec = selectedSession.records.find(r => r.playerId === playerId);
@@ -1390,6 +1398,11 @@ export default function Asistencia() {
   };
 
   const handleDeleteSession = async (id: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      setConfirmDeleteSession(null);
+      return;
+    }
     const sessionToDelete =
       sessions.find(s => s.id === id) ||
       (selectedSession?.id === id ? selectedSession : null);
@@ -1504,6 +1517,10 @@ export default function Asistencia() {
   };
 
   const handleDeleteTask = (taskId: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (!selectedSession) return;
     
     const currentTareas = selectedSession.tareas || [];
@@ -1638,6 +1655,10 @@ export default function Asistencia() {
   };
 
   const handleDeleteFile = async (fileId: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (!selectedSession) return;
     
     // Remove from IndexedDB
@@ -1765,6 +1786,10 @@ export default function Asistencia() {
 
   // Delete video from active session
   const handleDeleteVideo = (videoId: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (!selectedSession) return;
     const currentVideos = selectedSession.videos || [];
     const updatedSession: AttendanceSession = {
@@ -1943,17 +1968,19 @@ export default function Asistencia() {
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         <span className="text-[10px] font-extrabold text-white bg-slate-900 border border-slate-800 px-2 py-0.5 rounded-md">{sess.fecha}</span>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setConfirmDeleteSession(sess);
-                          }}
-                          className="p-1 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer"
-                          title="Eliminar sesión de entrenamiento"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setConfirmDeleteSession(sess);
+                            }}
+                            className="p-1 text-slate-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors cursor-pointer"
+                            title="Eliminar sesión de entrenamiento"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -2013,14 +2040,16 @@ export default function Asistencia() {
                     <span>Editar Sesión</span>
                   </Button>
 
-                  <Button 
-                    onClick={() => setConfirmDeleteSession(selectedSession)}
-                    variant="ghost"
-                    className="text-xs font-bold text-slate-500 hover:text-red-400 py-1.5 h-auto rounded-xl gap-1.5 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>Eliminar Sesión</span>
-                  </Button>
+                  {canDelete && (
+                    <Button 
+                      onClick={() => setConfirmDeleteSession(selectedSession)}
+                      variant="ghost"
+                      className="text-xs font-bold text-slate-500 hover:text-red-400 py-1.5 h-auto rounded-xl gap-1.5 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Eliminar Sesión</span>
+                    </Button>
+                  )}
                 </div>
               </div>
 
@@ -2439,14 +2468,16 @@ export default function Asistencia() {
                                 </button>
 
                                 {/* Remove player from session */}
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemovePlayerFromSession(rec.playerId)}
-                                  className="p-1.5 text-slate-600 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors ml-1 cursor-pointer"
-                                  title="Quitar jugadora de esta sesión"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                {canDelete && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRemovePlayerFromSession(rec.playerId)}
+                                    className="p-1.5 text-slate-600 hover:text-red-400 hover:bg-red-500/10 rounded-lg transition-colors ml-1 cursor-pointer"
+                                    title="Quitar jugadora de esta sesión"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
 
                               </div>
 
@@ -2609,14 +2640,16 @@ export default function Asistencia() {
                               </div>
                               <p className="text-[11px] text-slate-400 whitespace-pre-wrap leading-relaxed">{task.descripcion}</p>
                             </div>
-                            <button 
-                              type="button"
-                              onClick={() => handleDeleteTask(task.id)}
-                              className="text-slate-500 hover:text-red-400 p-1 transition-colors"
-                              title="Eliminar tarea"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {canDelete && (
+                              <button 
+                                type="button"
+                                onClick={() => handleDeleteTask(task.id)}
+                                className="text-slate-500 hover:text-red-400 p-1 transition-colors"
+                                title="Eliminar tarea"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
                         ))}
                       </div>
@@ -2809,14 +2842,16 @@ export default function Asistencia() {
                                 >
                                   <Download className="w-3.5 h-3.5" />
                                 </button>
-                                <button 
-                                  type="button"
-                                  onClick={() => handleDeleteFile(file.id)}
-                                  className="p-1.5 bg-slate-900 hover:bg-red-500/15 text-slate-500 hover:text-red-400 border border-slate-800 hover:border-red-500/20 rounded-lg transition-all cursor-pointer"
-                                  title="Eliminar archivo"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
+                                {canDelete && (
+                                  <button 
+                                    type="button"
+                                    onClick={() => handleDeleteFile(file.id)}
+                                    className="p-1.5 bg-slate-900 hover:bg-red-500/15 text-slate-500 hover:text-red-400 border border-slate-800 hover:border-red-500/20 rounded-lg transition-all cursor-pointer"
+                                    title="Eliminar archivo"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
                               </div>
                             </div>
                           );
@@ -3022,14 +3057,16 @@ export default function Asistencia() {
                                     >
                                       <Eye className="w-3.5 h-3.5" />
                                     </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteVideo(vid.id)}
-                                      className="p-1 text-slate-500 hover:text-red-400 hover:bg-slate-900 rounded-lg transition-colors"
-                                      title="Eliminar vídeo"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
+                                    {canDelete && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleDeleteVideo(vid.id)}
+                                        className="p-1 text-slate-500 hover:text-red-400 hover:bg-slate-900 rounded-lg transition-colors"
+                                        title="Eliminar vídeo"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
 
@@ -3606,7 +3643,7 @@ export default function Asistencia() {
       )}
 
       {/* Modal Confirmación de Eliminación de Sesión */}
-      {confirmDeleteSession && (
+      {canDelete && confirmDeleteSession && (
         <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in duration-200">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-md w-full shadow-2xl text-left space-y-4">
             <div className="flex items-center gap-3 text-red-400">

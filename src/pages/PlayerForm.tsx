@@ -45,6 +45,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
+import { canAccessObserversModule, canCreateOrEditRecords } from '@/lib/permissions';
 import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
 import { getObservers, addObserver } from '@/lib/observers';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
@@ -131,8 +132,8 @@ export default function PlayerForm() {
   const selectedPosition = form.watch('posicion');
 
   useEffect(() => {
-    if (id && user && user.role !== 'admin' && user.role !== 'scout') {
-      toast.error('No tienes permisos para editar jugadores.');
+    if (user && !canCreateOrEditRecords(user)) {
+      toast.error(id ? 'No tienes permisos para editar jugadores.' : 'No tienes permisos para crear jugadores.');
       navigate('/players');
     }
   }, [id, user, navigate]);
@@ -361,8 +362,8 @@ export default function PlayerForm() {
   }, [attributes, selectedPosition]);
 
   const onSubmit = async (values: PlayerFormValues) => {
-    if (id && user?.role !== 'admin' && user?.role !== 'scout') {
-      toast.error('No tienes permisos para editar jugadores.');
+    if (!canCreateOrEditRecords(user)) {
+      toast.error(id ? 'No tienes permisos para editar jugadores.' : 'No tienes permisos para crear jugadores.');
       return;
     }
     setLoading(true);
@@ -548,13 +549,9 @@ export default function PlayerForm() {
             valor: typeof attributes[attr] === 'number' ? attributes[attr] : Number(attributes[attr]) || 0,
           }));
 
-          if (id) {
-            await supabase.from('player_attributes').delete().eq('player_id', id);
-          }
-          if (effectiveDbPlayerId !== id) {
-            await supabase.from('player_attributes').delete().eq('player_id', effectiveDbPlayerId);
-          }
-          await supabase.from('player_attributes').upsert(dbAttrPayloads);
+          await supabase
+            .from('player_attributes')
+            .upsert(dbAttrPayloads, { onConflict: 'player_id,atributo' });
         } catch (attrErr) {
           console.warn('Could not save player attributes to remote DB:', attrErr);
         }
@@ -947,7 +944,7 @@ export default function PlayerForm() {
                 <div className="space-y-2 pt-2 border-t border-slate-800">
                   <div className="flex items-center justify-between">
                     <Label htmlFor="observador" className="text-slate-300">Observador / Scout</Label>
-                    {user?.role === 'admin' && (
+                    {canAccessObserversModule(user) && (
                       !isAddingObs ? (
                         <button 
                           type="button" 
@@ -968,7 +965,7 @@ export default function PlayerForm() {
                     )}
                   </div>
 
-                  {isAddingObs && user?.role === 'admin' ? (
+                  {isAddingObs && canAccessObserversModule(user) ? (
                     <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800 space-y-2 animate-in slide-in-from-top-2 duration-200">
                       <p className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">Alta rápida de observador</p>
                       <div className="flex gap-2">

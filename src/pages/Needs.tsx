@@ -31,6 +31,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
+import {
+  canCreateOrEditRecords,
+  canDeleteRecords,
+  DENY_DELETE_TOOLTIP,
+} from '@/lib/permissions';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ConfirmModal } from '@/components/ui/ConfirmModal';
 
@@ -63,7 +68,8 @@ export default function Needs() {
   const [needs, setNeeds] = useState<Need[]>([]);
   const [loading, setLoading] = useState(true);
   const { user } = useAuthStore();
-  const isAdminOrScout = user?.role === 'admin' || user?.role === 'scout';
+  const isAdminOrScout = canCreateOrEditRecords(user);
+  const canDelete = canDeleteRecords(user);
 
   // Form State
   const [equipo, setEquipo] = useState('');
@@ -198,8 +204,8 @@ export default function Needs() {
   };
 
   const requestDeleteNeed = (id: string) => {
-    if (!isAdminOrScout) {
-      toast.error('No tienes permisos suficientes.');
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
       return;
     }
     setNeedToDelete(id);
@@ -208,6 +214,12 @@ export default function Needs() {
 
   const confirmDeleteNeed = async () => {
     if (!needToDelete) return;
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      setDeleteModalOpen(false);
+      setNeedToDelete(null);
+      return;
+    }
     setIsDeleting(true);
     try {
       const success = await deleteNeed(needToDelete);
@@ -523,15 +535,17 @@ export default function Needs() {
                                   >
                                     <Pencil className="w-3.5 h-3.5" />
                                   </Button>
-                                  <Button 
-                                    variant="ghost" 
-                                    size="icon" 
-                                    onClick={() => requestDeleteNeed(need.id)}
-                                    className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-950/20"
-                                    title="Eliminar necesidad"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </Button>
+                                  {canDelete && (
+                                    <Button 
+                                      variant="ghost" 
+                                      size="icon" 
+                                      onClick={() => requestDeleteNeed(need.id)}
+                                      className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-950/20"
+                                      title="Eliminar necesidad"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </Button>
+                                  )}
                                 </div>
                               )}
                             </div>

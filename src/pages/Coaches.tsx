@@ -27,12 +27,18 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
+import {
+  canCreateOrEditRecords,
+  canDeleteRecords,
+  DENY_DELETE_TOOLTIP,
+} from '@/lib/permissions';
 
 export default function Coaches() {
   const [coaches, setCoaches] = useState<Coach[]>([]);
   const [loading, setLoading] = useState(true);
   const { user } = useAuthStore();
-  const isAdminOrScout = user?.role === 'admin' || user?.role === 'scout';
+  const isAdminOrScout = canCreateOrEditRecords(user);
+  const canDelete = canDeleteRecords(user);
 
   // Form State
   const [nombre, setNombre] = useState('');
@@ -212,8 +218,8 @@ export default function Coaches() {
   };
 
   const handleDeleteCoach = async (id: string) => {
-    if (!isAdminOrScout) {
-      toast.error('No tienes permisos suficientes.');
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
       return;
     }
 
@@ -661,7 +667,7 @@ export default function Coaches() {
                               {/* Authorized Actions */}
                               {isAdminOrScout && (
                                 <div className="flex items-center gap-1">
-                                  {deleteIdConfirmation === coach.id ? (
+                                  {canDelete && deleteIdConfirmation === coach.id ? (
                                     <div className="flex items-center gap-1.5 bg-slate-900 border border-red-500/35 px-2 py-1 rounded-lg animate-in fade-in zoom-in duration-200">
                                       <span className="text-[10px] text-red-200 font-extrabold uppercase tracking-wide pr-1">¿Eliminar?</span>
                                       <Button 
@@ -692,15 +698,17 @@ export default function Coaches() {
                                       >
                                         <Pencil className="w-3.5 h-3.5" />
                                       </Button>
-                                      <Button 
-                                        variant="ghost" 
-                                        size="icon" 
-                                        onClick={() => setDeleteIdConfirmation(coach.id)}
-                                        className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-950/20 cursor-pointer"
-                                        title="Eliminar entrenador"
-                                      >
-                                        <Trash2 className="w-3.5 h-3.5" />
-                                      </Button>
+                                      {canDelete && (
+                                        <Button 
+                                          variant="ghost" 
+                                          size="icon" 
+                                          onClick={() => setDeleteIdConfirmation(coach.id)}
+                                          className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-950/20 cursor-pointer"
+                                          title="Eliminar entrenador"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </Button>
+                                      )}
                                     </>
                                   )}
                                 </div>

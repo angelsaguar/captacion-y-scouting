@@ -2,6 +2,8 @@
 // 1. ClubGestionFilesDB (v1): session_files (kept at v1 for backward compatibility with encryptedBackup.ts)
 // 2. ClubRffmStorageDB (v3): rffm_player_stats + competition_matches + player_positions + scouting_players + scouting_players_meta
 
+import { assertCanDeleteIfActorActive } from './permissions';
+
 const DB_NAME = 'ClubGestionFilesDB';
 const DB_VERSION = 1;
 const STORE_NAME = 'session_files';
@@ -442,6 +444,7 @@ export async function getSessionFile(id: string): Promise<StoredSessionFile | nu
 }
 
 export async function deleteSessionFile(id: string): Promise<void> {
+  assertCanDeleteIfActorActive('eliminar archivos adjuntos de sesión');
   try {
     const db = await openDB();
     return new Promise((resolve) => {

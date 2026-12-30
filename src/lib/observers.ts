@@ -1,6 +1,7 @@
 import { supabase } from './supabase';
 import { Observer } from '@/types';
 import { generateUUID } from './utils';
+import { assertCanDeleteIfActorActive } from './permissions';
 
 const LOCAL_STORAGE_KEY = 'ud_lapoveda_observers_backup';
 
@@ -134,6 +135,7 @@ export async function addObserver(nombre: string, foto_url?: string): Promise<Ob
 }
 
 export async function deleteObserver(id: string): Promise<boolean> {
+  assertCanDeleteIfActorActive('eliminar observadores');
   const cached = localStorage.getItem(LOCAL_STORAGE_KEY);
   let localList: Observer[] = [];
   if (cached) {

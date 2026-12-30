@@ -29,6 +29,8 @@ import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { CLUB_TEAMS } from '@/types';
 import { supabase } from '@/lib/supabase';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 import {
   ResponsiveContainer,
   LineChart,
@@ -68,6 +70,8 @@ interface AnthropometricRecord {
 }
 
 export default function Antropometria() {
+  const user = useAuthStore((s) => s.user);
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(CLUB_TEAMS[0]);
   const [players, setPlayers] = useState<TeamPlayer[]>([]);
   const [allPlayers, setAllPlayers] = useState<(TeamPlayer & { team: string })[]>([]);
@@ -292,19 +296,21 @@ export default function Antropometria() {
         });
       });
 
-      // Clear existing Antropo keys
-      for (const pid of Array.from(playerIdsToClear)) {
-        await supabase.from('player_attributes')
-          .delete()
-          .eq('player_id', pid)
-          .like('atributo', 'Antropo:%');
+      // Clear existing Antropo keys (admin-only)
+      if (canDelete) {
+        for (const pid of Array.from(playerIdsToClear)) {
+          await supabase.from('player_attributes')
+            .delete()
+            .eq('player_id', pid)
+            .like('atributo', 'Antropo:%');
+        }
       }
 
       // Bulk upsert
       if (attributePayloads.length > 0) {
         const { error: upsertErr } = await supabase
           .from('player_attributes')
-          .upsert(attributePayloads);
+          .upsert(attributePayloads, { onConflict: 'player_id,atributo' });
 
         if (upsertErr) throw upsertErr;
       }
@@ -405,6 +411,10 @@ export default function Antropometria() {
 
   // Delete control record
   const handleDeleteRecord = (id: string) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (window.confirm('¿Estás seguro de que deseas eliminar este registro de control antropométrico?')) {
       const updated = historyRecords.filter(r => r.id !== id);
       setHistoryRecords(updated);
@@ -1147,14 +1157,17 @@ export default function Antropometria() {
                               </span>
                             </td>
                             <td className="p-3 text-right">
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                onClick={() => handleDeleteRecord(r.id)}
-                                className="h-7 w-7 text-red-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </Button>
+                              {canDelete && (
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  onClick={() => handleDeleteRecord(r.id)}
+                                  title="Eliminar registro"
+                                  className="h-7 w-7 text-red-500 hover:text-red-400 hover:bg-red-500/10 rounded-lg"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </Button>
+                              )}
                             </td>
                           </tr>
                         );

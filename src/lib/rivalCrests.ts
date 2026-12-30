@@ -1,5 +1,6 @@
 import React from 'react';
 import { saveSessionFile, getSessionFile, deleteSessionFile } from './fileStorage';
+import { assertCanDeleteIfActorActive } from './permissions';
 
 export interface RivalCrest {
   id: string;
@@ -213,6 +214,7 @@ export async function saveRivalCrest(nombre: string, escudoUrl: string): Promise
 
 // Delete a rival crest
 export async function deleteRivalCrest(idOrName: string): Promise<void> {
+  assertCanDeleteIfActorActive('eliminar escudos de rivales');
   const key = normalizeRivalKey(idOrName);
   const list = getStoredMetaList();
   const target = list.find(item => item.id === idOrName || item.nombreNormalizado === key);

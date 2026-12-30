@@ -1,4 +1,4 @@
-export type Role = 'admin' | 'scout';
+export type Role = 'admin' | 'scout' | 'ADMIN' | 'SCOUT_EDITOR';
 
 export interface User {
   id: string;
@@ -7,6 +7,7 @@ export interface User {
   role: Role;
   allowedModules?: string[];
   uidLocked?: boolean;
+  active?: boolean;
   created_at?: string;
 }
 

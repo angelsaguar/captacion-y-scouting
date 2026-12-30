@@ -1,7 +1,29 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createClient } from '@supabase/supabase-js';
+import type { RbacActorLike } from './permissions';
+import { canDeleteRecords, isAdminUser } from './permissions';
 
 const supabaseUrl = (import.meta as any).env?.VITE_SUPABASE_URL;
 const supabaseAnonKey = (import.meta as any).env?.VITE_SUPABASE_ANON_KEY;
+
+let localActorGetter: (() => RbacActorLike) | null = null;
+let supabaseAccessTokenGetter: (() => Promise<string | null>) | null = null;
+
+export function registerSupabaseAuthActorGetter(getter: () => RbacActorLike): void {
+  localActorGetter = getter;
+}
+
+export function registerSupabaseAccessTokenGetter(getter: () => Promise<string | null>): void {
+  supabaseAccessTokenGetter = getter;
+}
+
+export async function getRegisteredSupabaseAccessToken(): Promise<string | null> {
+  if (!supabaseAccessTokenGetter) return null;
+  try {
+    return await supabaseAccessTokenGetter();
+  } catch {
+    return null;
+  }
+}
 
 export const isUrlValid = (url: any) => {
   if (typeof url !== 'string' || !url) return false;
@@ -234,6 +256,37 @@ function createLocalStorageSupabaseClient(): any {
     }
 
     private execute(): { data: any; error: any } {
+      const currentActor = localActorGetter ? localActorGetter() : undefined;
+      if (currentActor) {
+        if (currentActor.active === false) {
+          return {
+            data: null,
+            error: {
+              message: 'Tu cuenta ha sido desactivada por el administrador.',
+              code: '42501',
+            },
+          };
+        }
+        if (this.operation === 'delete' && !canDeleteRecords(currentActor)) {
+          return {
+            data: null,
+            error: {
+              message: 'Permiso denegado (403): solo el Administrador Principal puede eliminar registros.',
+              code: '42501',
+            },
+          };
+        }
+        if (this.tableName === 'users' && this.operation !== 'select' && !isAdminUser(currentActor)) {
+          return {
+            data: null,
+            error: {
+              message: 'Permiso denegado (403): solo el Administrador Principal puede modificar usuarios o roles.',
+              code: '42501',
+            },
+          };
+        }
+      }
+
       let currentTable = getTableData(this.tableName);
 
       if (this.operation === 'insert') {
@@ -445,7 +498,7 @@ function createLocalStorageSupabaseClient(): any {
           data: { user: null, session: null },
           error: {
             message:
-              'El registro libre con clave estática ha sido deshabilitado. Solo las dos cuentas autorizadas pueden acceder mediante Google Authentication.',
+              'El registro libre con clave estática ha sido deshabilitado. Solo cuentas Google expresamente autorizadas pueden acceder mediante Firebase Authentication.',
           },
         };
       },
@@ -499,5 +552,7 @@ function createLocalStorageSupabaseClient(): any {
 }
 
 export const supabase: any = isSupabaseConfigured
-  ? createClient(supabaseUrl!, supabaseAnonKey!)
+  ? createClient(supabaseUrl!, supabaseAnonKey!, {
+      accessToken: async () => await getRegisteredSupabaseAccessToken(),
+    })
   : createLocalStorageSupabaseClient();

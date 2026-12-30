@@ -17,6 +17,12 @@ import UDLaPovedaLogo from '@/components/layout/UDLaPovedaLogo';
 import { Button } from '@/components/ui/button';
 import { toast } from 'sonner';
 import { CLUB_MODULES, ClubModuleId } from '@/lib/clubAccessAndSync';
+import {
+  canAccessAdminPanel,
+  getRoleDisplayLabel,
+  isAdminUser,
+  isScoutEditorUser,
+} from '@/lib/permissions';
 
 // Default professional football team picture
 const DEFAULT_TEAM_PHOTO =
@@ -28,7 +34,9 @@ export default function Home() {
   const [showPhotoModal, setShowPhotoModal] = useState(false);
   const [photoUrlInput, setPhotoUrlInput] = useState('');
 
-  const isAdmin = user?.role === 'admin';
+  const isAdmin = isAdminUser(user);
+  const canSeeAdmin = canAccessAdminPanel(user);
+  const isAssistant = isScoutEditorUser(user);
   const allowedModules = (user?.allowedModules || []) as ClubModuleId[];
   const canAccessScouting =
     isAdmin ||
@@ -143,7 +151,7 @@ export default function Home() {
         </div>
 
         <div className="flex items-center gap-3">
-          {isAdmin && (
+          {canSeeAdmin && (
             <Link to="/admin">
               <Button
                 variant="outline"
@@ -159,7 +167,7 @@ export default function Home() {
           <div className="hidden md:flex flex-col items-end text-right">
             <span className="text-sm font-bold text-slate-200">{user?.nombre}</span>
             <span className="text-[10px] text-slate-400 uppercase tracking-widest font-bold">
-              ROL: {isAdmin ? 'Administrador Principal' : 'Observador / Scout (UID Verificado)'}
+              ROL: {getRoleDisplayLabel(user?.role)}
             </span>
           </div>
 
@@ -189,7 +197,7 @@ export default function Home() {
           </p>
         </div>
 
-        {/* Scout Module Permissions Banner */}
+        {/* Assistant / Scout Module Permissions Banner */}
         {!isAdmin && (
           <div className="rounded-2xl bg-slate-900/80 border border-slate-800 p-4 md:p-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
@@ -198,7 +206,11 @@ export default function Home() {
               </div>
               <div>
                 <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                  <span>Cuenta Google y UID de Firebase Vinculados</span>
+                  <span>
+                    {isAssistant
+                      ? 'Ayudante Técnico Autorizado (Sin Permiso de Eliminación)'
+                      : 'Cuenta Google y UID de Firebase Vinculados'}
+                  </span>
                   <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-mono">
                     {user?.id?.slice(0, 10)}...
                   </span>
@@ -206,7 +218,7 @@ export default function Home() {
                 <p className="text-xs text-slate-400 mt-0.5">
                   {allowedModules.length === 0
                     ? 'Tus permisos por módulo están inicialmente desactivados por defecto. El administrador principal (angel.saguar@telefonica.net) puede habilitar cada módulo deportivo desde su panel.'
-                    : `Módulos habilitados por el administrador (${allowedModules.length}/${CLUB_MODULES.length}): ${CLUB_MODULES.filter((m) => allowedModules.includes(m.id)).map((m) => m.label).join(' • ')}`}
+                    : `Módulos habilitados por el administrador (${allowedModules.length}/${CLUB_MODULES.length}): ${CLUB_MODULES.filter((m) => allowedModules.includes(m.id)).map((m) => m.label).join(' • ')}${isAssistant ? ' — Puedes consultar, crear y editar información. La eliminación de registros y la administración están reservadas al administrador principal.' : ''}`}
                 </p>
               </div>
             </div>

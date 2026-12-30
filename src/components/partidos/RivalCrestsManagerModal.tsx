@@ -25,6 +25,8 @@ import {
   getRivalInitials,
   DEFAULT_RIVAL_CRESTS 
 } from '@/lib/rivalCrests';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 
 interface RivalCrestsManagerModalProps {
   isOpen: boolean;
@@ -43,6 +45,8 @@ export default function RivalCrestsManagerModal({
   onCrestSelected,
   existingRivalNames = []
 }: RivalCrestsManagerModalProps) {
+  const user = useAuthStore((s) => s.user);
+  const canDelete = canDeleteRecords(user);
   const effectiveInitialRival = preselectedRival || initialRivalName;
   const [crests, setCrests] = useState<RivalCrest[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
@@ -169,6 +173,10 @@ export default function RivalCrestsManagerModal({
 
   // Delete Crest Handler
   const handleDelete = async (crest: RivalCrest) => {
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      return;
+    }
     if (!confirm(`¿Eliminar el escudo de ${crest.nombre}?`)) return;
 
     try {
@@ -445,14 +453,16 @@ export default function RivalCrestsManagerModal({
                         >
                           <Edit2 className="w-3.5 h-3.5" />
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(crest)}
-                          className="w-8 h-8 rounded-xl bg-slate-950 hover:bg-rose-950 border border-slate-800 hover:border-rose-800 flex items-center justify-center text-slate-400 hover:text-rose-400 transition-colors cursor-pointer"
-                          title="Eliminar este escudo"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => handleDelete(crest)}
+                            className="w-8 h-8 rounded-xl bg-slate-950 hover:bg-rose-950 border border-slate-800 hover:border-rose-800 flex items-center justify-center text-slate-400 hover:text-rose-400 transition-colors cursor-pointer"
+                            title="Eliminar este escudo"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))}

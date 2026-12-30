@@ -3,18 +3,13 @@ import { useNavigate } from 'react-router-dom';
 import {
   signInWithPopup,
   signInWithRedirect,
-  signOut as firebaseSignOut,
 } from 'firebase/auth';
 import { auth, googleProvider } from '@/lib/firebase';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
-  ADMIN_EMAIL,
-  ALEJANDRO_EMAIL,
-  CLUB_MODULES,
-  bindAndVerifyAlejandroUid,
-  ensureAlejandroAccessInitializedByAdmin,
   isStrictAdminEmail,
   isStrictAlejandroEmail,
+  syncAuthenticatedClubSession,
 } from '@/lib/clubAccessAndSync';
 import { Button } from '@/components/ui/button';
 import {
@@ -31,7 +26,7 @@ import UDLaPovedaLogo from '@/components/layout/UDLaPovedaLogo';
 
 export default function Login() {
   const navigate = useNavigate();
-  const { setUser } = useAuthStore();
+  const { applyVerifiedSession, signOut, sessionError } = useAuthStore();
   const [loading, setLoading] = useState(false);
 
   const handleGoogleLogin = async () => {
@@ -53,50 +48,26 @@ export default function Login() {
       }
 
       const fbUser = credential.user;
-      const fbEmail = (fbUser.email || '').trim().toLowerCase();
+      const sessionResult = await syncAuthenticatedClubSession(fbUser);
+      applyVerifiedSession(sessionResult);
 
-      if (!fbUser.emailVerified) {
-        await firebaseSignOut(auth);
-        throw new Error('Acceso denegado: Se requiere una cuenta Google con correo verificado.');
-      }
-
-      if (isStrictAdminEmail(fbEmail)) {
-        await ensureAlejandroAccessInitializedByAdmin();
-        setUser({
-          id: fbUser.uid,
-          email: ADMIN_EMAIL,
-          nombre: fbUser.displayName || 'Ángel Saguar',
-          role: 'admin',
-          allowedModules: CLUB_MODULES.map((m) => m.id),
-          uidLocked: true,
-        });
+      const { email, role } = sessionResult.identity;
+      if (isStrictAdminEmail(email)) {
         toast.success('Bienvenido, Administrador Principal (Sincronización Mac & iPad activa)');
-        navigate('/');
-        return;
+      } else if (isStrictAlejandroEmail(email)) {
+        toast.success('Identidad Google, UID y sesión sincronizada verificados correctamente');
+      } else if (role === 'ADMIN') {
+        toast.success('Identidad verificada: Administrador autorizado');
+      } else {
+        toast.success('Identidad verificada: Acceso de Ayudante autorizado');
       }
 
-      if (isStrictAlejandroEmail(fbEmail)) {
-        const scoutConfig = await bindAndVerifyAlejandroUid(fbUser);
-        setUser({
-          id: fbUser.uid,
-          email: ALEJANDRO_EMAIL,
-          nombre: fbUser.displayName || scoutConfig.nombre || 'Alejandro Saguar',
-          role: 'scout',
-          allowedModules: scoutConfig.allowedModules,
-          uidLocked: scoutConfig.uidLocked,
-        });
-        toast.success('Identidad Google y UID de Firebase verificados correctamente');
-        navigate('/');
-        return;
-      }
-
-      // Any other email is strictly rejected and signed out
-      await firebaseSignOut(auth);
-      throw new Error(
-        `Acceso denegado: La cuenta "${fbEmail}" no tiene autorización en Captación y Scouting.`
-      );
+      navigate('/');
     } catch (error: any) {
-      toast.error(error?.message || 'Error al verificar credenciales con Google Authentication');
+      const errorMsg =
+        error?.message || 'Error al verificar credenciales con Google Authentication';
+      await signOut(errorMsg).catch(() => {});
+      toast.error(errorMsg);
     } finally {
       setLoading(false);
     }
@@ -140,7 +111,7 @@ export default function Login() {
             {loading ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin text-slate-900" />
-                <span>Verificando identidad y UID en Firebase...</span>
+                <span>Verificando identidad, UID y sesión...</span>
               </>
             ) : (
               <>
@@ -155,13 +126,22 @@ export default function Login() {
             )}
           </Button>
 
+          {sessionError && (
+            <div
+              role="alert"
+              className="p-3 rounded-xl bg-rose-950/60 border border-rose-500/40 text-xs text-rose-200 leading-relaxed"
+            >
+              {sessionError}
+            </div>
+          )}
+
           <div className="p-3.5 rounded-xl bg-slate-950/90 border border-slate-800 text-xs text-slate-400 space-y-1.5">
             <div className="flex items-center gap-1.5 text-slate-200 font-bold">
               <Lock className="w-3.5 h-3.5 text-emerald-400" />
               <span>Política de Seguridad Zero-Trust</span>
             </div>
             <p className="leading-relaxed text-[11px] text-slate-400">
-              El acceso está restringido exclusivamente a las cuentas Google verificadas del Administrador Principal y del Observador autorizado con validación criptográfica de UID en Firebase Authentication.
+              El acceso está restringido exclusivamente a cuentas Google verificadas y autorizadas por el Administrador Principal, con validación de UID en Firebase Authentication y sincronización de sesión en el servidor.
             </p>
           </div>
         </CardContent>

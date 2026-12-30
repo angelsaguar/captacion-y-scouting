@@ -2,6 +2,8 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { signInWithPopup } from 'firebase/auth';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
 import { auth, googleProvider } from '@/lib/firebase';
+import { useAuthStore } from '@/store/useAuthStore';
+import { canDeleteRecords, DENY_DELETE_TOOLTIP } from '@/lib/permissions';
 import {
   deleteTeamMatchFromFirestore,
   ensurePreSyncMatchSafetyBackup,
@@ -312,6 +314,8 @@ function MatchScoreCenter({
 }
 
 export default function Partidos() {
+  const { user } = useAuthStore();
+  const canDelete = canDeleteRecords(user);
   const [selectedTeam, setSelectedTeam] = useState<string>(CLUB_TEAMS[0]);
   const isFemaleTeam = selectedTeam.trim().toUpperCase() === 'SENIOR FEMENINO' || selectedTeam.toUpperCase().includes('FEMENIN');
   const isInfantilB = selectedTeam.trim().toUpperCase() === 'INFANTIL B' || 
@@ -2145,6 +2149,11 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
   const confirmDeleteMatch = async () => {
     if (!deletingMatch) return;
+    if (!canDelete) {
+      toast.error(DENY_DELETE_TOOLTIP);
+      setDeletingMatch(null);
+      return;
+    }
     const { id, rival } = deletingMatch;
 
     const updated = matches.filter(m => m.id !== id && sanitizeFirestoreId(m.id) !== sanitizeFirestoreId(id));
@@ -3159,15 +3168,17 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                     <Pencil className="w-4 h-4" />
                   </Button>
 
-                  <Button
-                    onClick={() => setDeletingMatch(match)}
-                    variant="ghost"
-                    size="icon"
-                    title="Eliminar partido"
-                    className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer transition-colors"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </Button>
+                  {canDelete && (
+                    <Button
+                      onClick={() => setDeletingMatch(match)}
+                      variant="ghost"
+                      size="icon"
+                      title="Eliminar partido"
+                      className="h-8 w-8 text-slate-400 hover:text-red-400 hover:bg-red-500/10 rounded-lg cursor-pointer transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </Button>
+                  )}
                 </div>
               </div>
             </div>
@@ -5592,7 +5603,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       )}
 
       {/* Delete Confirmation Modal (custom dialog avoiding browser window.confirm in iframe) */}
-      {deletingMatch && (
+      {canDelete && deletingMatch && (
         <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm animate-in fade-in duration-200">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-md w-full shadow-2xl text-left space-y-4">
             <div className="flex items-center gap-3 text-red-400 border-b border-slate-800 pb-3">

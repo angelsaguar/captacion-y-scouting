@@ -1,6 +1,7 @@
 import { supabase } from './supabase';
 import { Need } from '@/types';
 import { generateUUID } from './utils';
+import { assertCanDeleteIfActorActive } from './permissions';
 
 const LOCAL_STORAGE_KEY = 'ud_lapoveda_needs_backup';
 
@@ -219,6 +220,7 @@ export async function updateNeed(
 }
 
 export async function deleteNeed(id: string): Promise<boolean> {
+  assertCanDeleteIfActorActive('eliminar necesidades');
   const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
 
   if (isUuid) {

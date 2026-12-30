@@ -20,6 +20,7 @@ import {
 import { cn } from '@/lib/utils';
 import { useAuthStore } from '@/store/useAuthStore';
 import { ClubModuleId, isRouteAllowedForUser } from '@/lib/clubAccessAndSync';
+import { canAccessAdminPanel, getRoleDisplayLabel } from '@/lib/permissions';
 import UDLaPovedaLogo from './UDLaPovedaLogo';
 
 const menuItems = [
@@ -107,7 +108,7 @@ export default function Sidebar({ onClose, onCollapse }: SidebarProps) {
           </Link>
         ))}
 
-        {user?.role === 'admin' && (
+        {canAccessAdminPanel(user) && (
           <Link
             to="/admin"
             className={cn(
@@ -140,7 +141,7 @@ export default function Sidebar({ onClose, onCollapse }: SidebarProps) {
           </div>
           <div className="flex-1 min-w-0">
             <p className="text-sm font-medium truncate">{user?.nombre}</p>
-            <p className="text-[10px] text-slate-500 uppercase">{user?.role}</p>
+            <p className="text-[10px] text-slate-500 uppercase">{getRoleDisplayLabel(user?.role)}</p>
           </div>
           <button
             onClick={() => signOut()}
