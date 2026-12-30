@@ -1040,4 +1040,444 @@ describe("FASE 2 — Backend compartido y endpoints Vercel (/api/admin/users y /
     assert.match(String(res.body.error), /FIREBASE_SERVICE_ACCOUNT_JSON/);
     assert.equal(repos.supabaseMap.has("nuevo.ayudante@club.es"), false);
   });
+
+  it("aprovisiona auth.users con createUser({ email, email_confirm: true }), recorre todas las páginas de listUsers, respeta on_auth_user_created y recupera a Daniel sin tocar Ángel, Alejandro ni Javier", async () => {
+    // 1) Si el usuario ya existe en la página 2 de auth.admin.listUsers, reutiliza su UUID real sin llamar a createUser
+    const pagedAuthUuid = "11111111-2222-4333-8444-555555555555";
+    const pagedRows: SupabaseUserRecord[] = [];
+    let createUserCallsOnPaged = 0;
+    const listPagesCalled: number[] = [];
+
+    const pagedSupabaseClient = {
+      from() {
+        const state: {
+          mode: "select" | "update" | "insert";
+          ilikeEmail?: string;
+          eqId?: string;
+          payload?: Record<string, unknown>;
+        } = { mode: "select" };
+        const builder: any = {
+          select() {
+            return builder;
+          },
+          update(payload: Record<string, unknown>) {
+            state.mode = "update";
+            state.payload = payload;
+            return builder;
+          },
+          insert(payload: Record<string, unknown>) {
+            state.mode = "insert";
+            state.payload = payload;
+            return builder;
+          },
+          ilike(_col: string, pattern: string) {
+            state.ilikeEmail = pattern.replace(/\\/g, "").toLowerCase();
+            return builder;
+          },
+          eq(col: string, val: string) {
+            if (col === "id") state.eqId = val;
+            return builder;
+          },
+          single() {
+            if (state.mode === "insert") {
+              const inserted = state.payload as unknown as SupabaseUserRecord;
+              pagedRows.push(inserted);
+              return Promise.resolve({ data: inserted, error: null, status: 201 });
+            }
+            const idx = pagedRows.findIndex((r) => r.id === state.eqId);
+            if (idx < 0) return Promise.resolve({ data: null, error: { message: "Not found" }, status: 404 });
+            pagedRows[idx] = { ...pagedRows[idx], ...(state.payload as any) };
+            return Promise.resolve({ data: pagedRows[idx], error: null, status: 200 });
+          },
+          then(onfulfilled?: (v: any) => any, onrejected?: (e: any) => any) {
+            let matched = pagedRows;
+            if (state.ilikeEmail) {
+              matched = matched.filter((r) => r.email.toLowerCase() === state.ilikeEmail);
+            }
+            if (state.eqId) {
+              matched = matched.filter((r) => r.id === state.eqId);
+            }
+            return Promise.resolve({ data: matched, error: null, status: 200 }).then(
+              onfulfilled,
+              onrejected
+            );
+          },
+        };
+        return builder;
+      },
+      auth: {
+        admin: {
+          async listUsers(params?: { page?: number; perPage?: number }) {
+            const page = params?.page ?? 1;
+            listPagesCalled.push(page);
+            if (page === 1) {
+              return {
+                data: {
+                  users: [{ id: "aaaa-1111", email: "otro@club.es" }],
+                  nextPage: 2,
+                },
+                error: null,
+              };
+            }
+            return {
+              data: {
+                users: [{ id: pagedAuthUuid, email: "dani.saguar@gmail.com" }],
+                nextPage: null,
+              },
+              error: null,
+            };
+          },
+          async createUser() {
+            createUserCallsOnPaged += 1;
+            return { data: { user: { id: "should-not-be-created" } }, error: null };
+          },
+        },
+      },
+    };
+
+    const pagedRepo = createSupabaseAdminUsersRepository(pagedSupabaseClient);
+    const pagedRes = await pagedRepo.upsertUserByEmail({
+      nombre: "Daniel Saguar",
+      email: "dani.saguar@gmail.com",
+      role: "SCOUT_EDITOR",
+      firebase_uid: null,
+      active: true,
+      allowed_modules: ["scouting", "campograma"],
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+    assert.equal(pagedRes.error, null);
+    assert.deepEqual(listPagesCalled, [1, 2]);
+    assert.equal(createUserCallsOnPaged, 0, "No debe crear duplicado si ya existe en página 2");
+    assert.equal(pagedRes.data?.id, pagedAuthUuid);
+    assert.equal(pagedRows.length, 1);
+
+    // 2) Usuario nuevo ausente en auth.users: createUser({ email, email_confirm: true }) + trigger on_auth_user_created
+    const createdAuthUuid = "99999999-8888-4777-8666-555555555555";
+    const triggerRows: SupabaseUserRecord[] = [];
+    const authUsersStore: Array<{ id: string; email: string }> = [];
+    const createUserCalls: Array<Record<string, unknown>> = [];
+    let inviteCalled = false;
+    let insertCalls = 0;
+    let updateCalls = 0;
+
+    const triggerSupabaseClient = {
+      from() {
+        const state: {
+          mode: "select" | "update" | "insert";
+          ilikeEmail?: string;
+          eqId?: string;
+          payload?: Record<string, unknown>;
+        } = { mode: "select" };
+        const builder: any = {
+          select() {
+            return builder;
+          },
+          update(payload: Record<string, unknown>) {
+            state.mode = "update";
+            state.payload = payload;
+            return builder;
+          },
+          insert(payload: Record<string, unknown>) {
+            state.mode = "insert";
+            state.payload = payload;
+            return builder;
+          },
+          ilike(_col: string, pattern: string) {
+            state.ilikeEmail = pattern.replace(/\\/g, "").toLowerCase();
+            return builder;
+          },
+          eq(col: string, val: string) {
+            if (col === "id") state.eqId = val;
+            return builder;
+          },
+          single() {
+            if (state.mode === "insert") {
+              insertCalls += 1;
+              const inserted = state.payload as unknown as SupabaseUserRecord;
+              triggerRows.push(inserted);
+              return Promise.resolve({ data: inserted, error: null, status: 201 });
+            }
+            updateCalls += 1;
+            const idx = triggerRows.findIndex((r) => r.id === state.eqId);
+            if (idx < 0) return Promise.resolve({ data: null, error: { message: "Not found" }, status: 404 });
+            triggerRows[idx] = { ...triggerRows[idx], ...(state.payload as any) };
+            return Promise.resolve({ data: triggerRows[idx], error: null, status: 200 });
+          },
+          then(onfulfilled?: (v: any) => any, onrejected?: (e: any) => any) {
+            let matched = triggerRows;
+            if (state.ilikeEmail) {
+              matched = matched.filter((r) => r.email.toLowerCase() === state.ilikeEmail);
+            }
+            if (state.eqId) {
+              matched = matched.filter((r) => r.id === state.eqId);
+            }
+            return Promise.resolve({ data: matched, error: null, status: 200 }).then(
+              onfulfilled,
+              onrejected
+            );
+          },
+        };
+        return builder;
+      },
+      auth: {
+        admin: {
+          async listUsers() {
+            return { data: { users: [...authUsersStore], nextPage: null }, error: null };
+          },
+          async inviteUserByEmail() {
+            inviteCalled = true;
+            throw new Error("No debe usar inviteUserByEmail");
+          },
+          async createUser(attrs: Record<string, unknown>) {
+            createUserCalls.push(attrs);
+            const email = String(attrs.email || "").toLowerCase();
+            authUsersStore.push({ id: createdAuthUuid, email });
+            // Simula trigger on_auth_user_created -> handle_new_user() insertando fila base en public.users
+            triggerRows.push({
+              id: createdAuthUuid,
+              nombre: "",
+              email,
+              role: "scout",
+              firebase_uid: null,
+              active: true,
+              allowed_modules: [],
+              invited_by: null,
+            });
+            return {
+              data: { user: { id: createdAuthUuid, email } },
+              error: null,
+            };
+          },
+        },
+      },
+    };
+
+    // Sembrar Ángel, Alejandro, Javier y Daniel (este último ya en Firestore pero pendiente de Supabase)
+    const repos = createInMemoryRepos();
+    const fiveModules = [
+      "scouting",
+      "campograma",
+      "needs",
+      "gestion-equipo",
+      "estadisticas-rivales",
+    ];
+    repos.setScoutAccess({
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      uid: "uid-alejandro-real",
+      uidLocked: true,
+      active: true,
+      allowedModules: fiveModules,
+    });
+    await repos.firestoreRepo.upsertClubUser({
+      email: ADMIN_AUTHORIZED_EMAIL,
+      nombre: "Ángel Saguar",
+      role: "ADMIN",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-admin-angel",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    await repos.firestoreRepo.upsertClubUser({
+      email: JAVIER_AUTHORIZED_EMAIL,
+      nombre: "Javier",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-javier-existente",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    await repos.firestoreRepo.upsertClubUser({
+      email: "dani.saguar@gmail.com",
+      nombre: "Daniel Saguar",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "",
+      uidLocked: false,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    // Preservar filas existentes de Ángel y Javier en Supabase mock
+    triggerRows.push(
+      {
+        id: "74f2aee6-084a-468e-bc79-7cde770884fd",
+        nombre: "Ángel Saguar",
+        email: ADMIN_AUTHORIZED_EMAIL,
+        role: "ADMIN",
+        firebase_uid: "uid-admin-angel",
+        active: true,
+        allowed_modules: fiveModules,
+        invited_by: ADMIN_AUTHORIZED_EMAIL,
+      },
+      {
+        id: "c359adfd-a10e-479d-978e-a91c1ae90ffe",
+        nombre: "Javier",
+        email: JAVIER_AUTHORIZED_EMAIL,
+        role: "SCOUT_EDITOR",
+        firebase_uid: "uid-javier-existente",
+        active: true,
+        allowed_modules: fiveModules,
+        invited_by: ADMIN_AUTHORIZED_EMAIL,
+      }
+    );
+
+    const realRepo = createSupabaseAdminUsersRepository(triggerSupabaseClient);
+    let firestoreUpsertCount = 0;
+    const deps: ClubAdminUsersDependencies = {
+      ...buildDeps(repos, {
+        "token-admin": {
+          uid: "uid-admin-angel",
+          aud: EXPECTED_FIREBASE_PROJECT_ID,
+          email: ADMIN_AUTHORIZED_EMAIL,
+          email_verified: true,
+        },
+      }),
+      firestoreRepo: {
+        ...repos.firestoreRepo,
+        async upsertClubUser(params) {
+          firestoreUpsertCount += 1;
+          return repos.firestoreRepo.upsertClubUser(params);
+        },
+      },
+      supabaseRepo: realRepo,
+    };
+
+    // Reintentar alta pendiente de Daniel vía POST /api/admin/users
+    const recoverRes = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      {
+        email: "dani.saguar@gmail.com",
+        nombre: "Daniel Saguar",
+        role: "SCOUT_EDITOR",
+        active: true,
+        allowedModules: fiveModules,
+      },
+      deps
+    );
+
+    assert.equal(recoverRes.statusCode, 200);
+    assert.equal(recoverRes.body.ok, true);
+    assert.equal((recoverRes.body.syncState as any).status, "synced");
+    assert.equal(inviteCalled, false);
+    assert.equal(createUserCalls.length, 1);
+    assert.equal(createUserCalls[0].email, "dani.saguar@gmail.com");
+    assert.equal(createUserCalls[0].email_confirm, true);
+    assert.equal(insertCalls, 0, "Debe actualizar la fila creada por handle_new_user en lugar de duplicar");
+    assert.equal(updateCalls, 1);
+    assert.equal(firestoreUpsertCount, 0, "No debe borrar ni reescribir/duplicar Firestore si ya coincide");
+    assert.equal(repos.firestoreMap.size, 3);
+    assert.equal(authUsersStore.length, 1);
+    assert.equal(triggerRows.length, 3);
+
+    const danielSb = triggerRows.find((r) => r.email === "dani.saguar@gmail.com");
+    assert.ok(danielSb);
+    assert.equal(danielSb?.id, createdAuthUuid);
+    assert.equal(danielSb?.role, "SCOUT_EDITOR");
+    assert.equal(danielSb?.active, true);
+    assert.deepEqual(danielSb?.allowed_modules, fiveModules);
+
+    // Ángel, Alejandro y Javier permanecen intactos
+    assert.equal(
+      triggerRows.find((r) => r.email === ADMIN_AUTHORIZED_EMAIL)?.id,
+      "74f2aee6-084a-468e-bc79-7cde770884fd"
+    );
+    assert.equal(
+      triggerRows.find((r) => r.email === JAVIER_AUTHORIZED_EMAIL)?.id,
+      "c359adfd-a10e-479d-978e-a91c1ae90ffe"
+    );
+    const scoutAfter = await repos.firestoreRepo.getScoutAccess();
+    assert.equal(scoutAfter?.uid, "uid-alejandro-real");
+    assert.deepEqual(scoutAfter?.allowedModules, fiveModules);
+
+    // 3) Si createUser devuelve error de email ya registrado (condición de carrera), recupera UUID desde listUsers sin duplicar
+    const raceAuthUuid = "77777777-6666-4555-8444-333333333333";
+    const raceRows: SupabaseUserRecord[] = [];
+    const raceClient = {
+      from() {
+        const state: { mode: "select" | "insert"; ilikeEmail?: string; eqId?: string; payload?: any } = {
+          mode: "select",
+        };
+        const builder: any = {
+          select() {
+            return builder;
+          },
+          insert(payload: any) {
+            state.mode = "insert";
+            state.payload = payload;
+            return builder;
+          },
+          ilike(_col: string, pattern: string) {
+            state.ilikeEmail = pattern.replace(/\\/g, "").toLowerCase();
+            return builder;
+          },
+          eq(col: string, val: string) {
+            if (col === "id") state.eqId = val;
+            return builder;
+          },
+          single() {
+            raceRows.push(state.payload);
+            return Promise.resolve({ data: state.payload, error: null, status: 201 });
+          },
+          then(onfulfilled?: (v: any) => any, onrejected?: (e: any) => any) {
+            let matched = raceRows;
+            if (state.ilikeEmail) {
+              matched = matched.filter((r) => r.email.toLowerCase() === state.ilikeEmail);
+            }
+            if (state.eqId) {
+              matched = matched.filter((r) => r.id === state.eqId);
+            }
+            return Promise.resolve({ data: matched, error: null, status: 200 }).then(
+              onfulfilled,
+              onrejected
+            );
+          },
+        };
+        return builder;
+      },
+      auth: {
+        admin: {
+          async listUsers() {
+            return {
+              data: { users: [{ id: raceAuthUuid, email: "carrera@club.es" }], nextPage: null },
+              error: null,
+            };
+          },
+          async createUser() {
+            return {
+              data: { user: null },
+              error: { code: "email_exists", status: 422, message: "A user with this email address has already been registered" },
+            };
+          },
+        },
+      },
+    };
+    const raceRepo = createSupabaseAdminUsersRepository(raceClient);
+    // Simular que el primer listUsers no lo vio y createUser chocó por carrera:
+    let listCallCount = 0;
+    raceClient.auth.admin.listUsers = async () => {
+      listCallCount += 1;
+      return {
+        data: {
+          users: listCallCount === 1 ? [] : [{ id: raceAuthUuid, email: "carrera@club.es" }],
+          nextPage: null,
+        },
+        error: null,
+      };
+    };
+    const raceRes = await raceRepo.upsertUserByEmail({
+      nombre: "Carrera",
+      email: "carrera@club.es",
+      role: "SCOUT_EDITOR",
+      firebase_uid: null,
+      active: true,
+      allowed_modules: ["scouting"],
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+    assert.equal(raceRes.error, null);
+    assert.equal(raceRes.data?.id, raceAuthUuid);
+    assert.equal(raceRows.length, 1);
+  });
 });
+

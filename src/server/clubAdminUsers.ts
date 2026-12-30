@@ -503,6 +503,107 @@ export function createSupabaseAdminUsersRepository(
         return { data: null, error: "Correo electrónico inválido para sincronizar public.users." };
       }
 
+      const buildUpdatePayload = (existing: SupabaseUserRecord) => {
+        const incomingUid = typeof row.firebase_uid === "string" ? row.firebase_uid.trim() : "";
+        const preservedUid =
+          typeof existing.firebase_uid === "string" ? existing.firebase_uid.trim() : "";
+        const resolvedFirebaseUid = options.clearFirebaseUid
+          ? null
+          : incomingUid || preservedUid || null;
+
+        return {
+          nombre: row.nombre,
+          email: cleanEmail,
+          role: row.role,
+          firebase_uid: resolvedFirebaseUid,
+          active: row.active,
+          allowed_modules: row.allowed_modules,
+          ...(row.invited_by !== undefined ? { invited_by: row.invited_by } : {}),
+          updated_at: row.updated_at || new Date().toISOString(),
+        };
+      };
+
+      const updateRowById = async (targetId: string, existing: SupabaseUserRecord) => {
+        const updatePayload = buildUpdatePayload(existing);
+        const { data, error, status, statusText } = await client
+          .from("users")
+          .update(updatePayload)
+          .eq("id", targetId)
+          .select(userSelectColumns)
+          .single();
+
+        if (error) {
+          logSupabaseError("upsertUserByEmail.update", error, status, statusText);
+          return {
+            data: null,
+            error: sanitizeServerErrorMessage(error, "Error actualizando public.users.", status),
+          };
+        }
+        return { data: (data || null) as SupabaseUserRecord | null, error: null };
+      };
+
+      const findAuthUserIdAcrossPages = async (): Promise<{
+        authUserId: string | null;
+        error: string | null;
+      }> => {
+        if (!client.auth?.admin || typeof client.auth.admin.listUsers !== "function") {
+          return { authUserId: null, error: null };
+        }
+
+        const perPage = 1000;
+        const maxPages = 100;
+        let page = 1;
+
+        while (page <= maxPages) {
+          const { data: authUsersData, error: authLookupError } = await client.auth.admin.listUsers({
+            page,
+            perPage,
+          });
+          if (authLookupError) {
+            logSupabaseError("upsertUserByEmail.authLookup", authLookupError);
+            return {
+              authUserId: null,
+              error: sanitizeServerErrorMessage(
+                authLookupError,
+                "Error consultando auth.users en Supabase."
+              ),
+            };
+          }
+
+          const users = Array.isArray(authUsersData?.users) ? authUsersData.users : [];
+          const matchedAuthUser = users.find(
+            (u: { id?: string; email?: string | null }) =>
+              normalizeEmailInput(u.email) === cleanEmail && Boolean(u.id)
+          );
+          if (matchedAuthUser?.id) {
+            return { authUserId: matchedAuthUser.id, error: null };
+          }
+
+          const nextPage = (authUsersData as { nextPage?: number | null } | null | undefined)
+            ?.nextPage;
+          if (typeof nextPage === "number" && nextPage > page) {
+            page = nextPage;
+            continue;
+          }
+          if (nextPage === null) {
+            break;
+          }
+          if (users.length < perPage) {
+            break;
+          }
+          page += 1;
+        }
+
+        return { authUserId: null, error: null };
+      };
+
+      const isAuthDuplicateEmailError = (err: unknown): boolean => {
+        const info = extractSupabaseErrorInfo(err);
+        if (info.code === "email_exists") return true;
+        const msg = `${info.message || ""} ${info.details || ""}`;
+        return /already\s+(?:been\s+)?registered|already\s+exists|email_exists/i.test(msg);
+      };
+
       try {
         // 1. Buscar registro existente por email sin utilizar ON CONFLICT (email),
         //    ya que public.users no tiene restricción UNIQUE sobre email y depende de users_id_fkey.
@@ -555,66 +656,52 @@ export function createSupabaseAdminUsersRepository(
         }
 
         if (existingRow?.id) {
-          const incomingUid = typeof row.firebase_uid === "string" ? row.firebase_uid.trim() : "";
-          const preservedUid =
-            typeof existingRow.firebase_uid === "string" ? existingRow.firebase_uid.trim() : "";
-          const resolvedFirebaseUid = options.clearFirebaseUid
-            ? null
-            : incomingUid || preservedUid || null;
-
-          const updatePayload = {
-            nombre: row.nombre,
-            email: cleanEmail,
-            role: row.role,
-            firebase_uid: resolvedFirebaseUid,
-            active: row.active,
-            allowed_modules: row.allowed_modules,
-            ...(row.invited_by !== undefined ? { invited_by: row.invited_by } : {}),
-            updated_at: row.updated_at || new Date().toISOString(),
-          };
-
-          const { data, error, status, statusText } = await client
-            .from("users")
-            .update(updatePayload)
-            .eq("id", existingRow.id)
-            .select(userSelectColumns)
-            .single();
-
-          if (error) {
-            logSupabaseError("upsertUserByEmail.update", error, status, statusText);
-            return {
-              data: null,
-              error: sanitizeServerErrorMessage(error, "Error actualizando public.users.", status),
-            };
-          }
-          return { data: (data || null) as SupabaseUserRecord | null, error: null };
+          return await updateRowById(existingRow.id, existingRow);
         }
 
         // 2. Si no existe en public.users, resolver su UUID real desde Supabase Auth (auth.users)
-        //    para respetar la clave foránea users_id_fkey sin inventar UUIDs ficticios.
-        let authUserId: string | null = null;
-        if (client.auth?.admin && typeof client.auth.admin.listUsers === "function") {
-          const { data: authUsersData, error: authLookupError } = await client.auth.admin.listUsers({
-            page: 1,
-            perPage: 1000,
-          });
-          if (authLookupError) {
-            logSupabaseError("upsertUserByEmail.authLookup", authLookupError);
-            return {
-              data: null,
-              error: sanitizeServerErrorMessage(
-                authLookupError,
-                "Error consultando auth.users en Supabase."
-              ),
-            };
+        //    recorriendo todas las páginas para evitar duplicados y respetar users_id_fkey.
+        const authLookupResult = await findAuthUserIdAcrossPages();
+        if (authLookupResult.error) {
+          return { data: null, error: authLookupResult.error };
+        }
+        let authUserId = authLookupResult.authUserId;
+
+        // 3. Si el usuario aún no existe en auth.users (login exclusivo con Google/Firebase),
+        //    crear su identidad real en Supabase Auth con email_confirm: true sin enviar correos SMTP.
+        if (!authUserId && client.auth?.admin && typeof client.auth.admin.createUser === "function") {
+          const { data: createdAuthData, error: createAuthError } =
+            await client.auth.admin.createUser({
+              email: cleanEmail,
+              email_confirm: true,
+              user_metadata: {
+                nombre: row.nombre,
+                role: row.role,
+                auth_provider: "firebase_google",
+              },
+            });
+
+          if (createAuthError) {
+            if (isAuthDuplicateEmailError(createAuthError)) {
+              const retryLookup = await findAuthUserIdAcrossPages();
+              if (retryLookup.error) {
+                return { data: null, error: retryLookup.error };
+              }
+              authUserId = retryLookup.authUserId;
+            }
+            if (!authUserId) {
+              logSupabaseError("upsertUserByEmail.createAuthUser", createAuthError);
+              return {
+                data: null,
+                error: sanitizeServerErrorMessage(
+                  createAuthError,
+                  "Error creando la identidad en Supabase Auth (auth.users)."
+                ),
+              };
+            }
+          } else {
+            authUserId = createdAuthData?.user?.id || null;
           }
-          const matchedAuthUser = Array.isArray(authUsersData?.users)
-            ? authUsersData.users.find(
-                (u: { id?: string; email?: string | null }) =>
-                  normalizeEmailInput(u.email) === cleanEmail && Boolean(u.id)
-              )
-            : null;
-          authUserId = matchedAuthUser?.id || null;
         }
 
         if (!authUserId) {
@@ -623,6 +710,42 @@ export function createSupabaseAdminUsersRepository(
             error:
               "El usuario aún no existe en Supabase Auth (auth.users); invita o registra primero su cuenta real para mantener users_id_fkey.",
           };
+        }
+
+        // 4. Comprobar si el trigger on_auth_user_created (handle_new_user) ya insertó la fila en
+        //    public.users con id = authUserId al crearse el usuario en auth.users, evitando duplicados.
+        const {
+          data: byIdData,
+          error: byIdError,
+          status: byIdStatus,
+          statusText: byIdStatusText,
+        } = await client
+          .from("users")
+          .select(userSelectColumns)
+          .eq("id", authUserId);
+
+        if (byIdError) {
+          logSupabaseError("upsertUserByEmail.lookupById", byIdError, byIdStatus, byIdStatusText);
+          return {
+            data: null,
+            error: sanitizeServerErrorMessage(
+              byIdError,
+              "Error consultando public.users por id.",
+              byIdStatus
+            ),
+          };
+        }
+
+        const triggerCreatedRow: SupabaseUserRecord | null =
+          (Array.isArray(byIdData)
+            ? byIdData.find(
+                (item: unknown) =>
+                  item && typeof item === "object" && (item as SupabaseUserRecord).id === authUserId
+              )
+            : null) || null;
+
+        if (triggerCreatedRow?.id) {
+          return await updateRowById(authUserId, triggerCreatedRow);
         }
 
         const insertPayload = {
@@ -647,6 +770,25 @@ export function createSupabaseAdminUsersRepository(
           .single();
 
         if (error) {
+          const insertErrInfo = extractSupabaseErrorInfo(error, status);
+          if (insertErrInfo.code === "23505") {
+            const { data: conflictRows, error: conflictLookupErr } = await client
+              .from("users")
+              .select(userSelectColumns)
+              .eq("id", authUserId);
+            const conflictRow =
+              !conflictLookupErr && Array.isArray(conflictRows)
+                ? (conflictRows.find(
+                    (item: unknown) =>
+                      item &&
+                      typeof item === "object" &&
+                      (item as SupabaseUserRecord).id === authUserId
+                  ) as SupabaseUserRecord | undefined) ?? null
+                : null;
+            if (conflictRow?.id) {
+              return await updateRowById(authUserId, conflictRow);
+            }
+          }
           logSupabaseError("upsertUserByEmail.insert", error, status, statusText);
           return {
             data: null,
