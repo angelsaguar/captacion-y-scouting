@@ -11,6 +11,7 @@ import {
   clubUserEmailToDocId,
   evaluateDecodedClubToken,
   getAdminFirestoreDb,
+  getFirebaseAdminCredentialStatus,
   readClubUserAccessFromFirestore,
   readScoutAccessFromFirestore,
   verifyClubIdToken,
@@ -263,6 +264,26 @@ export function sanitizeServerErrorMessage(
 
   if (!combined) return fallback;
   return combined.slice(0, 420);
+}
+
+export function formatFirestoreAdminErrorMessage(err: unknown, fallback: string): string {
+  const baseMessage = sanitizeServerErrorMessage(err, fallback);
+  const info = extractSupabaseErrorInfo(err, null, { redactPii: false });
+  const isPermissionDenied =
+    info.code === "7" ||
+    /PERMISSION_DENIED|Missing or insufficient permissions/i.test(baseMessage);
+
+  if (!isPermissionDenied) {
+    return baseMessage;
+  }
+
+  const credStatus = getFirebaseAdminCredentialStatus();
+  const hint =
+    credStatus.mode === "adc_fallback"
+      ? "Diagnóstico servidor: falta FIREBASE_SERVICE_ACCOUNT_JSON en el entorno del servidor (ADC sin permisos de escritura IAM en Firestore)."
+      : "Diagnóstico servidor: la cuenta de servicio configurada en FIREBASE_SERVICE_ACCOUNT_JSON carece de permisos IAM de escritura en Firestore (requiere roles/datastore.user o roles/firebase.sdkAdminServiceAgent).";
+
+  return `${baseMessage} | ${hint}`.slice(0, 520);
 }
 
 function sanitizeModulesList(raw: unknown): string[] {
@@ -759,8 +780,9 @@ export async function handleGetAdminUsers(
     }
 
     // Aprovisionamiento automático en servidor (Firebase Admin) para Javier (javier.futbol@gmail.com)
-    // si existe en Supabase o si Alejandro tiene módulos habilitados, sin alterar a Ángel ni Alejandro
-    // y sin inventar UUIDs ni Firebase UIDs.
+    // si aún no existe en Firestore o tiene allowedModules vacío mientras Alejandro tiene módulos,
+    // y sincronización automática hacia Supabase public.users cuando haya divergencia (ej. allowed_modules=[]),
+    // sin alterar a Ángel ni Alejandro y sin inventar UUIDs ni Firebase UIDs.
     const alejandroModules = scoutAccess ? sanitizeModulesList(scoutAccess.allowedModules) : [];
     const existingJavierIndex = fsUsers.findIndex(
       (u) => normalizeEmailInput(u.email) === JAVIER_AUTHORIZED_EMAIL
@@ -776,10 +798,8 @@ export async function handleGetAdminUsers(
       Boolean(existingJavierFs) &&
       existingJavierFs!.role === "SCOUT_EDITOR" &&
       existingJavierFs!.active &&
-      !existingJavierFs!.uidLocked &&
       existingJavierFs!.allowedModules.length === 0 &&
-      alejandroModules.length > 0 &&
-      sbJavierModules.length === 0;
+      alejandroModules.length > 0;
 
     if (needsJavierInitialProvision || needsJavierModuleBootstrap) {
       const resolvedModules =
@@ -809,29 +829,44 @@ export async function handleGetAdminUsers(
       } else {
         fsUsers.push(savedJavierFs);
       }
+    }
+
+    const updatedJavierIndex = fsUsers.findIndex(
+      (u) => normalizeEmailInput(u.email) === JAVIER_AUTHORIZED_EMAIL
+    );
+    const effectiveJavierFs = updatedJavierIndex >= 0 ? fsUsers[updatedJavierIndex] : null;
+    let javierSupabaseSyncError: string | null = null;
+
+    if (effectiveJavierFs && deps.supabaseRepo.isConfigured && !sbListResult.error) {
+      const effectiveJavierModules =
+        effectiveJavierFs.allowedModules.length > 0
+          ? sanitizeModulesList(effectiveJavierFs.allowedModules)
+          : [...alejandroModules];
+      const effectiveJavierUid = (effectiveJavierFs.uid || "").trim();
+      const sbJavierUid = (sbJavier?.firebase_uid || "").trim();
 
       const supabaseNeedsSync =
-        deps.supabaseRepo.isConfigured &&
-        !sbListResult.error &&
-        (!sbJavier ||
-          sbJavier.role !== "SCOUT_EDITOR" ||
-          !sbJavier.active ||
-          [...sbJavierModules].sort().join(",") !== [...resolvedModules].sort().join(",") ||
-          ((preservedUid || "") !== (sbJavier.firebase_uid || "").trim() && Boolean(preservedUid)));
+        !sbJavier ||
+        sbJavier.role !== effectiveJavierFs.role ||
+        Boolean(sbJavier.active) !== Boolean(effectiveJavierFs.active) ||
+        [...sbJavierModules].sort().join(",") !== [...effectiveJavierModules].sort().join(",") ||
+        (Boolean(effectiveJavierUid) && effectiveJavierUid !== sbJavierUid);
 
       if (supabaseNeedsSync) {
         const syncedSb = await deps.supabaseRepo.upsertUserByEmail({
-          nombre: resolvedNombre,
+          nombre: (effectiveJavierFs.nombre || sbJavier?.nombre || "Javier").slice(0, 80),
           email: JAVIER_AUTHORIZED_EMAIL,
-          role: "SCOUT_EDITOR",
-          firebase_uid: preservedUid || null,
-          active: true,
-          allowed_modules: resolvedModules,
+          role: effectiveJavierFs.role,
+          firebase_uid: effectiveJavierUid || null,
+          active: effectiveJavierFs.active,
+          allowed_modules: effectiveJavierModules,
           invited_by: sbJavier?.invited_by ?? authResult.identity.email.slice(0, 128),
           updated_at: new Date().toISOString(),
         });
         if (syncedSb.data) {
           sbByEmail.set(JAVIER_AUTHORIZED_EMAIL, syncedSb.data);
+        } else if (syncedSb.error) {
+          javierSupabaseSyncError = syncedSb.error;
         }
       }
     }
@@ -853,6 +888,8 @@ export async function handleGetAdminUsers(
         return a.email.localeCompare(b.email);
       });
 
+    const combinedSupabaseError = sbListResult.error || javierSupabaseSyncError || undefined;
+
     return {
       statusCode: 200,
       body: {
@@ -861,7 +898,7 @@ export async function handleGetAdminUsers(
         scoutAccess,
         supabaseConfigured: deps.supabaseRepo.isConfigured,
         supabaseMissingServiceKey: deps.supabaseRepo.hasUrlOnlyMissingServiceKey,
-        ...(sbListResult.error ? { supabaseError: sbListResult.error } : {}),
+        ...(combinedSupabaseError ? { supabaseError: combinedSupabaseError } : {}),
       },
     };
   } catch (err) {
@@ -869,7 +906,7 @@ export async function handleGetAdminUsers(
       statusCode: 503,
       body: {
         ok: false,
-        error: sanitizeServerErrorMessage(err, "No se pudieron listar los usuarios autorizados."),
+        error: formatFirestoreAdminErrorMessage(err, "No se pudieron listar los usuarios autorizados."),
       },
     };
   }
@@ -933,7 +970,7 @@ export async function handleUpsertAdminUser(
       statusCode: 503,
       body: {
         ok: false,
-        error: sanitizeServerErrorMessage(err, "Error consultando Firestore /club_users."),
+        error: formatFirestoreAdminErrorMessage(err, "Error consultando Firestore /club_users."),
         syncState: {
           firestoreSynced: false,
           supabaseSynced: false,
@@ -982,32 +1019,51 @@ export async function handleUpsertAdminUser(
   const rawNombre = typeof body.nombre === "string" ? body.nombre.trim() : "";
   const nextNombre = (rawNombre || existingUser?.nombre || email.split("@")[0]).slice(0, 80);
 
+  const sortedExistingMods = existingUser
+    ? [...existingUser.allowedModules].sort().join(",")
+    : "";
+  const sortedNextMods = [...nextModules].sort().join(",");
+  const firestoreAlreadyMatches =
+    existingUser !== null &&
+    !resetUid &&
+    existingUser.email === email &&
+    (existingUser.nombre || "") === nextNombre &&
+    existingUser.role === nextRole &&
+    Boolean(existingUser.active) === Boolean(nextActive) &&
+    (existingUser.uid || "") === nextUid &&
+    Boolean(existingUser.uidLocked) === Boolean(nextUidLocked) &&
+    sortedExistingMods === sortedNextMods;
+
   let savedFirestoreUser: ServerClubUserAccessState & { id: string };
-  try {
-    savedFirestoreUser = await deps.firestoreRepo.upsertClubUser({
-      email,
-      nombre: nextNombre,
-      role: nextRole,
-      active: nextActive,
-      allowedModules: nextModules,
-      uid: nextUid,
-      uidLocked: nextUidLocked,
-      updatedBy: authResult.identity.email.slice(0, 128),
-    });
-  } catch (err) {
-    return {
-      statusCode: 503,
-      body: {
-        ok: false,
-        error: sanitizeServerErrorMessage(err, "No se pudo guardar el usuario en Firestore."),
-        syncState: {
-          firestoreSynced: false,
-          supabaseSynced: false,
-          status: "firestore_error",
-          recoverable: true,
-        } satisfies ClubUserSyncState,
-      },
-    };
+  if (firestoreAlreadyMatches && existingUser) {
+    savedFirestoreUser = existingUser;
+  } else {
+    try {
+      savedFirestoreUser = await deps.firestoreRepo.upsertClubUser({
+        email,
+        nombre: nextNombre,
+        role: nextRole,
+        active: nextActive,
+        allowedModules: nextModules,
+        uid: nextUid,
+        uidLocked: nextUidLocked,
+        updatedBy: authResult.identity.email.slice(0, 128),
+      });
+    } catch (err) {
+      return {
+        statusCode: 503,
+        body: {
+          ok: false,
+          error: formatFirestoreAdminErrorMessage(err, "No se pudo guardar el usuario en Firestore."),
+          syncState: {
+            firestoreSynced: false,
+            supabaseSynced: false,
+            status: "firestore_error",
+            recoverable: true,
+          } satisfies ClubUserSyncState,
+        },
+      };
+    }
   }
 
   if (deps.supabaseRepo.hasUrlOnlyMissingServiceKey) {

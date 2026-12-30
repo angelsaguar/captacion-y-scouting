@@ -809,105 +809,57 @@ export async function ensureJavierAccessInitializedByAdmin(
     return getClubUserAccessByEmail(JAVIER_EMAIL);
   }
 
+  if (options.skipBackendApi) {
+    return getClubUserAccessByEmail(JAVIER_EMAIL);
+  }
+
   const targetModules = Array.isArray(allowedModulesOverride)
     ? sanitizeClubModules(allowedModulesOverride)
     : auth.currentUser
       ? [...(await getAlejandroAccessConfig()).allowedModules]
       : [];
 
-  if (!options.skipBackendApi) {
-    try {
-      const listRes = await listClubUsersWithSyncStatusByAdmin();
-      const existing = listRes.users.find((u) => isStrictJavierEmail(u.email)) || null;
-
-      if (!existing) {
-        return await upsertClubUserByAdmin({
-          email: JAVIER_EMAIL,
-          nombre: 'Javier',
-          role: 'SCOUT_EDITOR',
-          active: true,
-          allowedModules: targetModules,
-        });
-      }
-
-      const needsModuleSync =
-        existing.role === 'SCOUT_EDITOR' &&
-        existing.allowedModules.length === 0 &&
-        targetModules.length > 0;
-      const needsSupabaseSync =
-        existing.syncState?.status === 'pending_supabase' ||
-        existing.syncState?.status === 'mismatch';
-
-      if (needsModuleSync || needsSupabaseSync) {
-        return await upsertClubUserByAdmin({
-          email: JAVIER_EMAIL,
-          nombre: existing.nombre || 'Javier',
-          role: 'SCOUT_EDITOR',
-          active: existing.active,
-          allowedModules:
-            needsModuleSync && targetModules.length > 0
-              ? targetModules
-              : existing.allowedModules,
-        });
-      }
-
-      return existing;
-    } catch (err) {
-      if (err instanceof ClubUserSyncError && err.user) {
-        return err.user;
-      }
-      if (!auth.currentUser) {
-        throw err;
-      }
-    }
-  }
-
-  if (!auth.currentUser || !auth.currentUser.emailVerified || !isStrictAdminEmail(auth.currentUser.email)) {
-    return null;
-  }
-
-  // Fallback cliente únicamente cuando hay sesión Firebase real en navegador
-  const docId = clubUserEmailToDocId(JAVIER_EMAIL);
-  const docRef = doc(db, CLUB_USERS_COLLECTION, docId);
   try {
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
-      const parsed = parseClubUserAccessDoc(snap.id, snap.data() as Record<string, any>, JAVIER_EMAIL);
-      if (
-        parsed &&
-        parsed.role === 'SCOUT_EDITOR' &&
-        parsed.allowedModules.length === 0 &&
-        targetModules.length > 0
-      ) {
-        await updateDoc(docRef, {
-          allowedModules: targetModules,
-          updatedBy: ADMIN_EMAIL,
-          updatedAt: serverTimestamp(),
-        });
-        return { ...parsed, allowedModules: targetModules };
-      }
-      return parsed;
+    const listRes = await listClubUsersWithSyncStatusByAdmin();
+    const existing = listRes.users.find((u) => isStrictJavierEmail(u.email)) || null;
+
+    if (!existing) {
+      return await upsertClubUserByAdmin({
+        email: JAVIER_EMAIL,
+        nombre: 'Javier',
+        role: 'SCOUT_EDITOR',
+        active: true,
+        allowedModules: targetModules,
+      });
     }
 
-    await setDoc(docRef, {
-      email: JAVIER_EMAIL,
-      uid: '',
-      uidLocked: false,
-      nombre: 'Javier',
-      role: 'SCOUT_EDITOR' as ClubUserRole,
-      active: true,
-      allowedModules: targetModules,
-      updatedBy: ADMIN_EMAIL,
-      updatedAt: serverTimestamp(),
-    });
+    const needsModuleSync =
+      existing.role === 'SCOUT_EDITOR' &&
+      existing.allowedModules.length === 0 &&
+      targetModules.length > 0;
+    const needsSupabaseSync =
+      existing.syncState?.status === 'pending_supabase' ||
+      existing.syncState?.status === 'mismatch';
 
-    return {
-      ...DEFAULT_JAVIER_ACCESS,
-      allowedModules: targetModules,
-    };
-  } catch (fallbackErr) {
-    console.warn('Notice ensuring Javier in /club_users:', fallbackErr);
-    return await getClubUserAccessByEmail(JAVIER_EMAIL);
+    if (needsModuleSync || needsSupabaseSync) {
+      return await upsertClubUserByAdmin({
+        email: JAVIER_EMAIL,
+        nombre: existing.nombre || 'Javier',
+        role: 'SCOUT_EDITOR',
+        active: existing.active,
+        allowedModules:
+          needsModuleSync && targetModules.length > 0
+            ? targetModules
+            : existing.allowedModules,
+      });
+    }
+
+    return existing;
+  } catch (err) {
+    if (err instanceof ClubUserSyncError && err.user) {
+      return err.user;
+    }
+    throw err;
   }
 }
 

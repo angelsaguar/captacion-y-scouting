@@ -858,4 +858,186 @@ describe("FASE 2 — Backend compartido y endpoints Vercel (/api/admin/users y /
     assert.equal(res.data?.role, "SCOUT_EDITOR");
     assert.deepEqual(res.data?.allowed_modules, fiveModules);
   });
+
+  it("PROBLEMA 1 — sincroniza allowed_modules de Javier en Supabase cuando Firestore ya tiene los 5 módulos y public.users está desincronizado, conservando UUID y firebase_uid", async () => {
+    const repos = createInMemoryRepos();
+    const fiveModules = [
+      "scouting",
+      "campograma",
+      "needs",
+      "gestion-equipo",
+      "estadisticas-rivales",
+    ];
+    const javierUuid = "c359adfd-a10e-479d-978e-a91c1ae90ffe";
+
+    repos.setScoutAccess({
+      email: ALEJANDRO_AUTHORIZED_EMAIL,
+      uid: "uid-alejandro-real",
+      uidLocked: true,
+      active: true,
+      allowedModules: fiveModules,
+    });
+
+    // Ángel intacto
+    await repos.firestoreRepo.upsertClubUser({
+      email: ADMIN_AUTHORIZED_EMAIL,
+      nombre: "Ángel Saguar",
+      role: "ADMIN",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-admin-angel",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    repos.supabaseMap.set(ADMIN_AUTHORIZED_EMAIL, {
+      id: "74f2aee6-084a-468e-bc79-7cde770884fd",
+      nombre: "Ángel Saguar",
+      email: ADMIN_AUTHORIZED_EMAIL,
+      role: "ADMIN",
+      firebase_uid: "uid-admin-angel",
+      active: true,
+      allowed_modules: fiveModules,
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    // Javier YA tiene los 5 módulos en Firestore, pero Supabase public.users tiene allowed_modules = []
+    await repos.firestoreRepo.upsertClubUser({
+      email: JAVIER_AUTHORIZED_EMAIL,
+      nombre: "Javier",
+      role: "SCOUT_EDITOR",
+      active: true,
+      allowedModules: fiveModules,
+      uid: "uid-javier-existente",
+      uidLocked: true,
+      updatedBy: ADMIN_AUTHORIZED_EMAIL,
+    });
+    repos.supabaseMap.set(JAVIER_AUTHORIZED_EMAIL, {
+      id: javierUuid,
+      nombre: "Javier",
+      email: JAVIER_AUTHORIZED_EMAIL,
+      role: "SCOUT_EDITOR",
+      firebase_uid: "uid-javier-existente",
+      active: true,
+      allowed_modules: [],
+      invited_by: ADMIN_AUTHORIZED_EMAIL,
+    });
+
+    // Incluso si cualquier escritura en Firestore fallase con code=7 PERMISSION_DENIED,
+    // GET /api/admin/users y POST /api/admin/users (reintento sin cambios en Firestore)
+    // no necesitan reescribir Firestore y sincronizan Supabase public.users correctamente.
+    const readOnlyFirestoreRepo: FirestoreUsersRepository = {
+      ...repos.firestoreRepo,
+      async upsertClubUser() {
+        const err = new Error("7 PERMISSION_DENIED: Missing or insufficient permissions.") as Error & {
+          code?: number;
+        };
+        err.code = 7;
+        throw err;
+      },
+    };
+
+    const deps: ClubAdminUsersDependencies = {
+      ...buildDeps(repos, {
+        "token-admin": {
+          uid: "uid-admin-angel",
+          aud: EXPECTED_FIREBASE_PROJECT_ID,
+          email: ADMIN_AUTHORIZED_EMAIL,
+          email_verified: true,
+        },
+      }),
+      firestoreRepo: readOnlyFirestoreRepo,
+    };
+
+    const getRes = await handleGetAdminUsers("Bearer token-admin", deps);
+    assert.equal(getRes.statusCode, 200);
+    assert.equal(getRes.body.ok, true);
+
+    const list = getRes.body.users as any[];
+    const javierItem = list.find((u) => u.email === JAVIER_AUTHORIZED_EMAIL);
+    assert.ok(javierItem);
+    assert.equal(javierItem.syncState.status, "synced");
+
+    const sbJavier = repos.supabaseMap.get(JAVIER_AUTHORIZED_EMAIL);
+    assert.equal(sbJavier?.id, javierUuid);
+    assert.equal(sbJavier?.firebase_uid, "uid-javier-existente");
+    assert.equal(sbJavier?.role, "SCOUT_EDITOR");
+    assert.equal(sbJavier?.active, true);
+    assert.deepEqual(sbJavier?.allowed_modules, fiveModules);
+    assert.equal(repos.supabaseMap.size, 2);
+
+    // Si volvemos a simular desincronización solo en Supabase y reintentamos vía POST /api/admin/users:
+    repos.supabaseMap.set(JAVIER_AUTHORIZED_EMAIL, {
+      ...sbJavier!,
+      allowed_modules: [],
+    });
+    const retryRes = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      {
+        email: JAVIER_AUTHORIZED_EMAIL,
+        nombre: "Javier",
+        role: "SCOUT_EDITOR",
+        active: true,
+        allowedModules: fiveModules,
+      },
+      deps
+    );
+    assert.equal(retryRes.statusCode, 200);
+    assert.equal((retryRes.body.syncState as any).status, "synced");
+    assert.deepEqual(repos.supabaseMap.get(JAVIER_AUTHORIZED_EMAIL)?.allowed_modules, fiveModules);
+    assert.equal(repos.supabaseMap.get(JAVIER_AUTHORIZED_EMAIL)?.id, javierUuid);
+
+    // Ángel y Alejandro no fueron modificados
+    assert.equal(
+      repos.supabaseMap.get(ADMIN_AUTHORIZED_EMAIL)?.id,
+      "74f2aee6-084a-468e-bc79-7cde770884fd"
+    );
+    const scoutAfter = await repos.firestoreRepo.getScoutAccess();
+    assert.equal(scoutAfter?.uid, "uid-alejandro-real");
+    assert.deepEqual(scoutAfter?.allowedModules, fiveModules);
+  });
+
+  it("PROBLEMA 2 — diagnóstico explícito en [code=7] PERMISSION_DENIED al habilitar nuevo ayudante sin exponer credenciales ni crear registros parciales", async () => {
+    const repos = createInMemoryRepos();
+    const deps: ClubAdminUsersDependencies = {
+      ...buildDeps(repos, {
+        "token-admin": {
+          uid: "uid-admin-angel",
+          aud: EXPECTED_FIREBASE_PROJECT_ID,
+          email: ADMIN_AUTHORIZED_EMAIL,
+          email_verified: true,
+        },
+      }),
+      firestoreRepo: {
+        ...repos.firestoreRepo,
+        async upsertClubUser() {
+          const err = new Error("7 PERMISSION_DENIED: Missing or insufficient permissions.") as Error & {
+            code?: number;
+          };
+          err.code = 7;
+          throw err;
+        },
+      },
+    };
+
+    const res = await handleUpsertAdminUser(
+      "Bearer token-admin",
+      {
+        email: "nuevo.ayudante@club.es",
+        nombre: "Nuevo Ayudante",
+        role: "SCOUT_EDITOR",
+        active: true,
+        allowedModules: ["scouting", "campograma"],
+      },
+      deps
+    );
+
+    assert.equal(res.statusCode, 503);
+    assert.equal(res.body.ok, false);
+    assert.equal((res.body.syncState as any).status, "firestore_error");
+    assert.equal((res.body.syncState as any).firestoreSynced, false);
+    assert.match(String(res.body.error), /code=7/);
+    assert.match(String(res.body.error), /PERMISSION_DENIED/);
+    assert.match(String(res.body.error), /FIREBASE_SERVICE_ACCOUNT_JSON/);
+    assert.equal(repos.supabaseMap.has("nuevo.ayudante@club.es"), false);
+  });
 });

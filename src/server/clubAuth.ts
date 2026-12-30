@@ -1,4 +1,4 @@
-import { cert, getApps, initializeApp } from "firebase-admin/app";
+import { cert, getApps, initializeApp, type App } from "firebase-admin/app";
 import { getAuth, type DecodedIdToken } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 
@@ -9,6 +9,7 @@ export const JAVIER_AUTHORIZED_EMAIL = "javier.futbol@gmail.com";
 export const FIRESTORE_DATABASE_ID = "ai-studio-remixcaptacionys-b51f65a2-fce1-4849-a665-604b0915604c";
 export const SCOUT_ACCESS_DOCUMENT = "club_access/alejandro_scout";
 export const CLUB_USERS_COLLECTION = "club_users";
+const CLUB_ADMIN_FIREBASE_APP_NAME = "club-admin-server";
 
 const VALID_MODULES = new Set([
   "scouting",
@@ -22,6 +23,15 @@ export interface FirebaseServiceAccountConfig {
   projectId: string;
   clientEmail: string;
   privateKey: string;
+}
+
+export type FirebaseAdminCredentialMode = "service_account" | "adc_fallback";
+
+export interface FirebaseAdminCredentialStatus {
+  mode: FirebaseAdminCredentialMode;
+  hasServiceAccountJson: boolean;
+  projectId: string;
+  databaseId: string;
 }
 
 /**
@@ -58,25 +68,54 @@ export function parseFirebaseServiceAccount(raw: string): FirebaseServiceAccount
   return { projectId, clientEmail, privateKey };
 }
 
-if (getApps().length === 0) {
-  const serviceAccountJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
-  if (serviceAccountJson) {
-    const serviceAccount = parseFirebaseServiceAccount(serviceAccountJson);
-    initializeApp({
-      projectId: EXPECTED_FIREBASE_PROJECT_ID,
-      credential: cert(serviceAccount),
-    });
-  } else {
-    // Local environments may use Application Default Credentials.
-    // Vercel must provide FIREBASE_SERVICE_ACCOUNT_JSON for Firestore access.
-    initializeApp({ projectId: EXPECTED_FIREBASE_PROJECT_ID });
+const rawServiceAccountJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
+const firebaseAdminCredentialMode: FirebaseAdminCredentialMode = rawServiceAccountJson
+  ? "service_account"
+  : "adc_fallback";
+
+function ensureAdminFirebaseApp(): App {
+  const existingApps = getApps();
+  const existingNamed = existingApps.find((app) => app.name === CLUB_ADMIN_FIREBASE_APP_NAME);
+  if (existingNamed) return existingNamed;
+
+  const appOptions = rawServiceAccountJson
+    ? {
+        projectId: EXPECTED_FIREBASE_PROJECT_ID,
+        credential: cert(parseFirebaseServiceAccount(rawServiceAccountJson)),
+      }
+    : {
+        // Local environments may use Application Default Credentials.
+        // Vercel must provide FIREBASE_SERVICE_ACCOUNT_JSON with Firestore IAM permissions.
+        projectId: EXPECTED_FIREBASE_PROJECT_ID,
+      };
+
+  if (existingApps.length === 0) {
+    return initializeApp(appOptions);
   }
+
+  // If another module initialized [DEFAULT] earlier without our service account,
+  // isolate our admin SDK client into a dedicated named app so credentials are never lost.
+  return initializeApp(appOptions, CLUB_ADMIN_FIREBASE_APP_NAME);
 }
 
-const adminDb = getFirestore(undefined, FIRESTORE_DATABASE_ID);
+const adminApp = ensureAdminFirebaseApp();
+const adminDb = getFirestore(adminApp, FIRESTORE_DATABASE_ID);
+
+export function getFirebaseAdminCredentialStatus(): FirebaseAdminCredentialStatus {
+  return {
+    mode: firebaseAdminCredentialMode,
+    hasServiceAccountJson: Boolean(rawServiceAccountJson),
+    projectId: EXPECTED_FIREBASE_PROJECT_ID,
+    databaseId: FIRESTORE_DATABASE_ID,
+  };
+}
 
 export function getAdminFirestoreDb() {
   return adminDb;
+}
+
+export function getAdminAuth() {
+  return getAuth(adminApp);
 }
 
 export interface ServerScoutAccessState {
@@ -295,7 +334,7 @@ export function classifyFirebaseTokenVerificationError(error: unknown): Firebase
 /** Verifies signature, expiry, revocation and disabled-user status. Server-only. */
 export async function verifyClubIdToken(token: string): Promise<DecodedIdToken> {
   try {
-    return await getAuth().verifyIdToken(token, true);
+    return await getAdminAuth().verifyIdToken(token, true);
   } catch (error) {
     const failure = classifyFirebaseTokenVerificationError(error);
     const wrapped = new Error(failure.message) as Error & { statusCode: 401 | 503; code: string };

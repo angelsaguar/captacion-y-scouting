@@ -435,4 +435,75 @@ test('FASE 3 — Protege al Administrador Principal, bloquea gestión por SCOUT_
   assert.match(adminSource, /canManageUsers/);
   assert.equal(adminSource.includes('SUPABASE_SERVICE_ROLE_KEY'), false);
   assert.equal(adminSource.includes('FIREBASE_SERVICE_ACCOUNT_JSON'), false);
+
+  // Verificar que ensureJavierAccessInitializedByAdmin ya no contiene escritura fallback en navegador sobre club_users
+  const clubSyncSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/clubAccessAndSync.ts'),
+    'utf8'
+  );
+  const ensureJavierBody = clubSyncSource.slice(
+    clubSyncSource.indexOf('export async function ensureJavierAccessInitializedByAdmin'),
+    clubSyncSource.indexOf('function normalizeApiClubUserRecord')
+  );
+  assert.equal(ensureJavierBody.includes('setDoc('), false);
+  assert.equal(ensureJavierBody.includes('updateDoc('), false);
+});
+
+test('PROBLEMA 1 y 2 — Alta por formulario usa /api/admin/users y resincroniza Javier con 5 módulos sin duplicados ni permisos para SCOUT_EDITOR', async () => {
+  const harness = createInMemoryBackendHarness();
+  const javierEmail = 'javier.futbol@gmail.com';
+  const javierUuid = 'c359adfd-a10e-479d-978e-a91c1ae90ffe';
+
+  harness.firestoreMap.set(javierEmail, {
+    id: 'javier_futbol_gmail_com',
+    email: javierEmail,
+    nombre: 'Javier',
+    role: 'SCOUT_EDITOR',
+    active: true,
+    allowedModules: [...ALL_CLUB_MODULES],
+    uid: 'fb-uid-javier',
+    uidLocked: true,
+    updatedBy: ADMIN_EMAIL,
+  });
+  harness.supabaseMap.set(javierEmail, {
+    id: javierUuid,
+    nombre: 'Javier',
+    email: javierEmail,
+    role: 'SCOUT_EDITOR',
+    firebase_uid: 'fb-uid-javier',
+    active: true,
+    allowed_modules: [],
+    invited_by: ADMIN_EMAIL,
+  });
+
+  const listAfterSync = await listClubUsersWithSyncStatusByAdmin();
+  const javierSynced = listAfterSync.users.find((u) => u.email === javierEmail);
+  assert.ok(javierSynced);
+  assert.equal(javierSynced.syncState?.status, 'synced');
+  assert.deepEqual(harness.supabaseMap.get(javierEmail)?.allowed_modules, [...ALL_CLUB_MODULES]);
+  assert.equal(harness.supabaseMap.get(javierEmail)?.id, javierUuid);
+
+  // Alta desde formulario «Habilitar nuevo ayudante o administrador por correo electrónico»
+  const added = await upsertClubUserByAdmin({
+    email: 'segundo.ayudante@club.es',
+    nombre: 'Segundo Ayudante',
+    role: 'SCOUT_EDITOR',
+    active: true,
+    allowedModules: ['scouting', 'campograma'],
+  });
+  assert.equal(added.syncState?.status, 'synced');
+  assert.equal(harness.firestoreMap.get('segundo.ayudante@club.es')?.role, 'SCOUT_EDITOR');
+  assert.equal(harness.supabaseMap.get('segundo.ayudante@club.es')?.role, 'SCOUT_EDITOR');
+
+  // Un SCOUT_EDITOR no puede habilitar usuarios desde /api/admin/users
+  harness.setActor('SCOUT_EDITOR', javierEmail);
+  await assert.rejects(
+    () =>
+      upsertClubUserByAdmin({
+        email: 'tercero@club.es',
+        role: 'SCOUT_EDITOR',
+        active: true,
+      }),
+    (err: unknown) => err instanceof ClubUserSyncError && err.statusCode === 403
+  );
 });

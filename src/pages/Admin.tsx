@@ -276,7 +276,14 @@ export default function Admin() {
         const initializedCfg = await ensureAlejandroAccessInitializedByAdmin();
         setScoutConfig(initializedCfg);
 
-        await ensureJavierAccessInitializedByAdmin(initializedCfg.allowedModules);
+        try {
+          await ensureJavierAccessInitializedByAdmin(initializedCfg.allowedModules);
+        } catch (javierInitErr: any) {
+          console.warn('Notice synchronizing Javier during initial load:', javierInitErr);
+          if (javierInitErr?.message) {
+            setClubUsersError(javierInitErr.message);
+          }
+        }
 
         let listRes = await refreshClubUsers();
         let javierRow = listRes?.users.find((u) => isStrictJavierEmail(u.email));
@@ -288,15 +295,22 @@ export default function Admin() {
             initializedCfg.allowedModules.length > 0);
 
         if (javierNeedsProvisionOrModules) {
-          await upsertClubUserByAdmin({
-            email: JAVIER_EMAIL,
-            nombre: javierRow?.nombre || 'Javier',
-            role: 'SCOUT_EDITOR',
-            active: javierRow?.active ?? true,
-            allowedModules: [...initializedCfg.allowedModules],
-          }).catch(() => undefined);
-          listRes = await refreshClubUsers();
-          javierRow = listRes?.users.find((u) => isStrictJavierEmail(u.email));
+          try {
+            await upsertClubUserByAdmin({
+              email: JAVIER_EMAIL,
+              nombre: javierRow?.nombre || 'Javier',
+              role: 'SCOUT_EDITOR',
+              active: javierRow?.active ?? true,
+              allowedModules: [...initializedCfg.allowedModules],
+            });
+            listRes = await refreshClubUsers();
+            javierRow = listRes?.users.find((u) => isStrictJavierEmail(u.email));
+          } catch (javierProvisionErr: any) {
+            console.warn('Notice provisioning Javier modules:', javierProvisionErr);
+            if (javierProvisionErr?.message) {
+              setClubUsersError(javierProvisionErr.message);
+            }
+          }
         }
 
         if (
@@ -307,9 +321,15 @@ export default function Admin() {
           !listRes.supabaseMissingServiceKey &&
           !listRes.supabaseError
         ) {
-          await retryClubUserSyncByAdmin(javierRow)
-            .then(() => refreshClubUsers())
-            .catch(() => undefined);
+          try {
+            await retryClubUserSyncByAdmin(javierRow);
+            await refreshClubUsers();
+          } catch (retryErr: any) {
+            console.warn('Notice retrying Javier Supabase sync:', retryErr);
+            if (retryErr?.message) {
+              setClubUsersError(retryErr.message);
+            }
+          }
         }
       } catch (err) {
         console.error('Failed to load initial admin data:', err);
@@ -1436,13 +1456,13 @@ export default function Admin() {
             <div className="text-xs font-bold uppercase tracking-wider text-slate-300">
               Habilitar Nuevo Ayudante o Administrador por Correo Electrónico
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1.1fr)_minmax(0,1.35fr)_auto] gap-3 items-center">
               <Input
                 type="email"
                 placeholder="Correo electrónico autorizado..."
                 value={inviteEmail}
                 onChange={(e) => setInviteEmail(e.target.value)}
-                className="bg-slate-900 border-slate-700 text-white text-sm"
+                className="min-w-0 w-full bg-slate-900 border-slate-700 text-white text-sm h-10"
                 id="assistant-email-input"
               />
               <Input
@@ -1450,28 +1470,26 @@ export default function Admin() {
                 placeholder="Nombre completo (opcional)..."
                 value={inviteNombre}
                 onChange={(e) => setInviteNombre(e.target.value)}
-                className="bg-slate-900 border-slate-700 text-white text-sm"
+                className="min-w-0 w-full bg-slate-900 border-slate-700 text-white text-sm h-10"
                 id="assistant-name-input"
               />
-              <div className="flex gap-2">
-                <select
-                  value={inviteRole}
-                  onChange={(e) => setInviteRole(e.target.value as ClubUserRole)}
-                  className="flex-1 rounded-md bg-slate-900 border border-slate-700 text-white text-sm px-3 h-10"
-                  id="assistant-role-select"
-                >
-                  <option value="SCOUT_EDITOR">SCOUT_EDITOR (Ayudante sin borrado)</option>
-                  <option value="ADMIN">ADMIN (Control total)</option>
-                </select>
-                <Button
-                  type="submit"
-                  disabled={savingClubUser}
-                  className="bg-cyan-600 hover:bg-cyan-500 text-white font-bold shrink-0"
-                  id="register-assistant-btn"
-                >
-                  <Plus className="w-4 h-4 mr-1.5" /> Habilitar
-                </Button>
-              </div>
+              <select
+                value={inviteRole}
+                onChange={(e) => setInviteRole(e.target.value as ClubUserRole)}
+                className="min-w-0 w-full rounded-md bg-slate-900 border border-slate-700 text-white text-sm px-3 h-10"
+                id="assistant-role-select"
+              >
+                <option value="SCOUT_EDITOR">SCOUT_EDITOR (Ayudante sin borrado)</option>
+                <option value="ADMIN">ADMIN (Control total)</option>
+              </select>
+              <Button
+                type="submit"
+                disabled={savingClubUser}
+                className="w-full lg:w-auto h-10 px-4 bg-cyan-600 hover:bg-cyan-500 text-white font-bold whitespace-nowrap shrink-0"
+                id="register-assistant-btn"
+              >
+                <Plus className="w-4 h-4 mr-1.5" /> Habilitar
+              </Button>
             </div>
 
             {inviteRole === 'SCOUT_EDITOR' && (
