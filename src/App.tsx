@@ -15,6 +15,7 @@ import {
   clearClubSyncHashCache,
   isRouteAllowedForUser,
   isStrictAdminEmail,
+  subscribeToClubSyncUpdates,
   subscribeToClubUserAccess,
   syncAllClubDataWithFirestore,
   syncAuthenticatedClubSession,
@@ -197,6 +198,25 @@ export default function App() {
     };
   }, [user?.id]);
 
+  // Pull latest club data when returning to tab/PWA (iPad/mobile continuity)
+  useEffect(() => {
+    if (!user || (!isAdminUser(user) && !isScoutEditorUser(user))) return;
+    let lastFocusPullAt = 0;
+    const handleDataFocusSync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusPullAt < 20_000) return;
+      lastFocusPullAt = now;
+      syncAllClubDataWithFirestore({ direction: 'pull' }).catch(() => {});
+    };
+    window.addEventListener('focus', handleDataFocusSync);
+    document.addEventListener('visibilitychange', handleDataFocusSync);
+    return () => {
+      window.removeEventListener('focus', handleDataFocusSync);
+      document.removeEventListener('visibilitychange', handleDataFocusSync);
+    };
+  }, [user?.id, user?.role, (user?.allowedModules || []).join(',')]);
+
   // PII Protection & Cross-Device Sync: Only load player rosters and sync after verified login
   useEffect(() => {
     if (loading) return;
@@ -209,6 +229,7 @@ export default function App() {
     if (!isAdminUser(user) && !isScoutEditorUser(user)) return;
 
     let cancelled = false;
+    let unsubscribeClubSync = () => {};
     migrateAllStoredMatches();
 
     Promise.all([
@@ -224,11 +245,20 @@ export default function App() {
     ])
       .then(() => {
         if (cancelled) return;
-        syncJugadorasToDatabaseAndLocalStorage();
+        // Pull authoritative cloud rosters & tombstones BEFORE running initial fallback seeds
         return syncAllClubDataWithFirestore({ direction: 'bidirectional' });
       })
       .then(() => {
         if (cancelled) return;
+        return syncJugadorasToDatabaseAndLocalStorage();
+      })
+      .then(() => {
+        if (cancelled) return;
+        unsubscribeClubSync = subscribeToClubSyncUpdates({
+          email: user.email,
+          role: user.role,
+          allowedModules: (user.allowedModules || []) as ClubModuleId[],
+        });
         importRayoVallecanoBActasToSeniorFemenino({ skipCloudPush: false }).catch((err) => {
           console.warn('Automatic RFFM Rayo B roster import notice:', err);
         });
@@ -246,6 +276,7 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      unsubscribeClubSync();
     };
   }, [loading, user?.id, user?.email, user?.role, (user?.allowedModules || []).join(',')]);
 

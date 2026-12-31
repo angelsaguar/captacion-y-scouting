@@ -85,7 +85,16 @@ import MatchStatsModal from '@/components/partidos/MatchStatsModal';
 import MatchdayPosterModal from '@/components/partidos/MatchdayPosterModal';
 import GroupStandingsModal from '@/components/partidos/GroupStandingsModal';
 import MatchPostFeedbackModal, { MatchPostFeedback } from '@/components/partidos/MatchPostFeedbackModal';
-import { cleanPhotoUrl, isPlayerMatch, normalizePlayerNameKey } from '@/lib/utils';
+import { cleanPhotoUrl, normalizePlayerNameKey } from '@/lib/utils';
+import {
+  getPlayerUpdatedAtMs,
+  getTeamRosterCloudMeta,
+  getTeamRosterDeletedTombstones,
+  hasExplicitConflictingTeam,
+  isDemoOrCorruptedRosterPlayer,
+  isPlayerMarkedDeleted,
+  isStrictScopedPlayerMatch,
+} from '@/lib/rosterSync';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import RivalBadge from '@/components/partidos/RivalBadge';
 import RivalCrestsManagerModal from '@/components/partidos/RivalCrestsManagerModal';
@@ -361,15 +370,15 @@ export default function Partidos() {
       const scList = getScoutingLocalPlayers();
       setPlayers(prev =>
         prev.map(p => {
-          const scPlayer = scList.find(
-            sp =>
-              isPlayerMatch(sp, p) ||
-              normalizePlayerNameKey(sp.nombre, sp.apellidos) === normalizePlayerNameKey(p.nombre, p.apellidos)
-          );
+          const scPlayer = scList.find(sp => isStrictScopedPlayerMatch(sp, p, selectedTeam));
           if (!scPlayer) return p;
+          const scFoto = cleanPhotoUrl(scPlayer.foto_url);
+          const pFoto = cleanPhotoUrl(p.foto_url);
+          const scTs = getPlayerUpdatedAtMs(scPlayer, 0);
+          const pTs = getPlayerUpdatedAtMs(p, 0);
           return {
             ...p,
-            foto_url: scPlayer.foto_url ? cleanPhotoUrl(scPlayer.foto_url) : cleanPhotoUrl(p.foto_url),
+            foto_url: scFoto && (!pFoto || scTs > pTs) ? scFoto : pFoto,
             dorsal: p.dorsal || scPlayer.dorsal || '',
             apodo: scPlayer.apodo !== undefined ? scPlayer.apodo : p.apodo,
             posicion: p.posicion && p.posicion !== 'Jugadora' ? p.posicion : (scPlayer.posicion || p.posicion),
@@ -586,11 +595,10 @@ export default function Partidos() {
         const statsList: MatchPlayerStat[] = m.estadisticas?.jugadoras_stats || [];
         const convList: string[] = m.convocatoria || m.estadisticas?.convocatoria || [];
 
-        const pStat = statsList.find(s => 
-          s.playerId === p.id || 
-          (s as any).id === p.id || 
-          isPlayerMatch(s, p) || 
-          normalizePlayerNameKey(s.nombre, s.apellidos) === normalizePlayerNameKey(p.nombre, p.apellidos)
+        const pStat = statsList.find(s =>
+          s.playerId === p.id ||
+          (s as any).id === p.id ||
+          isStrictScopedPlayerMatch(s, p, selectedTeam)
         );
 
         const isConvocado = convList.includes(p.id) || !!pStat;
@@ -1056,69 +1064,48 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
       const rosterKey = `team_roster_${teamName}`;
       const savedRoster = localStorage.getItem(rosterKey);
       const localList: any[] = savedRoster ? JSON.parse(savedRoster) : [];
-      
       const scList = getScoutingLocalPlayers();
+      const isSeniorFem = teamName === 'SENIOR FEMENINO';
 
       const updated = currentPlayers.map(p => {
         let bestFoto = cleanPhotoUrl(p.foto_url);
-        
+        const matchedLocal = localList.find(lp => isStrictScopedPlayerMatch(lp, p, teamName));
+        const matchedSc = scList.length > 0 ? scList.find(sp => isStrictScopedPlayerMatch(sp, p, teamName)) : undefined;
+        const matchedOj = isSeniorFem ? JUGADORAS_ADJUNTAS.find(oj => isStrictScopedPlayerMatch(oj, p, teamName)) : undefined;
+
         // 1. Check localList (Plantilla)
-        if (!bestFoto) {
-          const matchedLocal = localList.find(lp => isPlayerMatch(lp, p));
-          if (matchedLocal?.foto_url) {
-            bestFoto = cleanPhotoUrl(matchedLocal.foto_url);
-          }
+        if (!bestFoto && matchedLocal?.foto_url) {
+          bestFoto = cleanPhotoUrl(matchedLocal.foto_url);
         }
 
         // 2. Check scouting_local_players
-        if (!bestFoto && scList.length > 0) {
-          const matchedSc = scList.find(sp => isPlayerMatch(sp, p));
-          if (matchedSc?.foto_url) {
-            bestFoto = cleanPhotoUrl(matchedSc.foto_url);
-          }
+        if (!bestFoto && matchedSc?.foto_url) {
+          bestFoto = cleanPhotoUrl(matchedSc.foto_url);
         }
 
-        // 3. Check JUGADORAS_ADJUNTAS
-        if (!bestFoto) {
-          const matchedOj = JUGADORAS_ADJUNTAS.find(oj => isPlayerMatch(oj, p));
-          if (matchedOj?.foto_url) {
-            bestFoto = cleanPhotoUrl(matchedOj.foto_url);
-          }
+        // 3. Check JUGADORAS_ADJUNTAS (ONLY for SENIOR FEMENINO)
+        if (!bestFoto && matchedOj?.foto_url) {
+          bestFoto = cleanPhotoUrl(matchedOj.foto_url);
         }
 
         let bestApodo = (p.apodo || '').trim();
-        if (!bestApodo) {
-          const matchedLocal = localList.find(lp => isPlayerMatch(lp, p));
-          if (matchedLocal?.apodo) bestApodo = matchedLocal.apodo.trim();
-        }
-        if (!bestApodo && scList.length > 0) {
-          const matchedSc = scList.find(sp => isPlayerMatch(sp, p));
-          if (matchedSc?.apodo) bestApodo = matchedSc.apodo.trim();
-        }
+        if (!bestApodo && matchedLocal?.apodo) bestApodo = matchedLocal.apodo.trim();
+        if (!bestApodo && matchedSc?.apodo) bestApodo = matchedSc.apodo.trim();
 
         let bestPosicion = (p.posicion || '').trim();
-        if (!bestPosicion || bestPosicion === 'Campo' || bestPosicion === 'Jugadora') {
-          const matchedLocal = localList.find(lp => isPlayerMatch(lp, p));
-          if (matchedLocal?.posicion && matchedLocal.posicion !== 'Campo') bestPosicion = matchedLocal.posicion;
+        if ((!bestPosicion || bestPosicion === 'Campo' || bestPosicion === 'Jugadora') && matchedLocal?.posicion && matchedLocal.posicion !== 'Campo') {
+          bestPosicion = matchedLocal.posicion;
         }
-        if (!bestPosicion || bestPosicion === 'Campo' || bestPosicion === 'Jugadora') {
-          const matchedSc = scList.find(sp => isPlayerMatch(sp, p));
-          if (matchedSc?.posicion && matchedSc.posicion !== 'Campo') bestPosicion = matchedSc.posicion;
+        if ((!bestPosicion || bestPosicion === 'Campo' || bestPosicion === 'Jugadora') && matchedSc?.posicion && matchedSc.posicion !== 'Campo') {
+          bestPosicion = matchedSc.posicion;
         }
-        if (!bestPosicion || bestPosicion === 'Campo' || bestPosicion === 'Jugadora') {
-          const matchedOj = JUGADORAS_ADJUNTAS.find(oj => isPlayerMatch(oj, p));
-          if (matchedOj?.posicion) bestPosicion = matchedOj.posicion;
+        if ((!bestPosicion || bestPosicion === 'Campo' || bestPosicion === 'Jugadora') && matchedOj?.posicion) {
+          bestPosicion = matchedOj.posicion;
         }
 
         let bestDorsal = (p.dorsal || '').trim();
-        if (!bestDorsal) {
-          const matchedLocal = localList.find(lp => isPlayerMatch(lp, p));
-          if (matchedLocal?.dorsal) bestDorsal = matchedLocal.dorsal;
-        }
-        if (!bestDorsal) {
-          const matchedOj = JUGADORAS_ADJUNTAS.find(oj => isPlayerMatch(oj, p));
-          if (matchedOj?.dorsal) bestDorsal = matchedOj.dorsal;
-        }
+        if (!bestDorsal && matchedLocal?.dorsal) bestDorsal = matchedLocal.dorsal;
+        if (!bestDorsal && matchedOj?.dorsal) bestDorsal = matchedOj.dorsal;
 
         return {
           ...p,
@@ -1129,10 +1116,16 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         };
       });
 
-      // Deduplicate
+      // Deduplicate safely (codjugador first, then full name, else id)
       const seen = new Set<string>();
       return updated.filter(p => {
-        const k = normalizePlayerNameKey(p.nombre, p.apellidos);
+        const cleanA = (p.apellidos || '').trim();
+        const cod = String(p.codjugador || '').trim();
+        const k = cod
+          ? `cod:${cod}`
+          : cleanA
+            ? `name:${normalizePlayerNameKey(p.nombre, cleanA)}`
+            : `id:${String(p.id || normalizePlayerNameKey(p.nombre, ''))}`;
         if (!k || seen.has(k)) return false;
         seen.add(k);
         return true;
@@ -1436,62 +1429,55 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         } catch {}
       }
 
-      const deletedKey = `team_deleted_players_${activeTeam}`;
-      const deletedSaved = localStorage.getItem(deletedKey);
-      const deletedPlayers: { id?: string; fullName: string }[] = deletedSaved ? JSON.parse(deletedSaved) : [];
+      const deletedPlayers = getTeamRosterDeletedTombstones(activeTeam);
+      const cloudMeta = getTeamRosterCloudMeta(activeTeam);
+      const hasCloudAuthority = Boolean(cloudMeta?.authoritative);
 
-      const isDeletedPlayer = (id: string, nombre: string, apellidos: string = '') => {
-        const normKey = normalizePlayerNameKey(nombre, apellidos);
-        const simpleFullName = `${(nombre || '').trim()} ${(apellidos || '').trim()}`.toLowerCase();
-        return deletedPlayers.some(
-          dp => (dp.id && dp.id === id) || dp.fullName === normKey || dp.fullName === simpleFullName
-        );
-      };
-
-      const officialTeamPlayers = activeTeam === 'SENIOR FEMENINO' ? JUGADORAS_ADJUNTAS.map(j => ({
+      const officialTeamPlayers = activeTeam === 'SENIOR FEMENINO' && !hasCloudAuthority ? JUGADORAS_ADJUNTAS.map(j => ({
         id: j.id,
         nombre: j.nombre,
         apellidos: j.apellidos,
         dorsal: j.dorsal,
         posicion: j.posicion,
-        foto_url: cleanPhotoUrl(j.foto_url)
+        foto_url: cleanPhotoUrl(j.foto_url),
+        equipo_asignado: activeTeam,
       })) : [];
 
       let currentRoster: any[] = Array.isArray(localList) ? [...localList] : [];
 
-      // Filter out deleted players, demo entries and invalid empty names
+      // Filter out foreign-team leaks, deleted players, demo entries and invalid empty names
       currentRoster = currentRoster.filter(p => {
-        const cleanN = (p.nombre || '').trim();
-        const cleanA = (p.apellidos || '').trim();
-        if (!cleanN) return false;
-        if (cleanN.toUpperCase() === 'JUGADORA' && (!cleanA || cleanA.toUpperCase() === 'JUGADORA')) return false;
-        const isDemo = activeTeam === 'SENIOR FEMENINO' && (cleanN === 'Carlos' || cleanN === 'Marcos' || (cleanN === 'Marina' && cleanA === 'Sierra Garcia'));
-        if (isDemo) return false;
-        return !isDeletedPlayer(p.id, cleanN, cleanA);
+        if (hasExplicitConflictingTeam(p, activeTeam)) return false;
+        if (isDemoOrCorruptedRosterPlayer(p, activeTeam)) return false;
+        return !isPlayerMarkedDeleted(p, deletedPlayers);
       });
 
-      // Merge official players for Senior Femenino if missing
+      // Merge official players for Senior Femenino only before cloud snapshot establishes authority
       officialTeamPlayers.forEach(oj => {
-        if (!isDeletedPlayer(oj.id, oj.nombre, oj.apellidos)) {
-          const exists = currentRoster.some(p => isPlayerMatch(p, oj) || normalizePlayerNameKey(p.nombre, p.apellidos) === normalizePlayerNameKey(oj.nombre, oj.apellidos));
+        if (!isPlayerMarkedDeleted(oj, deletedPlayers)) {
+          const exists = currentRoster.some(p => isStrictScopedPlayerMatch(p, oj, activeTeam));
           if (!exists) {
             currentRoster.push(oj);
           }
         }
       });
 
-      // Sync photos and details from IndexedDB-backed local scouting players
+      // Sync photos and details from IndexedDB-backed local scouting players strictly scoped to activeTeam
       try {
         await ensureScoutingPlayersHydrated().catch(() => []);
         if (cancelled) return;
         const scList = getScoutingLocalPlayers();
         if (Array.isArray(scList) && scList.length > 0) {
           currentRoster = currentRoster.map(p => {
-            const scPlayer = scList.find(sp => isPlayerMatch(sp, p) || normalizePlayerNameKey(sp.nombre, sp.apellidos) === normalizePlayerNameKey(p.nombre, p.apellidos));
+            const scPlayer = scList.find(sp => isStrictScopedPlayerMatch(sp, p, activeTeam));
             if (scPlayer) {
+              const scFoto = cleanPhotoUrl(scPlayer.foto_url);
+              const pFoto = cleanPhotoUrl(p.foto_url);
+              const scTs = getPlayerUpdatedAtMs(scPlayer, 0);
+              const pTs = getPlayerUpdatedAtMs(p, 0);
               return {
                 ...p,
-                foto_url: scPlayer.foto_url ? cleanPhotoUrl(scPlayer.foto_url) : cleanPhotoUrl(p.foto_url),
+                foto_url: scFoto && (!pFoto || scTs > pTs) ? scFoto : pFoto,
                 dorsal: p.dorsal || scPlayer.dorsal || '',
                 posicion: p.posicion && p.posicion !== 'Jugadora' ? p.posicion : (scPlayer.posicion || p.posicion)
               };
@@ -1503,7 +1489,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
 
       if (cancelled) return;
 
-      // Deduplicate strictly by normalizePlayerNameKey
+      // Deduplicate safely (codjugador first, then full name, else id)
       const cleanDeduplicatedRoster: any[] = [];
       const seenKeys = new Set<string>();
 
@@ -1513,14 +1499,20 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
         if (!cleanNombre) return;
         if (cleanNombre.toUpperCase() === 'JUGADORA' && (!cleanApellidos || cleanApellidos.toUpperCase() === 'JUGADORA')) return;
 
-        const keyStr = normalizePlayerNameKey(cleanNombre, cleanApellidos);
-        if (!seenKeys.has(keyStr) && !isDeletedPlayer(p.id, cleanNombre, cleanApellidos)) {
+        const cod = String(p.codjugador || '').trim();
+        const keyStr = cod
+          ? `cod:${cod}`
+          : cleanApellidos
+            ? `name:${normalizePlayerNameKey(cleanNombre, cleanApellidos)}`
+            : `id:${String(p.id || normalizePlayerNameKey(cleanNombre, ''))}`;
+        if (!seenKeys.has(keyStr) && !isPlayerMarkedDeleted(p, deletedPlayers)) {
           seenKeys.add(keyStr);
           cleanDeduplicatedRoster.push({
             ...p,
             nombre: cleanNombre,
             apellidos: cleanApellidos,
-            foto_url: cleanPhotoUrl(p.foto_url)
+            foto_url: cleanPhotoUrl(p.foto_url),
+            equipo_asignado: p.equipo_asignado || activeTeam,
           });
         }
       });
@@ -4063,6 +4055,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                                       {player.foto_url ? (
                                         <div className="relative w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden border-2 border-slate-300/50 shadow-xl bg-slate-950 flex items-center justify-center shrink-0">
                                           <img 
+                                            key={`${player.id}:${player.foto_url}`}
                                             src={player.foto_url} 
                                             alt={(player.apodo && player.apodo.trim()) ? player.apodo.trim() : player.nombre}
                                             className="w-full h-full object-cover object-top"
@@ -4269,6 +4262,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                                     <div className="w-12 h-14 rounded-lg overflow-hidden border border-slate-300 bg-slate-200 shrink-0 flex items-center justify-center relative">
                                       {player.foto_url ? (
                                         <img
+                                          key={`${player.id}:${player.foto_url}`}
                                           src={player.foto_url}
                                           alt={player.nombre}
                                           className="w-full h-full object-cover object-top"
@@ -4523,6 +4517,7 @@ ${citObs || '• Acudir con puntualidad.\n• Confirmar asistencia en el grupo.'
                                 <div className="relative w-9 h-9 rounded-xl overflow-hidden border border-slate-700 bg-slate-800 shrink-0 flex items-center justify-center mt-0.5">
                                   {p.foto_url ? (
                                     <img 
+                                      key={`${p.id}:${p.foto_url}`}
                                       src={p.foto_url} 
                                       alt={(p.apodo && p.apodo.trim()) ? p.apodo.trim() : p.nombre} 
                                       className="w-full h-full object-cover object-top" 

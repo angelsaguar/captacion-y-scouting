@@ -33,6 +33,8 @@ import {
   ADMIN_EMAIL,
   clearClubSyncHashCache,
   computeSyncContentHash,
+  getClubSyncSafetyStateForTests,
+  measureUtf8ByteLength,
   mergeCompetitionConfigsMap,
   prepareCompetitionConfigsCloudPayload,
   resetClubSyncRuntimeStateForTests,
@@ -567,3 +569,181 @@ test('upsertClubSyncDoc skips identical re-uploads even when called directly out
   assert.equal(w2, false);
   assert.equal(tracker.writes.length, 1);
 });
+
+test('Pull failure blocks all subsequent pushes and never marks unconfirmed rosters authoritative', async () => {
+  const writes: Array<{ docId: string; record: Record<string, any> }> = [];
+  let shouldFailFetch = true;
+
+  localStorage.setItem(
+    'team_roster_INFANTIL B',
+    JSON.stringify([{ id: 'infb-stale', nombre: 'Viejo', apellidos: 'Local', dorsal: '1' }])
+  );
+
+  setClubSyncDriverForTests({
+    getCurrentUser: () => ({
+      uid: 'admin-uid-1',
+      email: ADMIN_EMAIL,
+      emailVerified: true,
+      getIdToken: async () => 'test-firebase-token',
+    }),
+    fetchClubSyncDocs: async () => {
+      if (shouldFailFetch) {
+        throw new Error('Firestore network timeout');
+      }
+      return [];
+    },
+    writeClubSyncDoc: async (docId, record) => {
+      writes.push({ docId, record });
+    },
+    fetchTeamMatchesFromFirestore: async () => [],
+    upsertTeamMatchesToFirestore: async () => {},
+    fetchMatchPlansFromFirestore: async () => [],
+    upsertMatchPlansToFirestore: async () => {},
+    fetchSupabaseTable: async () => [],
+  });
+
+  const failedPull = await syncAllClubDataWithFirestore({ direction: 'bidirectional' });
+  assert.equal(failedPull.pullFailed, true);
+  assert.equal(failedPull.pushed, 0);
+  assert.equal(writes.length, 0);
+  assert.equal(getClubSyncSafetyStateForTests().pullFailed, true);
+  assert.equal(getClubSyncSafetyStateForTests().pullVerified, false);
+
+  // Subsequent push while fetch still fails must also be blocked (0 writes)
+  const blockedPush = await syncAllClubDataWithFirestore({
+    direction: 'push',
+    scopes: ['rosters'],
+    teams: ['INFANTIL B'],
+  });
+  assert.equal(blockedPush.pullFailed, true);
+  assert.equal(blockedPush.pushed, 0);
+  assert.equal(writes.length, 0);
+
+  // Recover network: verify pull succeeds first and now push is allowed & sets authoritative
+  shouldFailFetch = false;
+  const recoveredPush = await syncAllClubDataWithFirestore({
+    direction: 'push',
+    scopes: ['rosters'],
+    teams: ['INFANTIL B'],
+  });
+  assert.equal(Boolean(recoveredPush.pullFailed), false);
+  assert.equal(recoveredPush.pushed, 1);
+  assert.equal(writes[0].docId, 'roster_infantil_b');
+  assert.equal(writes[0].record.payload.authoritative, true);
+});
+
+test('Large roster (>1MB UTF-8) with base64 photos & tombstones shards cleanly without stripping photos and reassembles on iPad', async () => {
+  const tracker = createInMemoryFirestoreDriver();
+
+  // ~44 KB valid JPEG-like base64 string per player -> 26 players > 1.1 MB UTF-8 total
+  const base64Payload = 'A'.repeat(44_000);
+  const bigRoster = Array.from({ length: 26 }, (_, i) => ({
+    id: `infb-photo-${i + 1}`,
+    codjugador: `COD-${i + 1}`,
+    nombre: `Jugador${i + 1}`,
+    apellidos: `Apellido${i + 1}`,
+    dorsal: String(i + 1),
+    posicion: 'Mediocentro',
+    equipo_asignado: 'INFANTIL B',
+    foto_url: `data:image/jpeg;base64,${base64Payload}${String(i).padStart(2, '0')}`,
+    _updatedAtMs: 7_000_000,
+  }));
+
+  localStorage.setItem('team_roster_INFANTIL B', JSON.stringify(bigRoster));
+  localStorage.setItem(
+    'team_deleted_players_INFANTIL B',
+    JSON.stringify([{ id: 'removed-1', fullName: 'baja anterior', deletedAtMs: 6_500_000 }])
+  );
+
+  const pushRes = await syncAllClubDataWithFirestore({
+    direction: 'push',
+    scopes: ['rosters'],
+    teams: ['INFANTIL B'],
+  });
+
+  assert.equal(pushRes.pushed, 1, `Expected 1 logical sharded roster sync, got ${pushRes.pushed}`);
+  const shardWrites = tracker.writes.filter((w) => w.docId.startsWith('roster_infantil_b'));
+  assert.ok(shardWrites.length >= 2, `Expected >= 2 shard docs written, got ${shardWrites.length}`);
+  assert.ok(shardWrites.some((w) => w.docId === 'roster_infantil_b'));
+  assert.ok(shardWrites.some((w) => w.docId === 'roster_infantil_b_part_1'));
+
+  for (const w of shardWrites) {
+    const utf8Bytes = measureUtf8ByteLength(w.record);
+    assert.ok(utf8Bytes < 920_000, `Shard ${w.docId} exceeded safe Firestore limit: ${utf8Bytes} bytes`);
+  }
+
+  // Repeat push executes 0 redundant writes
+  const countBefore = tracker.writes.length;
+  const repeatRes = await syncAllClubDataWithFirestore({
+    direction: 'push',
+    scopes: ['rosters'],
+    teams: ['INFANTIL B'],
+  });
+  assert.equal(repeatRes.pushed, 0);
+  assert.equal(tracker.writes.length, countBefore);
+
+  // Fresh iPad pulls shards and reconstructs all 26 players with intact base64 photos
+  const cloudSnapshot = new Map(tracker.cloudDocs.entries());
+  memoryStore.clear();
+  resetClubSyncRuntimeStateForTests();
+  createInMemoryFirestoreDriver(Object.fromEntries(cloudSnapshot.entries()));
+
+  await syncAllClubDataWithFirestore({
+    direction: 'pull',
+    scopes: ['rosters'],
+    teams: ['INFANTIL B'],
+  });
+
+  const restoredRoster = JSON.parse(localStorage.getItem('team_roster_INFANTIL B') || '[]');
+  assert.equal(restoredRoster.length, 26);
+  for (let i = 0; i < 26; i++) {
+    assert.equal(
+      restoredRoster[i].foto_url,
+      bigRoster[i].foto_url,
+      `Player ${i + 1} must retain full untouched base64 photo after shard reassembly`
+    );
+  }
+});
+
+test('SCOUT_EDITOR fetchClubSyncDocs receives strictly filtered allowedModules matching Firestore security rules', async () => {
+  const seenFilters: Array<{ isAdmin: boolean; allowedModules: string[] }> = [];
+  const restrictedRecord = {
+    id: 'scout_restricted',
+    docId: 'scout_restricted',
+    email: 'scout.limited@club.com',
+    nombre: 'Scout Limitado',
+    role: 'SCOUT_EDITOR' as const,
+    active: true,
+    uidLocked: true,
+    uid: 'uid-restricted',
+    allowedModules: ['gestion-equipo'] as any,
+    updatedBy: ADMIN_EMAIL,
+  };
+
+  setClubSyncDriverForTests({
+    getCurrentUser: () => ({
+      uid: 'uid-restricted',
+      email: 'scout.limited@club.com',
+      emailVerified: true,
+      getIdToken: async () => 'token',
+    }),
+    getClubUserAccessByEmail: async () => restrictedRecord,
+    bindAndVerifyClubUser: async () => restrictedRecord,
+    fetchClubSyncDocs: async (filter) => {
+      if (filter) seenFilters.push(filter);
+      return [];
+    },
+    writeClubSyncDoc: async () => {},
+    fetchTeamMatchesFromFirestore: async () => [],
+    upsertTeamMatchesToFirestore: async () => {},
+    fetchMatchPlansFromFirestore: async () => [],
+    upsertMatchPlansToFirestore: async () => {},
+    fetchSupabaseTable: async () => [],
+  });
+
+  await syncAllClubDataWithFirestore({ direction: 'pull' });
+  assert.equal(seenFilters.length, 1);
+  assert.equal(seenFilters[0].isAdmin, false);
+  assert.deepEqual(seenFilters[0].allowedModules, ['gestion-equipo']);
+});
+

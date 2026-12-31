@@ -53,7 +53,8 @@ import { es } from 'date-fns/locale';
 import { toast } from 'sonner';
 import { jsPDF } from 'jspdf';
 import * as XLSX from 'xlsx';
-import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
+import { cn, normalizePlayerNameKey, cleanPhotoUrl } from '@/lib/utils';
+import { isStrictScopedPlayerMatch, isTeamRosterStorageKey } from '@/lib/rosterSync';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { useAuthStore } from '@/store/useAuthStore';
 import { isAdminUser } from '@/lib/permissions';
@@ -145,28 +146,28 @@ export default function PlayerDetail() {
         console.warn('DB status update failover:', e);
       }
 
-      // Sync to team roster if applicable
-      const team = updatedObj.equipo_asignado || 'SENIOR FEMENINO';
-      const rosterKey = `team_roster_${team}`;
-      const savedRoster = localStorage.getItem(rosterKey);
-      if (savedRoster) {
+      // Sync to assigned team roster only when equipo_asignado is set
+      const team = String(updatedObj.equipo_asignado || '').trim();
+      const savedRoster = team ? localStorage.getItem(`team_roster_${team}`) : null;
+      if (team && savedRoster) {
         try {
+          const nowMs = Date.now();
           const rosterArr = JSON.parse(savedRoster);
           const updatedRoster = rosterArr.map((p: any) => {
-            if (p.id === updatedObj.id || (p.nombre.trim().toLowerCase() === player.nombre.trim().toLowerCase() && p.apellidos.trim().toLowerCase() === player.apellidos.trim().toLowerCase())) {
-              return { ...p, estado: newStatus, attributes: updatedObj.attributes || p.attributes };
+            if (p.id === updatedObj.id || isStrictScopedPlayerMatch(p, updatedObj, team)) {
+              return { ...p, estado: newStatus, attributes: updatedObj.attributes || p.attributes, _updatedAtMs: nowMs };
             }
             return p;
           });
-          localStorage.setItem(rosterKey, JSON.stringify(updatedRoster));
+          localStorage.setItem(`team_roster_${team}`, JSON.stringify(updatedRoster));
         } catch {}
       }
 
       window.dispatchEvent(new CustomEvent('player-updated', { detail: updatedObj }));
       syncAllClubDataWithFirestore({
         direction: 'push',
-        scopes: savedRoster ? ['scouting', 'rosters'] : ['scouting'],
-        teams: savedRoster ? [team] : undefined,
+        scopes: team && savedRoster ? ['scouting', 'rosters'] : ['scouting'],
+        teams: team && savedRoster ? [team] : undefined,
       }).catch(() => {});
       toast.success(`Estado actualizado a "${newStatus}"`);
     } catch (err: any) {
@@ -248,18 +249,26 @@ export default function PlayerDetail() {
       }
       setPlayer(writeResult.player || updatedObj);
 
-      // Sync to ALL local team rosters
+      // Sync strictly to matching local team rosters (exact ID or matching assigned team + strict name match)
       const affectedRosterTeams: string[] = [];
+      const nowMs = Date.now();
+      const targetTeamNorm = String(updatedObj.equipo_asignado || '').trim().toUpperCase();
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k && k.startsWith('team_roster_')) {
+        if (isTeamRosterStorageKey(k)) {
           try {
-            const rawRoster = localStorage.getItem(k);
+            const rosterTeam = k!.replace('team_roster_', '').trim();
+            const rawRoster = localStorage.getItem(k!);
             if (rawRoster) {
               const rosterArr = JSON.parse(rawRoster);
               let rosterChanged = false;
               const updatedRoster = rosterArr.map((p: any) => {
-                if (isPlayerMatch(p, updatedObj) || isPlayerMatch(p, player)) {
+                const isExactId = p.id === updatedObj.id || p.id === player.id;
+                const isScopedTeamMatch =
+                  Boolean(targetTeamNorm && rosterTeam.toUpperCase() === targetTeamNorm) &&
+                  (isStrictScopedPlayerMatch(p, updatedObj, rosterTeam) ||
+                    isStrictScopedPlayerMatch(p, player, rosterTeam));
+                if (isExactId || isScopedTeamMatch) {
                   rosterChanged = true;
                   return {
                     ...p,
@@ -274,14 +283,15 @@ export default function PlayerDetail() {
                     estado: updatedObj.estado,
                     attributes: updatedObj.attributes || p.attributes,
                     anio_nacimiento: updatedObj.anio_nacimiento || p.anio_nacimiento,
-                    fecha_nacimiento: updatedObj.fecha_nacimiento || p.fecha_nacimiento
+                    fecha_nacimiento: updatedObj.fecha_nacimiento || p.fecha_nacimiento,
+                    equipo_asignado: updatedObj.equipo_asignado || p.equipo_asignado || rosterTeam,
+                    _updatedAtMs: nowMs,
                   };
                 }
                 return p;
               });
               if (rosterChanged) {
                 localStorage.setItem(k, JSON.stringify(updatedRoster));
-                const rosterTeam = k.replace('team_roster_', '').trim();
                 if (rosterTeam) affectedRosterTeams.push(rosterTeam);
               }
             }
@@ -356,9 +366,9 @@ export default function PlayerDetail() {
         let rosterMatchRecord: any = null;
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
-          if (k && k.startsWith('team_roster_')) {
+          if (isTeamRosterStorageKey(k)) {
             try {
-              const r = JSON.parse(localStorage.getItem(k) || '[]');
+              const r = JSON.parse(localStorage.getItem(k!) || '[]');
               const loadedKey = loaded ? normalizePlayerNameKey(loaded.nombre, loaded.apellidos) : '';
               const match = r.find((p: any) => 
                 p.id === id || 
@@ -784,7 +794,7 @@ export default function PlayerDetail() {
           <div className="flex items-center gap-3 sm:gap-4">
             <div className="w-14 h-14 sm:w-20 sm:h-20 rounded-xl sm:rounded-2xl bg-slate-900 border border-slate-800 overflow-hidden shadow-2xl flex-shrink-0">
               {player.foto_url ? (
-                <img src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover opacity-80" />
+                <img key={`${player.id}:${player.foto_url}`} src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover opacity-80" />
               ) : (
                 <div className="w-full h-full flex items-center justify-center bg-blue-600/10 text-blue-500 font-bold text-xl sm:text-2xl">
                   {player.nombre.charAt(0)}

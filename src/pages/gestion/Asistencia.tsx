@@ -2,7 +2,16 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { CLUB_TEAMS } from '@/types';
 import { supabase } from '@/lib/supabase';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
-import { cn, cleanPhotoUrl, normalizePlayerNameKey, isPlayerMatch } from '@/lib/utils';
+import { cn, cleanPhotoUrl, normalizePlayerNameKey } from '@/lib/utils';
+import {
+  getPlayerUpdatedAtMs,
+  getTeamRosterCloudMeta,
+  getTeamRosterDeletedTombstones,
+  hasExplicitConflictingTeam,
+  isDemoOrCorruptedRosterPlayer,
+  isPlayerMarkedDeleted,
+  isStrictScopedPlayerMatch,
+} from '@/lib/rosterSync';
 import { 
   Calendar, 
   Plus, 
@@ -159,42 +168,32 @@ export const loadCompleteTeamRoster = (teamName: string): TeamPlayer[] => {
   const key = `team_roster_${teamName}`;
   const saved = localStorage.getItem(key);
 
-  const deletedKey = `team_deleted_players_${teamName}`;
-  const deletedSaved = localStorage.getItem(deletedKey);
-  const deletedPlayers: { id?: string; fullName: string }[] = deletedSaved ? JSON.parse(deletedSaved) : [];
+  const deletedPlayers = getTeamRosterDeletedTombstones(teamName);
+  const cloudMeta = getTeamRosterCloudMeta(teamName);
+  const hasCloudAuthority = Boolean(cloudMeta?.authoritative);
+  const isSeniorFemenino = teamName === 'SENIOR FEMENINO';
 
-  const isDeletedPlayer = (id: string, nombre: string, apellidos: string = '') => {
-    const normKey = normalizePlayerNameKey(nombre, apellidos);
-    const simpleFullName = `${(nombre || '').trim()} ${(apellidos || '').trim()}`.toLowerCase();
-    return deletedPlayers.some(
-      dp => (dp.id && dp.id === id) || dp.fullName === normKey || dp.fullName === simpleFullName
-    );
-  };
-
-  const officialTeamPlayers = teamName === 'SENIOR FEMENINO' ? JUGADORAS_ADJUNTAS : [];
+  const officialTeamPlayers = isSeniorFemenino && !hasCloudAuthority ? JUGADORAS_ADJUNTAS : [];
 
   let currentList: any[] = [];
   if (saved) {
     try {
-      currentList = JSON.parse(saved);
+      const parsed = JSON.parse(saved);
+      if (Array.isArray(parsed)) currentList = parsed;
     } catch {}
   }
 
-  // Filter out deleted & demo sample dummy entries & entries with no valid name
+  // Filter out foreign-team leaks, deleted & demo sample dummy entries
   currentList = currentList.filter(p => {
-    const cleanN = (p.nombre || '').trim();
-    const cleanA = (p.apellidos || '').trim();
-    if (!cleanN) return false;
-    if (cleanN.toUpperCase() === 'JUGADORA' && (!cleanA || cleanA.toUpperCase() === 'JUGADORA')) return false;
-    const isDemo = (teamName || '').toUpperCase().includes('FEMENINO') && (cleanN === 'Carlos' || cleanN === 'Marcos');
-    if (isDemo) return false;
-    return !isDeletedPlayer(p.id, cleanN, cleanA);
+    if (hasExplicitConflictingTeam(p, teamName)) return false;
+    if (isDemoOrCorruptedRosterPlayer(p, teamName)) return false;
+    return !isPlayerMarkedDeleted(p, deletedPlayers);
   });
 
-  // Merge missing official players for Senior Femenino
+  // Merge missing official players for Senior Femenino only before cloud snapshot establishes authority
   officialTeamPlayers.forEach(oj => {
-    if (!isDeletedPlayer(oj.id, oj.nombre, oj.apellidos)) {
-      const exists = currentList.some(p => isPlayerMatch(p, oj));
+    if (!isPlayerMarkedDeleted(oj, deletedPlayers)) {
+      const exists = currentList.some(p => isStrictScopedPlayerMatch(p, oj, teamName));
       if (!exists) {
         currentList.push({
           id: oj.id,
@@ -203,58 +202,59 @@ export const loadCompleteTeamRoster = (teamName: string): TeamPlayer[] => {
           dorsal: oj.dorsal,
           posicion: oj.posicion,
           foto_url: cleanPhotoUrl(oj.foto_url),
-          equipo_origen: teamName
+          equipo_origen: teamName,
+          equipo_asignado: teamName,
         });
       }
     }
   });
 
-  // Check signed players from scouting / signed_players
+  // Check signed players explicitly assigned to this team
   try {
     const signedSaved = localStorage.getItem('signed_players');
     if (signedSaved) {
       const signedList: any[] = JSON.parse(signedSaved);
       if (Array.isArray(signedList)) {
         signedList.forEach(sp => {
-          const cleanSPName = (sp.nombre || '').trim();
-          const cleanSPLast = (sp.apellidos || '').trim();
-          if (!cleanSPName) return;
-          if (cleanSPName.toUpperCase() === 'JUGADORA' && (!cleanSPLast || cleanSPLast.toUpperCase() === 'JUGADORA')) return;
-          if (
-            (teamName || '').toUpperCase().includes('FEMENINO') &&
-            (cleanSPName === 'Carlos' || cleanSPName === 'Marcos' || cleanSPName === 'Sofía')
-          ) return;
-
-          const matchTeam = sp.equipo_asignado ? (sp.equipo_asignado.toUpperCase() === teamName.toUpperCase()) : (teamName === 'SENIOR FEMENINO');
-          if (matchTeam && !isDeletedPlayer(sp.id, cleanSPName, cleanSPLast)) {
-            const exists = currentList.some(p => isPlayerMatch(p, sp));
-            if (!exists) {
-              currentList.push({
-                id: sp.id,
-                nombre: cleanSPName,
-                apellidos: cleanSPLast,
-                dorsal: sp.dorsal || '',
-                posicion: sp.posicion || 'JUGADORA',
-                foto_url: cleanPhotoUrl(sp.foto_url),
-                equipo_origen: teamName
-              });
-            }
+          if (!sp?.equipo_asignado) return;
+          if (sp.equipo_asignado.trim().toUpperCase() !== teamName.trim().toUpperCase()) return;
+          if (isDemoOrCorruptedRosterPlayer(sp, teamName)) return;
+          if (isPlayerMarkedDeleted(sp, deletedPlayers)) return;
+          const exists = currentList.some(p => isStrictScopedPlayerMatch(p, sp, teamName));
+          if (!exists) {
+            currentList.push({
+              id: sp.id,
+              codjugador: sp.codjugador,
+              nombre: (sp.nombre || '').trim(),
+              apellidos: (sp.apellidos || '').trim(),
+              dorsal: sp.dorsal || '',
+              posicion: sp.posicion || 'JUGADORA',
+              foto_url: cleanPhotoUrl(sp.foto_url),
+              equipo_origen: teamName,
+              equipo_asignado: teamName,
+              _updatedAtMs: getPlayerUpdatedAtMs(sp, 0) || undefined,
+            });
           }
         });
       }
     }
   } catch {}
 
-  // Reconcile with IndexedDB-backed local scouting players for latest custom edits
+  // Reconcile with IndexedDB-backed local scouting players strictly scoped to this team
   const scList = getScoutingLocalPlayers();
   if (scList.length > 0) {
     try {
       currentList = currentList.map(p => {
-        const scPlayer = scList.find((sp: any) => isPlayerMatch(sp, p));
+        const scPlayer = scList.find((sp: any) => isStrictScopedPlayerMatch(sp, p, teamName));
         if (scPlayer) {
+          const scFoto = cleanPhotoUrl(scPlayer.foto_url);
+          const pFoto = cleanPhotoUrl(p.foto_url);
+          const scTs = getPlayerUpdatedAtMs(scPlayer, 0);
+          const pTs = getPlayerUpdatedAtMs(p, 0);
+          const nextFoto = scFoto && (!pFoto || scTs > pTs) ? scFoto : pFoto;
           return {
             ...p,
-            foto_url: scPlayer.foto_url !== undefined && scPlayer.foto_url !== '' ? cleanPhotoUrl(scPlayer.foto_url) : cleanPhotoUrl(p.foto_url),
+            foto_url: nextFoto,
             dorsal: scPlayer.dorsal || p.dorsal,
             posicion: scPlayer.posicion || p.posicion
           };
@@ -279,9 +279,13 @@ export const loadCompleteTeamRoster = (teamName: string): TeamPlayer[] => {
 
     const keyStr = normalizePlayerNameKey(cleanNombre, cleanApellidos);
     const cod = String(p.codjugador || '').trim();
-    const dedupKey = cod ? `cod:${cod}` : `name:${keyStr}`;
+    const dedupKey = cod
+      ? `cod:${cod}`
+      : cleanApellidos
+        ? `name:${keyStr}`
+        : `id:${String(p.id || keyStr)}`;
 
-    if (!seenKeys.has(dedupKey) && !isDeletedPlayer(p.id, cleanNombre, cleanApellidos)) {
+    if (!seenKeys.has(dedupKey) && !isPlayerMarkedDeleted(p, deletedPlayers)) {
       seenKeys.add(dedupKey);
       cleanDeduplicated.push({
         id: p.id,
@@ -2363,6 +2367,7 @@ export default function Asistencia() {
                               <div className="flex items-center gap-3 min-w-0">
                                 {photoUrl ? (
                                   <img
+                                    key={`${rec.playerId}:${photoUrl}`}
                                     src={photoUrl}
                                     alt={`${pInfo.nombre} ${pInfo.apellidos}`}
                                     className="w-8 h-8 rounded-full object-cover border border-slate-700 shrink-0 shadow-sm"

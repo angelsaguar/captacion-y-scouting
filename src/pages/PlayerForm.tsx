@@ -46,7 +46,8 @@ import {
 import { toast } from 'sonner';
 import { useAuthStore } from '@/store/useAuthStore';
 import { canAccessObserversModule, canCreateOrEditRecords } from '@/lib/permissions';
-import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
+import { cn, normalizePlayerNameKey, cleanPhotoUrl } from '@/lib/utils';
+import { isStrictScopedPlayerMatch, isTeamRosterStorageKey } from '@/lib/rosterSync';
 import { getObservers, addObserver } from '@/lib/observers';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
 import { syncAllClubDataWithFirestore } from '@/lib/clubAccessAndSync';
@@ -202,9 +203,9 @@ export default function PlayerForm() {
           let rosterMatchRecord: any = null;
           for (let i = 0; i < localStorage.length; i++) {
             const k = localStorage.key(i);
-            if (k && k.startsWith('team_roster_')) {
+            if (isTeamRosterStorageKey(k)) {
               try {
-                const r = JSON.parse(localStorage.getItem(k) || '[]');
+                const r = JSON.parse(localStorage.getItem(k!) || '[]');
                 const loadedKey = loadedPlayer ? normalizePlayerNameKey(loadedPlayer.nombre, loadedPlayer.apellidos) : '';
                 const match = r.find((p: any) => 
                   p.id === id || 
@@ -557,22 +558,36 @@ export default function PlayerForm() {
         }
       }
 
-      // Sync to ALL local team rosters and collect any roster player IDs
+      // Sync strictly to matching local team rosters (same ID or same assigned team + strict name match)
       const pId = targetId;
+      const nowMs = Date.now();
+      const targetTeam = String(playerPayload.equipo_asignado || '').trim();
       const allPlayerIdsForAttrs = new Set<string>([String(targetId), String(effectiveDbPlayerId)]);
-      const isMatchingPlayer = (p: any) => 
-        isPlayerMatch(p, { id: pId, nombre: playerPayload.nombre, apellidos: playerPayload.apellidos });
+      const candidateForTeam = {
+        id: pId,
+        nombre: playerPayload.nombre,
+        apellidos: playerPayload.apellidos,
+        equipo_asignado: targetTeam,
+      };
+      const isMatchingPlayerForTeam = (p: any, rosterTeam: string) =>
+        p.id === pId ||
+        Boolean(
+          targetTeam &&
+            rosterTeam.toUpperCase() === targetTeam.toUpperCase() &&
+            isStrictScopedPlayerMatch(p, candidateForTeam, rosterTeam)
+        );
 
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k && k.startsWith('team_roster_')) {
+        if (isTeamRosterStorageKey(k)) {
           try {
-            const rawRoster = localStorage.getItem(k);
+            const rosterTeam = k!.replace('team_roster_', '').trim();
+            const rawRoster = localStorage.getItem(k!);
             if (rawRoster) {
               const currentR = JSON.parse(rawRoster);
               let rChanged = false;
               const mappedR = currentR.map((p: any) => {
-                if (isMatchingPlayer(p)) {
+                if (isMatchingPlayerForTeam(p, rosterTeam)) {
                   rChanged = true;
                   if (p.id) allPlayerIdsForAttrs.add(String(p.id));
                   return {
@@ -589,7 +604,9 @@ export default function PlayerForm() {
                     potencial: calculatedPotential,
                     attributes: attributePayloads,
                     anio_nacimiento: playerPayload.anio_nacimiento || p.anio_nacimiento,
-                    fecha_nacimiento: playerPayload.fecha_nacimiento || p.fecha_nacimiento
+                    fecha_nacimiento: playerPayload.fecha_nacimiento || p.fecha_nacimiento,
+                    equipo_asignado: targetTeam || p.equipo_asignado || rosterTeam,
+                    _updatedAtMs: nowMs,
                   };
                 }
                 return p;
@@ -602,75 +619,80 @@ export default function PlayerForm() {
         }
       }
 
-      // Sync to local team roster strictly according to estado ('Fichado')
-      const targetTeam = playerPayload.equipo_asignado || 'SENIOR FEMENINO';
-      const rosterKey = `team_roster_${targetTeam}`;
-      const savedRoster = localStorage.getItem(rosterKey);
-      let rosterArr: any[] = savedRoster ? JSON.parse(savedRoster) : [];
+      // Sync to assigned team roster ONLY when equipo_asignado is explicitly set
+      if (targetTeam) {
+        const rosterKey = `team_roster_${targetTeam}`;
+        const savedRoster = localStorage.getItem(rosterKey);
+        let rosterArr: any[] = savedRoster ? JSON.parse(savedRoster) : [];
 
-      if (playerPayload.estado === 'Fichado') {
-        const deletedKey = `team_deleted_players_${targetTeam}`;
-        const deletedSaved = localStorage.getItem(deletedKey);
-        if (deletedSaved) {
-          try {
-            const teamDelList: { id?: string; fullName: string }[] = JSON.parse(deletedSaved);
-            const cleanedTeamDel = teamDelList.filter(dp => 
-              dp.id !== pId && 
-              dp.fullName !== `${playerPayload.nombre} ${playerPayload.apellidos}`.toLowerCase()
-            );
-            localStorage.setItem(deletedKey, JSON.stringify(cleanedTeamDel));
-          } catch {}
-        }
+        if (playerPayload.estado === 'Fichado') {
+          const deletedKey = `team_deleted_players_${targetTeam}`;
+          const deletedSaved = localStorage.getItem(deletedKey);
+          if (deletedSaved) {
+            try {
+              const teamDelList: { id?: string; fullName: string }[] = JSON.parse(deletedSaved);
+              const cleanedTeamDel = teamDelList.filter(dp => 
+                dp.id !== pId && 
+                dp.fullName !== `${playerPayload.nombre} ${playerPayload.apellidos}`.toLowerCase()
+              );
+              localStorage.setItem(deletedKey, JSON.stringify(cleanedTeamDel));
+            } catch {}
+          }
 
-        const exists = rosterArr.some(isMatchingPlayer);
-        if (exists) {
-          rosterArr = rosterArr.map((p: any) => {
-            if (isMatchingPlayer(p)) {
-              const rId = p.id || pId;
-              allPlayerIdsForAttrs.add(String(rId));
-              return {
-                ...p,
-                id: rId,
-                nombre: playerPayload.nombre,
-                apellidos: playerPayload.apellidos,
-                posicion: playerPayload.posicion || p.posicion,
-                posicion_secundaria: playerPayload.posicion_secundaria || p.posicion_secundaria,
-                dorsal: playerPayload.dorsal || p.dorsal,
-                foto_url: finalFotoUrl || '',
-                telefono: playerPayload.telefono || p.telefono,
-                email: playerPayload.email || p.email,
-                potencial: calculatedPotential,
-                attributes: attributePayloads,
-                origen: (p as any).origen || 'scouting'
-              };
-            }
-            return p;
-          });
+          const exists = rosterArr.some((p: any) => isMatchingPlayerForTeam(p, targetTeam));
+          if (exists) {
+            rosterArr = rosterArr.map((p: any) => {
+              if (isMatchingPlayerForTeam(p, targetTeam)) {
+                const rId = p.id || pId;
+                allPlayerIdsForAttrs.add(String(rId));
+                return {
+                  ...p,
+                  id: rId,
+                  nombre: playerPayload.nombre,
+                  apellidos: playerPayload.apellidos,
+                  posicion: playerPayload.posicion || p.posicion,
+                  posicion_secundaria: playerPayload.posicion_secundaria || p.posicion_secundaria,
+                  dorsal: playerPayload.dorsal || p.dorsal,
+                  foto_url: finalFotoUrl || '',
+                  telefono: playerPayload.telefono || p.telefono,
+                  email: playerPayload.email || p.email,
+                  potencial: calculatedPotential,
+                  attributes: attributePayloads,
+                  equipo_asignado: targetTeam,
+                  origen: (p as any).origen || 'scouting',
+                  _updatedAtMs: nowMs,
+                };
+              }
+              return p;
+            });
+          } else {
+            const newRosterId = pId || crypto.randomUUID();
+            allPlayerIdsForAttrs.add(String(newRosterId));
+            rosterArr.push({
+              id: newRosterId,
+              nombre: playerPayload.nombre,
+              apellidos: playerPayload.apellidos,
+              dorsal: playerPayload.dorsal || (rosterArr.length + 1).toString(),
+              posicion: playerPayload.posicion,
+              posicion_secundaria: playerPayload.posicion_secundaria || undefined,
+              foto_url: finalFotoUrl || '',
+              anio_nacimiento: playerPayload.anio_nacimiento || 2005,
+              lateralidad: playerPayload.lateralidad || 'Derecho',
+              telefono: playerPayload.telefono || '',
+              email: playerPayload.email || '',
+              potencial: calculatedPotential,
+              attributes: attributePayloads,
+              estado_fisico: 'Disponible',
+              equipo_asignado: targetTeam,
+              origen: 'scouting',
+              _updatedAtMs: nowMs,
+            });
+          }
+          localStorage.setItem(rosterKey, JSON.stringify(rosterArr));
         } else {
-          const newRosterId = pId || crypto.randomUUID();
-          allPlayerIdsForAttrs.add(String(newRosterId));
-          rosterArr.push({
-            id: newRosterId,
-            nombre: playerPayload.nombre,
-            apellidos: playerPayload.apellidos,
-            dorsal: playerPayload.dorsal || (rosterArr.length + 1).toString(),
-            posicion: playerPayload.posicion,
-            posicion_secundaria: playerPayload.posicion_secundaria || undefined,
-            foto_url: finalFotoUrl || '',
-            anio_nacimiento: playerPayload.anio_nacimiento || 2005,
-            lateralidad: playerPayload.lateralidad || 'Derecho',
-            telefono: playerPayload.telefono || '',
-            email: playerPayload.email || '',
-            potencial: calculatedPotential,
-            attributes: attributePayloads,
-            estado_fisico: 'Disponible',
-            origen: 'scouting'
-          });
+          const filteredRoster = rosterArr.filter((p: any) => !(isMatchingPlayerForTeam(p, targetTeam) && p.origen === 'scouting'));
+          localStorage.setItem(rosterKey, JSON.stringify(filteredRoster));
         }
-        localStorage.setItem(rosterKey, JSON.stringify(rosterArr));
-      } else {
-        const filteredRoster = rosterArr.filter((p: any) => !(isMatchingPlayer(p) && p.origen === 'scouting'));
-        localStorage.setItem(rosterKey, JSON.stringify(filteredRoster));
       }
 
       // Explicitly persist 0-5 technical/tactical attributes in ud_lapoveda_table_player_attributes for all matching IDs
@@ -713,8 +735,8 @@ export default function PlayerForm() {
       // Push updated player, attributes, and affected roster data to Firestore cloud sync
       syncAllClubDataWithFirestore({
         direction: 'push',
-        scopes: ['scouting', 'rosters'],
-        teams: [targetTeam],
+        scopes: targetTeam ? ['scouting', 'rosters'] : ['scouting'],
+        teams: targetTeam ? [targetTeam] : undefined,
       }).catch((err) => {
         console.warn('Background Firestore sync after player update:', err);
       });

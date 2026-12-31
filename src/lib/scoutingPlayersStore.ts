@@ -10,6 +10,7 @@ import {
   SCOUTING_PLAYERS_STORE,
 } from '@/lib/fileStorage';
 import { assertCanDeleteIfActorActive } from '@/lib/permissions';
+import { isStrictScopedPlayerMatch } from '@/lib/rosterSync';
 
 export const SCOUTING_LOCAL_PLAYERS_LEGACY_KEY = 'scouting_local_players';
 export const SCOUTING_META_KEY = 'scouting_local_players_v1';
@@ -244,11 +245,21 @@ function findPlayerIndex(list: Player[], target: Partial<Player>): number {
     );
     if (byLowerId >= 0) return byLowerId;
   }
-  const targetKey = normalizePlayerNameKey(target.nombre, target.apellidos);
-  if (targetKey) {
-    return list.findIndex(
-      (p) => normalizePlayerNameKey(p?.nombre, p?.apellidos) === targetKey
+  const targetTeam = String((target as any)?.equipo_asignado ?? '').trim();
+  const hasSurname = Boolean(String(target.apellidos ?? '').trim());
+  if (hasSurname) {
+    const scopedIdx = list.findIndex((p) =>
+      isStrictScopedPlayerMatch(p, target, targetTeam || undefined)
     );
+    if (scopedIdx >= 0) return scopedIdx;
+  }
+  const targetKey = normalizePlayerNameKey(target.nombre, target.apellidos);
+  if (targetKey && hasSurname) {
+    return list.findIndex((p) => {
+      const pTeam = String((p as any)?.equipo_asignado ?? '').trim();
+      if (targetTeam && pTeam && targetTeam.toUpperCase() !== pTeam.toUpperCase()) return false;
+      return Boolean(String(p?.apellidos ?? '').trim()) && normalizePlayerNameKey(p?.nombre, p?.apellidos) === targetKey;
+    });
   }
   return -1;
 }

@@ -1,12 +1,17 @@
 import { supabase } from '@/lib/supabase';
 import { JUGADORAS_ADJUNTAS } from '@/data/jugadorasData';
-import { CLUB_TEAMS } from '@/types';
-import { cleanPhotoUrl, isDummyUnsplashPhoto } from '@/lib/utils';
+import { isDummyUnsplashPhoto } from '@/lib/utils';
 import {
   ensureScoutingPlayersHydrated,
   getScoutingLocalPlayers,
   saveScoutingLocalPlayers,
 } from '@/lib/scoutingPlayersStore';
+
+import {
+  getTeamRosterCloudMeta,
+  getTeamRosterDeletedTombstones,
+  isPlayerMarkedDeleted,
+} from '@/lib/rosterSync';
 
 export async function syncJugadorasToDatabaseAndLocalStorage() {
   try {
@@ -30,13 +35,14 @@ export async function syncJugadorasToDatabaseAndLocalStorage() {
 
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k && k.startsWith('team_roster_')) {
+        if (k && k.startsWith('team_roster_') && !k.startsWith('team_roster_cloud_meta_')) {
           const raw = localStorage.getItem(k);
           if (raw) {
-            const list: any[] = JSON.parse(raw);
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) continue;
             let rosterChanged = false;
-            const cleanedRoster = list.map(p => {
-              if (p.foto_url && isDummyUnsplashPhoto(p.foto_url)) {
+            const cleanedRoster = parsed.map(p => {
+              if (p?.foto_url && isDummyUnsplashPhoto(p.foto_url)) {
                 rosterChanged = true;
                 return { ...p, foto_url: '' };
               }
@@ -74,41 +80,38 @@ export async function syncJugadorasToDatabaseAndLocalStorage() {
     }
 
     const isAlreadySeeded = localStorage.getItem('app_seeded_jugadoras_init_v2');
-    if (isAlreadySeeded) {
+    const cloudMeta = getTeamRosterCloudMeta('SENIOR FEMENINO');
+    const deletedTombstones = getTeamRosterDeletedTombstones('SENIOR FEMENINO');
+    if (isAlreadySeeded || cloudMeta?.authoritative || deletedTombstones.length > 0) {
+      localStorage.setItem('app_seeded_jugadoras_init_v2', 'true');
       return;
     }
 
-    console.log('Iniciando inicialización de las 15 jugadoras...');
+    console.log('Iniciando inicialización de las jugadoras base...');
 
-    const officialRoster = JUGADORAS_ADJUNTAS.map((j) => ({
-      id: j.id,
-      nombre: j.nombre,
-      apellidos: j.apellidos,
-      dorsal: j.dorsal,
-      posicion: j.posicion,
-      foto_url: '',
-      anio_nacimiento: j.anio_nacimiento,
-      fecha_nacimiento: j.fecha_nacimiento,
-      lateralidad: j.lateralidad || 'Derecho',
-      estado_fisico: 'Disponible',
-      email: `${j.nombre.toLowerCase().replace(/\s+/g, '')}@fundacionafe.es`
-    }));
+    const officialRoster = JUGADORAS_ADJUNTAS
+      .filter((j) => !isPlayerMarkedDeleted(j, deletedTombstones))
+      .map((j) => ({
+        id: j.id,
+        nombre: j.nombre,
+        apellidos: j.apellidos,
+        dorsal: j.dorsal,
+        posicion: j.posicion,
+        foto_url: '',
+        anio_nacimiento: j.anio_nacimiento,
+        fecha_nacimiento: j.fecha_nacimiento,
+        lateralidad: j.lateralidad || 'Derecho',
+        estado_fisico: 'Disponible',
+        equipo_asignado: 'SENIOR FEMENINO',
+        es_plantilla: true,
+        origen: 'plantilla',
+        email: `${j.nombre.toLowerCase().replace(/\s+/g, '')}@fundacionafe.es`
+      }));
 
-    // Team keys to sync in localStorage
-    const teamsToPopulate = Array.from(new Set([
-      'SENIOR FEMENINO',
-      'Sénior Femenino',
-      'Femenino A',
-      'Femenino B',
-      CLUB_TEAMS[0]
-    ]));
-
-    for (const team of teamsToPopulate) {
-      const rosterKey = `team_roster_${team}`;
-      const existing = localStorage.getItem(rosterKey);
-      if (!existing || JSON.parse(existing).length === 0) {
-        localStorage.setItem(rosterKey, JSON.stringify(officialRoster));
-      }
+    const rosterKey = 'team_roster_SENIOR FEMENINO';
+    const existing = localStorage.getItem(rosterKey);
+    if (!existing || JSON.parse(existing).length === 0) {
+      localStorage.setItem(rosterKey, JSON.stringify(officialRoster));
     }
 
     // 2. Sync initial records to Supabase `players` table only if empty

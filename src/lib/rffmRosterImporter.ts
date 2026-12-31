@@ -19,7 +19,14 @@ import {
   normalizeCompareStr,
 } from '@/lib/rffmPlayerStatsStore';
 import { getTeamCompetitionConfig } from '@/lib/teamCompetitions';
-import { cleanPhotoUrl, isPlayerMatch, normalizePlayerNameKey } from '@/lib/utils';
+import { cleanPhotoUrl, normalizePlayerNameKey } from '@/lib/utils';
+import {
+  getTeamRosterCloudMeta,
+  hasExplicitConflictingTeam,
+  isPlayerMarkedDeleted,
+  isStrictScopedPlayerMatch,
+  normalizeDeletedPlayerTombstones,
+} from '@/lib/rosterSync';
 import { TeamCompetitionConfig } from '@/types/competitions';
 import {
   PlayerMatchAppearance,
@@ -582,7 +589,9 @@ function loadBaseSeniorFemeninoRoster(deletedPlayers: Array<{ id?: string; fullN
     }
   }
 
-  // Filter obvious corrupted/demo records consistently with Plantilla.tsx
+  const normalizedTombstones = normalizeDeletedPlayerTombstones(deletedPlayers);
+
+  // Filter obvious corrupted/demo/foreign records consistently with Plantilla.tsx
   const filteredRoster = savedRoster.filter((p) => {
     if (!p || typeof p !== 'object') return false;
     const cleanN = String(p.nombre || '').trim();
@@ -592,44 +601,54 @@ function loadBaseSeniorFemeninoRoster(deletedPlayers: Array<{ id?: string; fullN
     if (cleanN === 'Carlos' || cleanN === 'Marcos' || (cleanN === 'Marina' && cleanA === 'Sierra Garcia')) {
       return false;
     }
-    return !isDeletedInSeniorFemenino(deletedPlayers, {
-      id: p.id,
-      codjugador: p.codjugador,
-      nombre: cleanN,
-      apellidos: cleanA,
-    });
+    if (hasExplicitConflictingTeam(p, SENIOR_FEMENINO_TARGET_TEAM)) {
+      return false;
+    }
+    return (
+      !isDeletedInSeniorFemenino(deletedPlayers, {
+        id: p.id,
+        codjugador: p.codjugador,
+        nombre: cleanN,
+        apellidos: cleanA,
+      }) && !isPlayerMarkedDeleted(p, normalizedTombstones)
+    );
   });
 
-  // Merge non-deleted official baseline players (JUGADORAS_ADJUNTAS) if missing
-  for (const j of JUGADORAS_ADJUNTAS) {
-    if (
-      isDeletedInSeniorFemenino(deletedPlayers, {
-        id: j.id,
-        nombre: j.nombre,
-        apellidos: j.apellidos,
-      })
-    ) {
-      continue;
-    }
-    const exists = filteredRoster.some((p) => isPlayerMatch(p, j));
-    if (!exists) {
-      filteredRoster.push({
-        id: j.id,
-        nombre: j.nombre,
-        apellidos: j.apellidos,
-        dorsal: j.dorsal,
-        posicion: j.posicion,
-        foto_url: cleanPhotoUrl(j.foto_url),
-        anio_nacimiento: j.anio_nacimiento,
-        fecha_nacimiento: j.fecha_nacimiento,
-        lateralidad: j.lateralidad || 'Derecho',
-        estado_fisico: 'Disponible',
-        email: `${j.nombre.toLowerCase().replace(/\s+/g, '')}@fundacionafe.es`,
-        origen: 'plantilla',
-        es_plantilla: true,
-        team: SENIOR_FEMENINO_TARGET_TEAM,
-        equipo_asignado: SENIOR_FEMENINO_TARGET_TEAM,
-      });
+  // Merge non-deleted official baseline players (JUGADORAS_ADJUNTAS) ONLY when no authoritative cloud roster exists
+  const cloudMeta = getTeamRosterCloudMeta(SENIOR_FEMENINO_TARGET_TEAM);
+  if (!cloudMeta?.authoritative) {
+    for (const j of JUGADORAS_ADJUNTAS) {
+      if (
+        isDeletedInSeniorFemenino(deletedPlayers, {
+          id: j.id,
+          nombre: j.nombre,
+          apellidos: j.apellidos,
+        })
+      ) {
+        continue;
+      }
+      const exists = filteredRoster.some((p) =>
+        isStrictScopedPlayerMatch(p, j, SENIOR_FEMENINO_TARGET_TEAM)
+      );
+      if (!exists) {
+        filteredRoster.push({
+          id: j.id,
+          nombre: j.nombre,
+          apellidos: j.apellidos,
+          dorsal: j.dorsal,
+          posicion: j.posicion,
+          foto_url: cleanPhotoUrl(j.foto_url),
+          anio_nacimiento: j.anio_nacimiento,
+          fecha_nacimiento: j.fecha_nacimiento,
+          lateralidad: j.lateralidad || 'Derecho',
+          estado_fisico: 'Disponible',
+          email: `${j.nombre.toLowerCase().replace(/\s+/g, '')}@fundacionafe.es`,
+          origen: 'plantilla',
+          es_plantilla: true,
+          team: SENIOR_FEMENINO_TARGET_TEAM,
+          equipo_asignado: SENIOR_FEMENINO_TARGET_TEAM,
+        });
+      }
     }
   }
 

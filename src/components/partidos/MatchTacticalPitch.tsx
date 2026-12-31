@@ -975,6 +975,7 @@ export default function MatchTacticalPitch({
                   } shadow-xl flex items-center justify-center bg-slate-900 transition-transform group-hover:scale-110 group-hover:ring-4 group-hover:ring-emerald-400/60`}>
                     {player.foto_url ? (
                       <img
+                        key={`${player.playerId}:${player.foto_url}`}
                         src={player.foto_url}
                         alt={displayApodo}
                         className="w-full h-full object-cover object-top"
@@ -1107,6 +1108,7 @@ export default function MatchTacticalPitch({
                       <div className="relative w-8 h-8 rounded-full overflow-hidden border border-slate-700 bg-slate-800 shrink-0 flex items-center justify-center">
                         {player.foto_url ? (
                           <img
+                            key={`${player.playerId}:${player.foto_url}`}
                             src={player.foto_url}
                             alt={benchApodo}
                             className="w-full h-full object-cover object-top"
@@ -1467,6 +1469,7 @@ export default function MatchTacticalPitch({
                 <div className="relative w-12 h-12 rounded-full overflow-hidden border-2 border-cyan-400 bg-slate-800 shrink-0 flex items-center justify-center shadow-md">
                   {selectedTacticalPlayer.foto_url ? (
                     <img
+                      key={`${selectedTacticalPlayer.playerId}:${selectedTacticalPlayer.foto_url}`}
                       src={selectedTacticalPlayer.foto_url}
                       alt={selectedTacticalPlayer.apodo || selectedTacticalPlayer.nombre}
                       className="w-full h-full object-cover object-top"

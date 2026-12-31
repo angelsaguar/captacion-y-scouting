@@ -2766,6 +2766,7 @@ export default function MatchStatsModal({
                             }`}>
                               {p.foto_url ? (
                                 <img
+                                  key={`${p.id || displayApodo}:${p.foto_url}`}
                                   src={p.foto_url}
                                   alt={displayApodo}
                                   className="w-full h-full object-cover object-top"

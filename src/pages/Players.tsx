@@ -24,7 +24,16 @@ import {
   Star,
   Users
 } from 'lucide-react';
-import { cn, normalizePlayerNameKey, cleanPhotoUrl, isPlayerMatch } from '@/lib/utils';
+import { cn, cleanPhotoUrl } from '@/lib/utils';
+import {
+  applyLocalPlayerDeletionTombstones,
+  getAllTeamDeletedTombstonesFromStorage,
+  getScoutingDeletedList,
+  getTeamRosterCloudMeta,
+  isTeamRosterStorageKey,
+  reconcilePlayersDirectoryList,
+} from '@/lib/rosterSync';
+import { syncAllClubDataWithFirestore } from '@/lib/clubAccessAndSync';
 import { filterScoutingPlayers } from '@/lib/playersFilter';
 import {
   deleteScoutingLocalPlayer,
@@ -131,96 +140,61 @@ export default function Players() {
     const fetchId = ++latestFetchIdRef.current;
     setLoading(true);
     try {
-      const { data, error } = await supabase
-        .from('players')
-        .select('*, attributes:player_attributes(*)')
-        .order('created_at', { ascending: false });
-      if (error) throw error;
+      // Load from Supabase with graceful fallback to local storage / IndexedDB if offline or join fails
+      let rawList: Player[] = [];
+      try {
+        const { data, error } = await supabase
+          .from('players')
+          .select('*, attributes:player_attributes(*)')
+          .order('created_at', { ascending: false });
+        if (!error && Array.isArray(data)) {
+          rawList = data;
+        } else if (error) {
+          console.warn('Supabase players join query fallback:', error.message || error);
+          const { data: fallbackData, error: fallbackError } = await supabase
+            .from('players')
+            .select('*')
+            .order('created_at', { ascending: false });
+          if (!fallbackError && Array.isArray(fallbackData)) {
+            rawList = fallbackData;
+          } else if (fallbackError) {
+            console.warn('Supabase players query fallback to local store:', fallbackError.message || fallbackError);
+          }
+        }
+      } catch (supaErr) {
+        console.warn('Supabase players fetch failed, continuing with local data:', supaErr);
+      }
+
       if (fetchId !== latestFetchIdRef.current) return;
-      let rawList: Player[] = data || [];
 
       // Merge IndexedDB-backed local scouting players (hydrating if needed)
       await ensureScoutingPlayersHydrated().catch(() => []);
       if (fetchId !== latestFetchIdRef.current) return;
       const localScoutingList = getScoutingLocalPlayers();
-      if (localScoutingList.length > 0) {
-        localScoutingList.forEach(lp => {
-          const idx = rawList.findIndex(r => isPlayerMatch(r, lp));
-          if (idx >= 0) {
-            const mergedAttributes =
-              Array.isArray(lp.attributes) && lp.attributes.length > 0
-                ? lp.attributes
-                : rawList[idx].attributes;
-            rawList[idx] = { 
-              ...rawList[idx], 
-              ...lp,
-              attributes: mergedAttributes,
-              foto_url: lp.foto_url ? cleanPhotoUrl(lp.foto_url) : cleanPhotoUrl(rawList[idx].foto_url)
-            };
-          } else {
-            rawList.push(lp);
-          }
-        });
-      }
 
-      // Check team rosters for any updated photo or attributes
+      // Collect team rosters strictly excluding team_roster_cloud_meta_* metadata entries
+      const teamRostersByTeam: Array<{ team: string; roster: any[] }> = [];
+      let seniorFemeninoRoster: any[] = [];
       for (let i = 0; i < localStorage.length; i++) {
         const k = localStorage.key(i);
-        if (k && k.startsWith('team_roster_')) {
+        if (isTeamRosterStorageKey(k)) {
           try {
-            const roster: any[] = JSON.parse(localStorage.getItem(k) || '[]');
-            roster.forEach(rp => {
-              const idx = rawList.findIndex(r => isPlayerMatch(r, rp));
-              if (idx >= 0) {
-                if (rp.foto_url && !rawList[idx].foto_url) {
-                  rawList[idx].foto_url = cleanPhotoUrl(rp.foto_url);
-                }
-                if (
-                  (!rawList[idx].attributes || rawList[idx].attributes!.length === 0) &&
-                  Array.isArray(rp.attributes) &&
-                  rp.attributes.length > 0
-                ) {
-                  rawList[idx].attributes = rp.attributes;
-                }
+            const rosterTeam = k!.replace('team_roster_', '').trim();
+            const parsedRoster = JSON.parse(localStorage.getItem(k!) || '[]');
+            if (Array.isArray(parsedRoster)) {
+              teamRostersByTeam.push({ team: rosterTeam, roster: parsedRoster });
+              if (rosterTeam.toUpperCase() === 'SENIOR FEMENINO') {
+                seniorFemeninoRoster = parsedRoster;
               }
-            });
+            }
           } catch {}
         }
       }
 
-      // Deleted players lists for scouting
-      const scoutingDelSaved = localStorage.getItem('scouting_deleted_players');
-      const scoutingDelList: string[] = scoutingDelSaved ? JSON.parse(scoutingDelSaved) : [];
+      const scoutingDelList = getScoutingDeletedList();
+      const teamDeletedByTeam = getAllTeamDeletedTombstonesFromStorage();
+      const seniorFemeninoMeta = getTeamRosterCloudMeta('SENIOR FEMENINO');
 
-      const isDeletedPlayer = (id: string, nombre: string, apellidos: string) => {
-        const normKey = normalizePlayerNameKey(nombre, apellidos);
-        const simpleName = `${(nombre||'').trim()} ${(apellidos||'').trim()}`.toLowerCase();
-        return scoutingDelList.includes(id) || scoutingDelList.includes(normKey) || scoutingDelList.includes(simpleName);
-      };
-
-      // Filter out deleted players
-      let currentList: Player[] = rawList.filter(p => !isDeletedPlayer(p.id, p.nombre, p.apellidos));
-
-      // Deduplicate currentList
-      const deduped: Player[] = [];
-      const seenKeys = new Set<string>();
-      currentList.forEach(p => {
-        const k = normalizePlayerNameKey(p.nombre, p.apellidos);
-        if (!seenKeys.has(k)) {
-          seenKeys.add(k);
-          const cleanNombre = (p.nombre || '').trim();
-          const cleanApellidos = (p.apellidos || '').trim();
-          deduped.push({
-            ...p,
-            nombre: cleanNombre,
-            apellidos: cleanApellidos === 'Marta Pulido' ? 'Pulido' : cleanApellidos,
-            foto_url: cleanPhotoUrl(p.foto_url)
-          });
-        }
-      });
-      currentList = deduped;
-
-      // Merge default official players if missing
       const officialConverted: Player[] = JUGADORAS_ADJUNTAS.map(j => ({
         id: j.id,
         nombre: j.nombre,
@@ -238,17 +212,15 @@ export default function Players() {
         observaciones: `Posición principal: ${j.posicion_detalle}. Fecha nacimiento: ${j.fecha_nacimiento}`
       }));
 
-      officialConverted.forEach(oj => {
-        if (!isDeletedPlayer(oj.id, oj.nombre, oj.apellidos)) {
-          const existingIdx = currentList.findIndex(p => isPlayerMatch(p, oj));
-          if (existingIdx === -1) {
-            currentList.push(oj);
-          } else {
-            if (!currentList[existingIdx].foto_url && oj.foto_url) {
-              currentList[existingIdx].foto_url = cleanPhotoUrl(oj.foto_url);
-            }
-          }
-        }
+      let currentList: Player[] = reconcilePlayersDirectoryList<Player>({
+        supabasePlayers: rawList,
+        localScoutingPlayers: localScoutingList,
+        teamRostersByTeam,
+        scoutingDeletedList: scoutingDelList,
+        teamDeletedByTeam,
+        officialSeniorPlayers: officialConverted,
+        seniorFemeninoMeta,
+        seniorFemeninoRoster,
       });
 
       // Hydrate attributes from ud_lapoveda_table_player_attributes for any player in currentList
@@ -349,39 +321,13 @@ export default function Players() {
     setIsDeleting(true);
     try {
       const target = players.find(p => p.id === playerToDelete);
-      const targetNormKey = target ? normalizePlayerNameKey(target.nombre, target.apellidos) : '';
       const targetTeam = target?.equipo_asignado || '';
 
-      // Save to scouting_deleted_players by ID
-      const scoutingDelSaved = localStorage.getItem('scouting_deleted_players');
-      const scoutingDelList: string[] = scoutingDelSaved ? JSON.parse(scoutingDelSaved) : [];
-      if (!scoutingDelList.includes(playerToDelete)) scoutingDelList.push(playerToDelete);
-      localStorage.setItem('scouting_deleted_players', JSON.stringify(scoutingDelList));
-
-      // Save to specific team deleted list if assigned
-      if (targetTeam) {
-        const teamDelKey = `team_deleted_players_${targetTeam}`;
-        const teamDelSaved = localStorage.getItem(teamDelKey);
-        const teamDelList: { id?: string; fullName: string }[] = teamDelSaved ? JSON.parse(teamDelSaved) : [];
-        if (targetNormKey && !teamDelList.some(d => d.fullName === targetNormKey)) {
-          teamDelList.push({ id: playerToDelete, fullName: targetNormKey });
-          localStorage.setItem(teamDelKey, JSON.stringify(teamDelList));
-        }
-
-        // Remove from team roster for that team
-        const rosterKey = `team_roster_${targetTeam}`;
-        const rosterSaved = localStorage.getItem(rosterKey);
-        if (rosterSaved) {
-          try {
-            const rosterArr = JSON.parse(rosterSaved);
-            const filteredRoster = rosterArr.filter((p: any) => 
-              p.id !== playerToDelete && 
-              normalizePlayerNameKey(p.nombre, p.apellidos) !== targetNormKey
-            );
-            localStorage.setItem(rosterKey, JSON.stringify(filteredRoster));
-          } catch {}
-        }
-      }
+      const { affectedTeams } = applyLocalPlayerDeletionTombstones({
+        playerId: playerToDelete,
+        target,
+        deletedAtMs: Date.now(),
+      });
 
       // Remove from active IndexedDB scouting store & memory cache (tombstones stay intact)
       await deleteScoutingLocalPlayer({
@@ -390,20 +336,33 @@ export default function Players() {
         apellidos: target?.apellidos,
       }).catch(() => {});
 
-      // Delete from Supabase
-      await supabase.from('players').delete().eq('id', playerToDelete);
-      if (target && target.nombre && target.apellidos) {
-        let query = supabase.from('players').delete()
-          .ilike('nombre', target.nombre.trim())
-          .ilike('apellidos', target.apellidos.trim());
-        if (targetTeam) {
-          query = query.ilike('equipo_asignado', targetTeam);
+      // Delete from Supabase best-effort
+      try {
+        await supabase.from('players').delete().eq('id', playerToDelete);
+        if (target && target.nombre && target.apellidos) {
+          let query = supabase.from('players').delete()
+            .ilike('nombre', target.nombre.trim())
+            .ilike('apellidos', target.apellidos.trim());
+          if (targetTeam) {
+            query = query.ilike('equipo_asignado', targetTeam);
+          }
+          await query;
         }
-        await query;
+      } catch (supaDelErr) {
+        console.warn('Supabase player delete skipped:', supaDelErr);
       }
 
+      window.dispatchEvent(new CustomEvent('player-updated', { detail: { id: playerToDelete, deleted: true, teams: affectedTeams } }));
+      window.dispatchEvent(new CustomEvent(SCOUTING_PLAYERS_UPDATED_EVENT));
+      window.dispatchEvent(new Event('storage'));
+      syncAllClubDataWithFirestore({
+        direction: 'push',
+        scopes: affectedTeams.length > 0 ? ['scouting', 'rosters'] : ['scouting'],
+        ...(affectedTeams.length > 0 ? { teams: affectedTeams } : {}),
+      }).catch(() => {});
+
       toast.success('Jugadora eliminada correctamente');
-      setPlayers(prev => prev.filter(p => p.id !== playerToDelete && (targetNormKey ? normalizePlayerNameKey(p.nombre, p.apellidos) !== targetNormKey : true)));
+      setPlayers(prev => prev.filter(p => p.id !== playerToDelete));
       setDeleteModalOpen(false);
       setPlayerToDelete(null);
     } catch (error) {
@@ -645,7 +604,7 @@ export default function Players() {
             <Card key={player.id} className="premium-card group overflow-hidden border-none hover:shadow-2xl hover:shadow-blue-900/10 transition-all duration-300">
               <div className="aspect-[4/3] bg-slate-900 relative overflow-hidden underline-none">
                 {player.foto_url ? (
-                  <img src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700 opacity-80" />
+                  <img key={`${player.id}:${player.foto_url}`} src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700 opacity-80" />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-slate-800 to-slate-900">
                     <div className="w-20 h-20 rounded-full border-2 border-slate-700 flex items-center justify-center">
@@ -781,7 +740,7 @@ export default function Players() {
                   <TableCell>
                     <div className="w-12 h-12 rounded-xl bg-slate-900 flex items-center justify-center overflow-hidden border border-slate-800">
                       {player.foto_url ? (
-                        <img src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover opacity-80" />
+                        <img key={`${player.id}:${player.foto_url}`} src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover opacity-80" />
                       ) : (
                         <Users className="w-5 h-5 text-slate-700" />
                       )}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { cn, normalizePlayerNameKey } from '@/lib/utils';
+import { isTeamRosterStorageKey } from '@/lib/rosterSync';
 import {
   ensureScoutingPlayersHydrated,
   getScoutingLocalPlayers,
@@ -129,9 +130,9 @@ export default function Dashboard() {
         const plantillaPlayerIds = new Set<string>();
         for (let i = 0; i < localStorage.length; i++) {
           const k = localStorage.key(i);
-          if (k && k.startsWith('team_roster_')) {
+          if (isTeamRosterStorageKey(k)) {
             try {
-              const roster: any[] = JSON.parse(localStorage.getItem(k) || '[]');
+              const roster: any[] = JSON.parse(localStorage.getItem(k!) || '[]');
               roster.forEach(item => {
                 if (item.origen === 'plantilla' || item.es_plantilla) {
                   if (item.id) plantillaPlayerIds.add(item.id);
@@ -478,7 +479,7 @@ export default function Dashboard() {
                     <div className="flex items-center gap-3">
                       <div className="w-10 h-10 rounded-xl bg-blue-600/20 flex items-center justify-center text-blue-500 font-bold overflow-hidden border border-blue-500/20">
                         {player.foto_url ? (
-                          <img src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover" />
+                          <img key={`${player.id}:${player.foto_url}`} src={player.foto_url} alt={player.nombre} className="w-full h-full object-cover" />
                         ) : (
                           player.nombre.charAt(0)
                         )}
