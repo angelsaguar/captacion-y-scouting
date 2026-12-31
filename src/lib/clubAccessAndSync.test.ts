@@ -39,6 +39,7 @@ import {
   prepareCompetitionConfigsCloudPayload,
   resetClubSyncRuntimeStateForTests,
   setClubSyncDriverForTests,
+  setControlledRecoveryLock,
   syncAllClubDataWithFirestore,
   upsertClubSyncDoc,
 } from './clubAccessAndSync';
@@ -746,4 +747,437 @@ test('SCOUT_EDITOR fetchClubSyncDocs receives strictly filtered allowedModules m
   assert.equal(seenFilters[0].isAdmin, false);
   assert.deepEqual(seenFilters[0].allowedModules, ['gestion-equipo']);
 });
+
+test('QuotaExceededError on localStorage.setItem(ud_lapoveda_table_players) does NOT abort /club_sync pull or push', async () => {
+  const originalSetItem = mockLocalStorage.setItem.bind(mockLocalStorage);
+  let throwOnceFullJson = true;
+
+  Object.defineProperty(globalThis, 'localStorage', {
+    value: {
+      ...mockLocalStorage,
+      get length() {
+        return memoryStore.size;
+      },
+      getItem: (k: string) => (memoryStore.has(k) ? memoryStore.get(k)! : null),
+      key: (i: number) => Array.from(memoryStore.keys())[i] ?? null,
+      removeItem: (k: string) => memoryStore.delete(k),
+      clear: () => memoryStore.clear(),
+      setItem: (k: string, v: string) => {
+        if (k === 'ud_lapoveda_table_players' && throwOnceFullJson && v.includes('data:image/')) {
+          throwOnceFullJson = false;
+          const quotaErr = new Error('The quota has been exceeded.');
+          quotaErr.name = 'QuotaExceededError';
+          throw quotaErr;
+        }
+        originalSetItem(k, v);
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+
+  try {
+    const cloudScoutingPlayers = [
+      {
+        id: 'quota-p1',
+        nombre: 'Lucía',
+        apellidos: 'Serrano',
+        foto_url: 'data:image/jpeg;base64,' + 'B'.repeat(2000),
+        attributes: [{ id: 'a1', player_id: 'quota-p1', atributo: 'Velocidad', valor: 4 }],
+        _updatedAtMs: 5000,
+      },
+    ];
+
+    createInMemoryFirestoreDriver({
+      scouting_players_master: {
+        id: 'scouting_players_master',
+        module: 'scouting',
+        category: 'scouting_players',
+        team: 'ALL',
+        payload: { items: cloudScoutingPlayers, syncedAtMs: 5000 },
+      },
+      roster_infantil_b: {
+        id: 'roster_infantil_b',
+        module: 'gestion-equipo',
+        category: 'team_roster',
+        team: 'INFANTIL B',
+        payload: {
+          items: [{ id: 'infb-1', nombre: 'Hugo', apellidos: 'Pérez', dorsal: '9' }],
+          authoritative: true,
+          syncedAtMs: 5000,
+        },
+      },
+    });
+
+    const res = await syncAllClubDataWithFirestore({ direction: 'pull' });
+    assert.equal(Boolean(res.pullFailed), false);
+    assert.equal(res.pulled >= 2, true);
+    assert.equal(getClubSyncSafetyStateForTests().pullVerified, true);
+    // Subsequent roster was still pulled cleanly!
+    const pulledInfB = JSON.parse(localStorage.getItem('team_roster_INFANTIL B') || '[]');
+    assert.equal(pulledInfB.length, 1);
+    assert.equal(pulledInfB[0].nombre, 'Hugo');
+    // Compacted fallback mirror exists without heavy base64 URI
+    const mirrored = JSON.parse(localStorage.getItem('ud_lapoveda_table_players') || '[]');
+    assert.equal(mirrored.length, 1);
+    assert.equal(mirrored[0].foto_url, '');
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: mockLocalStorage,
+      configurable: true,
+      writable: true,
+    });
+  }
+});
+
+test('Incomplete sharded scouting_players_master blocks pull verification and prevents any subsequent PUSH overwrite', async () => {
+  const tracker = createInMemoryFirestoreDriver({
+    scouting_players_master: {
+      id: 'scouting_players_master',
+      module: 'scouting',
+      category: 'scouting_players',
+      team: 'ALL',
+      payload: {
+        items: [{ id: 'p-shard-1', nombre: 'Parte1', apellidos: 'Uno' }],
+        syncBatchId: 'batch_abc',
+        chunkIndex: 0,
+        chunkCount: 2, // Missing _part_1!
+        syncedAtMs: 9000,
+      },
+    },
+  });
+
+  localStorage.setItem(
+    'ud_lapoveda_table_players',
+    JSON.stringify([{ id: 'local-only', nombre: 'Local', apellidos: 'Subset' }])
+  );
+
+  const res = await syncAllClubDataWithFirestore({ direction: 'bidirectional' });
+  assert.equal(res.pullFailed, true);
+  assert.equal(res.pushed, 0);
+  assert.equal(tracker.writes.length, 0);
+  assert.equal(getClubSyncSafetyStateForTests().pullVerified, false);
+  assert.equal(getClubSyncSafetyStateForTests().incompleteScoutingPull, true);
+});
+
+test('Scouting PUSH preserves all previously pulled Firestore records even when Supabase returns empty or partial rows', async () => {
+  const initialCloudPlayers = Array.from({ length: 12 }, (_, idx) => ({
+    id: `fs-player-${idx + 1}`,
+    nombre: `Jugadora${idx + 1}`,
+    apellidos: 'Cloud',
+    estado: 'En seguimiento',
+    es_plantilla: false,
+    origen: 'scouting',
+    _updatedAtMs: 8000,
+  }));
+
+  const tracker = createInMemoryFirestoreDriver({
+    scouting_players_master: {
+      id: 'scouting_players_master',
+      module: 'scouting',
+      category: 'scouting_players',
+      team: 'ALL',
+      payload: { items: initialCloudPlayers, syncedAtMs: 8000 },
+    },
+  });
+
+  // Pull complete 12 players first
+  await syncAllClubDataWithFirestore({ direction: 'pull', scopes: ['scouting'] });
+  assert.equal(getClubSyncSafetyStateForTests().cachedCloudScoutingCount, 12);
+
+  // Add 1 new local player and simulate partial/empty Supabase & truncated localStorage
+  localStorage.setItem(
+    'ud_lapoveda_table_players',
+    JSON.stringify([
+      {
+        id: 'new-local-13',
+        nombre: 'Nueva',
+        apellidos: 'Scouting',
+        estado: 'Interesa',
+        _updatedAtMs: 9500,
+      },
+    ])
+  );
+
+  const pushRes = await syncAllClubDataWithFirestore({ direction: 'push', scopes: ['scouting'] });
+  assert.equal(pushRes.pushed, 1);
+  const scoutingWrite = tracker.writes.find((w) => w.docId === 'scouting_players_master');
+  assert.ok(scoutingWrite);
+  assert.equal(scoutingWrite.record.payload.items.length, 13);
+  assert.ok(
+    scoutingWrite.record.payload.items.some((p: any) => p.id === 'fs-player-1' && p.es_plantilla === false)
+  );
+  assert.ok(scoutingWrite.record.payload.items.some((p: any) => p.id === 'new-local-13'));
+});
+
+test('setControlledRecoveryLock pauses syncAllClubDataWithFirestore without reading or writing', async () => {
+  const tracker = createInMemoryFirestoreDriver();
+  setControlledRecoveryLock(true);
+  try {
+    assert.equal(getClubSyncSafetyStateForTests().recoveryLocked, true);
+    const res = await syncAllClubDataWithFirestore({ direction: 'bidirectional' });
+    assert.equal(res.pushed, 0);
+    assert.equal(res.pulled, 0);
+    assert.equal(tracker.getFetchClubSyncCount(), 0);
+    assert.equal(tracker.writes.length, 0);
+  } finally {
+    setControlledRecoveryLock(false);
+  }
+  assert.equal(getClubSyncSafetyStateForTests().recoveryLocked, false);
+});
+
+test('Incomplete roster shard maintains PUSH lock across partial pulls of other scopes/teams until a complete global PULL succeeds', async () => {
+  const cloudDocs = new Map<string, any>([
+    [
+      'roster_infantil_b',
+      {
+        id: 'roster_infantil_b',
+        module: 'gestion-equipo',
+        category: 'team_roster',
+        team: 'INFANTIL B',
+        payload: {
+          items: [{ id: 'infb-1', nombre: 'Mateo', apellidos: 'Vega', dorsal: '8' }],
+          syncBatchId: 'batch_infb_incomplete',
+          chunkIndex: 0,
+          chunkCount: 2, // Missing roster_infantil_b_part_1!
+          syncedAtMs: 5000,
+        },
+      },
+    ],
+    [
+      'roster_senior_femenino',
+      {
+        id: 'roster_senior_femenino',
+        module: 'gestion-equipo',
+        category: 'team_roster',
+        team: 'SENIOR FEMENINO',
+        payload: {
+          items: [{ id: 'sf-1', nombre: 'Lucía', apellidos: 'Pérez', dorsal: '10' }],
+          syncedAtMs: 5000,
+        },
+      },
+    ],
+    [
+      'scouting_players_master',
+      {
+        id: 'scouting_players_master',
+        module: 'scouting',
+        category: 'scouting_players',
+        team: 'ALL',
+        payload: {
+          items: [{ id: 'sc-1', nombre: 'Laura', apellidos: 'Sanz', estado: 'En seguimiento' }],
+          syncedAtMs: 5000,
+        },
+      },
+    ],
+  ]);
+
+  const writes: Array<{ docId: string; record: Record<string, any> }> = [];
+  setClubSyncDriverForTests({
+    getCurrentUser: () => ({
+      uid: 'admin-uid-1',
+      email: ADMIN_EMAIL,
+      emailVerified: true,
+      getIdToken: async () => 'token',
+    }),
+    fetchClubSyncDocs: async () =>
+      Array.from(cloudDocs.entries()).map(([id, data]) => ({ id, data })),
+    writeClubSyncDoc: async (docId, record) => {
+      writes.push({ docId, record });
+      cloudDocs.set(docId, record);
+    },
+    fetchTeamMatchesFromFirestore: async () => [],
+    upsertTeamMatchesToFirestore: async () => {},
+    fetchMatchPlansFromFirestore: async () => [],
+    upsertMatchPlansToFirestore: async () => {},
+    fetchSupabaseTable: async () => [],
+  });
+
+  localStorage.setItem(
+    'team_roster_SENIOR FEMENINO',
+    JSON.stringify([{ id: 'sf-1', nombre: 'Lucía', apellidos: 'Pérez', dorsal: '11', _updatedAtMs: 9000 }])
+  );
+  localStorage.setItem(
+    'ud_lapoveda_table_players',
+    JSON.stringify([{ id: 'sc-new', nombre: 'Nueva', apellidos: 'Local', _updatedAtMs: 9000 }])
+  );
+
+  // 1. Global pull fails on INFANTIL B missing shard
+  const initialRes = await syncAllClubDataWithFirestore({ direction: 'bidirectional' });
+  assert.equal(initialRes.pullFailed, true);
+  assert.equal(initialRes.pushed, 0);
+  assert.equal(writes.length, 0);
+  assert.equal(getClubSyncSafetyStateForTests().incompleteShardLock, true);
+  assert.deepEqual(getClubSyncSafetyStateForTests().incompleteRosterTeams, ['INFANTIL B']);
+
+  // 2. Partial PULL on another scope (scouting) MUST NOT reset pullVerified or lift the shard lock
+  const partialScoutingPull = await syncAllClubDataWithFirestore({
+    direction: 'pull',
+    scopes: ['scouting'],
+  });
+  assert.equal(partialScoutingPull.pullFailed, true);
+  assert.equal(getClubSyncSafetyStateForTests().pullVerified, false);
+  assert.equal(getClubSyncSafetyStateForTests().incompleteShardLock, true);
+
+  // 3. Partial PUSH on SENIOR FEMENINO (even though SENIOR FEMENINO itself is unsharded) MUST stay blocked
+  const partialRosterPush = await syncAllClubDataWithFirestore({
+    direction: 'push',
+    scopes: ['rosters'],
+    teams: ['SENIOR FEMENINO'],
+  });
+  assert.equal(partialRosterPush.pullFailed, true);
+  assert.equal(partialRosterPush.pushed, 0);
+  assert.equal(writes.length, 0);
+  assert.equal(getClubSyncSafetyStateForTests().incompleteShardLock, true);
+
+  // 4. Restore missing shard in Firestore, verify partial pull STILL keeps lock until FULL global pull completes
+  cloudDocs.set('roster_infantil_b_part_1', {
+    id: 'roster_infantil_b_part_1',
+    module: 'gestion-equipo',
+    category: 'team_roster_chunk',
+    team: 'INFANTIL B',
+    payload: {
+      parentDocId: 'roster_infantil_b',
+      syncBatchId: 'batch_infb_incomplete',
+      chunkIndex: 1,
+      chunkCount: 2,
+      items: [{ id: 'infb-2', nombre: 'Diego', apellidos: 'Lara', dorsal: '9' }],
+      syncedAtMs: 5000,
+    },
+  });
+
+  const stillPartial = await syncAllClubDataWithFirestore({
+    direction: 'push',
+    scopes: ['scouting'],
+  });
+  assert.equal(stillPartial.pullFailed, true);
+  assert.equal(stillPartial.pushed, 0);
+  assert.equal(writes.length, 0);
+
+  // 5. Full global PULL (no scopes, no teams) succeeds and lifts the lock cleanly
+  const globalPull = await syncAllClubDataWithFirestore({ direction: 'pull' });
+  assert.equal(Boolean(globalPull.pullFailed), false);
+  assert.equal(getClubSyncSafetyStateForTests().incompleteShardLock, false);
+  assert.equal(getClubSyncSafetyStateForTests().pullVerified, true);
+  assert.deepEqual(getClubSyncSafetyStateForTests().incompleteRosterTeams, []);
+
+  // 6. Now PUSH is unlocked
+  const unlockedPush = await syncAllClubDataWithFirestore({
+    direction: 'push',
+    scopes: ['scouting'],
+  });
+  assert.equal(Boolean(unlockedPush.pullFailed), false);
+  assert.equal(unlockedPush.pushed, 1);
+  assert.equal(writes[0].docId, 'scouting_players_master');
+});
+
+test('Scouting merge prevents newer null fields from Supabase from overwriting valid Firestore fields unless explicitly cleared', async () => {
+  const cloudDocs = new Map<string, any>([
+    [
+      'scouting_players_master',
+      {
+        id: 'scouting_players_master',
+        module: 'scouting',
+        category: 'scouting_players',
+        team: 'ALL',
+        payload: {
+          items: [
+            {
+              id: 'p-null-guard-1',
+              nombre: 'Carla',
+              apellidos: 'Méndez',
+              telefono: '611222333',
+              observaciones: 'Extremo rápida y muy técnica',
+              potencial: 4,
+              equipo_asignado: 'SENIOR FEMENINO',
+              es_plantilla: false,
+              origen: 'scouting',
+              updated_at: '2026-12-20T10:00:00.000Z',
+            },
+            {
+              id: 'p-explicit-clear-2',
+              nombre: 'Sofía',
+              apellidos: 'Nieto',
+              telefono: '622333444',
+              observaciones: 'Nota a borrar explícitamente',
+              updated_at: '2026-12-20T10:00:00.000Z',
+            },
+          ],
+          syncedAtMs: 10_000,
+        },
+      },
+    ],
+  ]);
+
+  const writes: Array<{ docId: string; record: Record<string, any> }> = [];
+  setClubSyncDriverForTests({
+    getCurrentUser: () => ({
+      uid: 'admin-uid-1',
+      email: ADMIN_EMAIL,
+      emailVerified: true,
+      getIdToken: async () => 'token',
+    }),
+    fetchClubSyncDocs: async () =>
+      Array.from(cloudDocs.entries()).map(([id, data]) => ({ id, data })),
+    writeClubSyncDoc: async (docId, record) => {
+      writes.push({ docId, record });
+      cloudDocs.set(docId, record);
+    },
+    fetchTeamMatchesFromFirestore: async () => [],
+    upsertTeamMatchesToFirestore: async () => {},
+    fetchMatchPlansFromFirestore: async () => [],
+    upsertMatchPlansToFirestore: async () => {},
+    fetchSupabaseTable: async (table) => {
+      if (table === 'players') {
+        return [
+          {
+            id: 'p-null-guard-1',
+            nombre: 'Carla',
+            apellidos: 'Méndez',
+            telefono: null,
+            observaciones: null,
+            potencial: null,
+            equipo_asignado: null,
+            // Newer timestamp in Supabase with nulls must NOT wipe valid Firestore fields
+            updated_at: '2026-12-30T12:00:00.000Z',
+          },
+          {
+            id: 'p-explicit-clear-2',
+            nombre: 'Sofía',
+            apellidos: 'Nieto',
+            telefono: null,
+            observaciones: null,
+            _clearedFields: ['observaciones'],
+            updated_at: '2026-12-30T12:00:00.000Z',
+          },
+        ];
+      }
+      return [];
+    },
+  });
+
+  await syncAllClubDataWithFirestore({ direction: 'pull', scopes: ['scouting'] });
+  // Mark local change on p-null-guard-1 so PUSH writes merged master doc
+  const local = JSON.parse(localStorage.getItem('ud_lapoveda_table_players') || '[]');
+  local[0].dorsal = '17';
+  local[0]._updatedAtMs = Date.now() + 10_000;
+  localStorage.setItem('ud_lapoveda_table_players', JSON.stringify(local));
+
+  const res = await syncAllClubDataWithFirestore({ direction: 'push', scopes: ['scouting'] });
+  assert.equal(res.pushed, 1);
+
+  const pushedItems = writes[0].record.payload.items;
+  const p1 = pushedItems.find((p: any) => p.id === 'p-null-guard-1');
+  assert.equal(p1.telefono, '611222333');
+  assert.equal(p1.observaciones, 'Extremo rápida y muy técnica');
+  assert.equal(p1.potencial, 4);
+  assert.equal(p1.equipo_asignado, 'SENIOR FEMENINO');
+  assert.equal(p1.es_plantilla, false);
+
+  const p2 = pushedItems.find((p: any) => p.id === 'p-explicit-clear-2');
+  assert.equal(p2.telefono, '622333444', 'Unmarked null must not wipe telefono');
+  assert.equal(p2.observaciones, null, 'Explicitly cleared field in _clearedFields must honor null');
+});
+
+
 

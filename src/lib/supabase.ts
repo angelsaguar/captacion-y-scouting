@@ -106,6 +106,9 @@ function createLocalStorageSupabaseClient(): any {
     private filters: ((item: any) => boolean)[] = [];
     private sortFn: ((a: any, b: any) => number) | null = null;
     private limitCount: number | null = null;
+    private rangeFrom: number | null = null;
+    private rangeTo: number | null = null;
+    private requestCount: string | null = null;
     private isSingle = false;
     private isMaybeSingle = false;
     private operation: 'select' | 'insert' | 'upsert' | 'update' | 'delete' = 'select';
@@ -117,9 +120,12 @@ function createLocalStorageSupabaseClient(): any {
       this.tableName = tableName;
     }
 
-    select(columns?: string) {
+    select(columns?: string, options?: { count?: string }) {
       if (columns) {
         this.selectColumns = columns;
+      }
+      if (options?.count) {
+        this.requestCount = options.count;
       }
       if (this.operation !== 'select') {
         this.returnRows = true;
@@ -245,6 +251,12 @@ function createLocalStorageSupabaseClient(): any {
       return this;
     }
 
+    range(from: number, to: number) {
+      this.rangeFrom = from;
+      this.rangeTo = to;
+      return this;
+    }
+
     single() {
       this.isSingle = true;
       return this;
@@ -255,7 +267,7 @@ function createLocalStorageSupabaseClient(): any {
       return this;
     }
 
-    private execute(): { data: any; error: any } {
+    private execute(): { data: any; error: any; count?: number } {
       const currentActor = localActorGetter ? localActorGetter() : undefined;
       if (currentActor) {
         if (currentActor.active === false) {
@@ -446,6 +458,12 @@ function createLocalStorageSupabaseClient(): any {
         results.sort(this.sortFn);
       }
 
+      const totalCount = results.length;
+
+      if (this.rangeFrom !== null && this.rangeTo !== null && this.rangeFrom >= 0 && this.rangeTo >= this.rangeFrom) {
+        results = results.slice(this.rangeFrom, this.rangeTo + 1);
+      }
+
       if (this.limitCount !== null && this.limitCount >= 0) {
         results = results.slice(0, this.limitCount);
       }
@@ -461,7 +479,11 @@ function createLocalStorageSupabaseClient(): any {
         return { data: results.length > 0 ? results[0] : null, error: null };
       }
 
-      return { data: results, error: null };
+      return {
+        data: results,
+        error: null,
+        ...(this.requestCount ? { count: totalCount } : {}),
+      };
     }
 
     then(onfulfilled?: (value: any) => any, onrejected?: (reason: any) => any) {

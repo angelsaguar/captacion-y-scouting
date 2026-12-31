@@ -300,6 +300,54 @@ function chooseWinnerField<T>(winnerVal: T, fallbackVal: T): T {
   return fallbackVal;
 }
 
+function getExplicitClearedFieldsSet(record: Record<string, any> | null | undefined): Set<string> {
+  const cleared = new Set<string>();
+  if (!record || typeof record !== 'object') return cleared;
+  const candidates = [record._clearedFields, record._explicitClearFields, record._deletedFields];
+  for (const list of candidates) {
+    if (Array.isArray(list)) {
+      for (const field of list) {
+        const clean = String(field || '').trim();
+        if (clean) cleared.add(clean);
+      }
+    }
+  }
+  return cleared;
+}
+
+/**
+ * Merges two versions of the same player record (`primary` newer, `secondary` older)
+ * preventing an incoming `null` or `undefined` from wiping a valid non-null field
+ * unless `primary` carries an explicit deletion instruction (`_clearedFields` /
+ * `_explicitClearFields` / `_deletedFields`) for that field.
+ */
+export function mergePlayerRecordFieldsPreservingValidValues(
+  primary: Record<string, any>,
+  secondary: Record<string, any>
+): Record<string, any> {
+  const safePrimary = primary && typeof primary === 'object' ? primary : {};
+  const safeSecondary = secondary && typeof secondary === 'object' ? secondary : {};
+  const clearedSet = getExplicitClearedFieldsSet(safePrimary);
+  const merged: Record<string, any> = { ...safeSecondary };
+
+  for (const [key, val] of Object.entries(safePrimary)) {
+    if (val === undefined) {
+      continue;
+    }
+    if (val === null) {
+      const hasFallbackValue = safeSecondary[key] !== undefined && safeSecondary[key] !== null;
+      if (hasFallbackValue && !clearedSet.has(key)) {
+        continue;
+      }
+      merged[key] = null;
+      continue;
+    }
+    merged[key] = val;
+  }
+
+  return merged;
+}
+
 export function reconcileSingleRosterPair(params: {
   cloud?: any;
   local?: any;
@@ -330,24 +378,37 @@ export function reconcileSingleRosterPair(params: {
   const primary = localWins ? local : cloud;
   const secondary = localWins ? cloud : local;
 
+  const primaryCleared = getExplicitClearedFieldsSet(primary);
   const primaryFoto = cleanPhotoUrl(primary.foto_url);
   const secondaryFoto = cleanPhotoUrl(secondary.foto_url);
   const hadFotoProp = primary.foto_url !== undefined || secondary.foto_url !== undefined;
-  // Respect explicit empty clear if primary explicitly carries a newer timestamp, otherwise inherit valid URL
-  const resolvedFoto =
-    primaryFoto || (localWins && primary.foto_url === '' && localTs > cloudSyncedAtMs ? '' : secondaryFoto);
+  const explicitPhotoDelete =
+    primaryCleared.has('foto_url') ||
+    (localWins && primary.foto_url === '' && localTs > cloudSyncedAtMs);
+  const resolvedFoto = primaryFoto || (explicitPhotoDelete ? '' : secondaryFoto);
 
+  const baseMerged = mergePlayerRecordFieldsPreservingValidValues(primary, secondary);
   const merged: Record<string, any> = {
-    ...secondary,
-    ...primary,
+    ...baseMerged,
     id: primary.id || secondary.id,
     nombre: chooseWinnerField(primary.nombre, secondary.nombre),
-    apellidos: primary.apellidos !== undefined ? primary.apellidos : secondary.apellidos,
+    apellidos:
+      primary.apellidos !== undefined && primary.apellidos !== null
+        ? primary.apellidos
+        : secondary.apellidos,
     ...(primary.dorsal !== undefined || secondary.dorsal !== undefined
-      ? { dorsal: chooseWinnerField(primary.dorsal, secondary.dorsal) ?? '' }
+      ? {
+          dorsal: primaryCleared.has('dorsal')
+            ? primary.dorsal ?? ''
+            : chooseWinnerField(primary.dorsal, secondary.dorsal) ?? '',
+        }
       : {}),
     ...(primary.posicion !== undefined || secondary.posicion !== undefined
-      ? { posicion: chooseWinnerField(primary.posicion, secondary.posicion) }
+      ? {
+          posicion: primaryCleared.has('posicion')
+            ? primary.posicion
+            : chooseWinnerField(primary.posicion, secondary.posicion),
+        }
       : {}),
     ...(hadFotoProp || resolvedFoto ? { foto_url: resolvedFoto } : {}),
   };
@@ -565,15 +626,18 @@ export function mergeScoutingPlayerRecords(params: {
         ? primary.attributes
         : secondary.attributes;
 
+    const primaryCleared = getExplicitClearedFieldsSet(primary);
     const primaryFoto = cleanPhotoUrl(primary.foto_url);
     const secondaryFoto = cleanPhotoUrl(secondary.foto_url);
     const hadFotoProp = primary.foto_url !== undefined || secondary.foto_url !== undefined;
-    const resolvedFoto =
-      primaryFoto || (localWins && primary.foto_url === '' && localTs > cloudSyncedAtMs ? '' : secondaryFoto);
+    const explicitPhotoDelete =
+      primaryCleared.has('foto_url') ||
+      (localWins && primary.foto_url === '' && localTs > cloudSyncedAtMs);
+    const resolvedFoto = primaryFoto || (explicitPhotoDelete ? '' : secondaryFoto);
 
+    const baseMerged = mergePlayerRecordFieldsPreservingValidValues(primary, secondary);
     byId.set(id, {
-      ...secondary,
-      ...primary,
+      ...baseMerged,
       ...(hadFotoProp || resolvedFoto ? { foto_url: resolvedFoto } : {}),
       ...(mergedAttributes !== undefined ? { attributes: mergedAttributes } : {}),
     });
@@ -689,9 +753,11 @@ export function reconcilePlayersDirectoryList<T extends Record<string, any>>(par
         Array.isArray(lp.attributes) && lp.attributes.length > 0
           ? lp.attributes
           : rawList[idx].attributes;
+      const primary = localTs >= existingTs ? lp : rawList[idx];
+      const secondary = localTs >= existingTs ? rawList[idx] : lp;
+      const baseMerged = mergePlayerRecordFieldsPreservingValidValues(primary, secondary);
       rawList[idx] = {
-        ...rawList[idx],
-        ...lp,
+        ...baseMerged,
         attributes: mergedAttributes,
         foto_url:
           localFoto && (!existingFoto || localTs >= existingTs)
@@ -781,9 +847,9 @@ export function reconcilePlayersDirectoryList<T extends Record<string, any>>(par
       const candidateWins = candidateTs > existingTs;
       const primary = candidateWins ? candidate : existing;
       const secondary = candidateWins ? existing : candidate;
+      const baseMerged = mergePlayerRecordFieldsPreservingValidValues(primary, secondary);
       deduped[existingIdx] = {
-        ...secondary,
-        ...primary,
+        ...baseMerged,
         foto_url: cleanPhotoUrl(primary.foto_url) || cleanPhotoUrl(secondary.foto_url),
         attributes:
           Array.isArray(primary.attributes) && primary.attributes.length > 0

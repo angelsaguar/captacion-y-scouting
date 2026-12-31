@@ -73,6 +73,12 @@ import {
   upsertMatchPlansToFirestore,
   upsertTeamMatchesToFirestore,
 } from '@/lib/firestoreMatches';
+import {
+  ControlledRecoveryDryRunReport,
+  ControlledRecoveryExecutionResult,
+  executeControlledPlayerRecovery,
+  runControlledRecoveryDryRun,
+} from '@/lib/controlledPlayerRecovery';
 
 export default function Admin() {
   const { user: currentUser } = useAuthStore();
@@ -116,6 +122,18 @@ export default function Admin() {
   const [lastEncryptedEnvelope, setLastEncryptedEnvelope] =
     useState<EncryptedBackupEnvelope | null>(null);
   const [sandboxReport, setSandboxReport] = useState<SandboxVerificationReport | null>(null);
+
+  // Controlled Player Recovery (Solo ADMIN, DRY-RUN obligatorio)
+  const [recoveryRawJson, setRecoveryRawJson] = useState<string | null>(null);
+  const [recoveryFileName, setRecoveryFileName] = useState<string>('');
+  const [runningRecoveryDryRun, setRunningRecoveryDryRun] = useState(false);
+  const [executingRecovery, setExecutingRecovery] = useState(false);
+  const [recoveryDryRunReport, setRecoveryDryRunReport] =
+    useState<ControlledRecoveryDryRunReport | null>(null);
+  const [recoveryConfirmed, setRecoveryConfirmed] = useState(false);
+  const [excludedRecoveryIds, setExcludedRecoveryIds] = useState<string[]>([]);
+  const [recoveryExecutionResult, setRecoveryExecutionResult] =
+    useState<ControlledRecoveryExecutionResult | null>(null);
 
   const projectVerification = verifyFirebaseProjectConfig();
 
@@ -753,6 +771,135 @@ export default function Admin() {
       }
     };
     reader.readAsText(file);
+  };
+
+  const isStrictPrimaryAdminActor =
+    Boolean(currentUser) && isAdminUser(currentUser) && isStrictAdminEmail(currentUser?.email);
+
+  const handleLoadControlledRecoveryFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (!isStrictPrimaryAdminActor) {
+      toast.error('Acceso denegado: solo el Administrador Principal puede usar la recuperación controlada.');
+      e.target.value = '';
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const text = String(reader.result || '');
+        JSON.parse(text);
+        setRecoveryRawJson(text);
+        setRecoveryFileName(file.name);
+        setRecoveryDryRunReport(null);
+        setRecoveryConfirmed(false);
+        setExcludedRecoveryIds([]);
+        setRecoveryExecutionResult(null);
+        toast.info(`Archivo "${file.name}" cargado. Ejecuta el DRY-RUN obligatorio antes de aplicar cambios.`);
+      } catch (err: any) {
+        toast.error('El archivo seleccionado no es un JSON válido: ' + (err?.message || 'Error de formato'));
+      } finally {
+        e.target.value = '';
+      }
+    };
+    reader.readAsText(file);
+  };
+
+  const handleRunControlledRecoveryDryRun = async () => {
+    if (!isStrictPrimaryAdminActor) {
+      toast.error('Acceso denegado: herramienta exclusiva del Administrador Principal.');
+      return;
+    }
+    if (!recoveryRawJson) {
+      toast.error('Selecciona primero el archivo JSON de recuperación (ej. RECUPERACION_SEGURA_71_JUGADORES.json).');
+      return;
+    }
+
+    setRunningRecoveryDryRun(true);
+    setRecoveryConfirmed(false);
+    setRecoveryExecutionResult(null);
+    const toastId = toast.loading(
+      'Ejecutando DRY-RUN (solo lectura) en Firestore, Supabase, IndexedDB y tombstones...'
+    );
+    try {
+      const report = await runControlledRecoveryDryRun({
+        actor: currentUser,
+        rawInput: recoveryRawJson,
+        sourceFileName: recoveryFileName,
+      });
+      setRecoveryDryRunReport(report);
+      toast.success(
+        `DRY-RUN completado (${report.validUuidRecords} fichas analizadas, 0 escrituras realizadas).`,
+        { id: toastId }
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Error durante el DRY-RUN de recuperación controlada.', {
+        id: toastId,
+      });
+    } finally {
+      setRunningRecoveryDryRun(false);
+    }
+  };
+
+  const handleToggleExcludeConflictId = (playerId: string) => {
+    setExcludedRecoveryIds((prev) =>
+      prev.includes(playerId) ? prev.filter((id) => id !== playerId) : [...prev, playerId]
+    );
+  };
+
+  const handleExecuteControlledRecovery = async () => {
+    if (!isStrictPrimaryAdminActor) {
+      toast.error('Acceso denegado: herramienta exclusiva del Administrador Principal.');
+      return;
+    }
+    if (!recoveryDryRunReport) {
+      toast.error('Debes ejecutar primero el DRY-RUN obligatorio.');
+      return;
+    }
+    if (!recoveryDryRunReport.supabaseReadVerified || !recoveryDryRunReport.canExecute) {
+      toast.error(
+        recoveryDryRunReport.supabaseReadWarning ||
+          'Ejecución bloqueada: no se ha podido garantizar la lectura completa de Supabase (RLS/sesión).'
+      );
+      return;
+    }
+    if (!recoveryConfirmed) {
+      toast.error('Marca la confirmación de revisión del informe DRY-RUN y los conflictos.');
+      return;
+    }
+
+    setExecutingRecovery(true);
+    const toastId = toast.loading(
+      'Aplicando recuperación controlada no destructiva (IndexedDB → Firestore → Supabase)...'
+    );
+    try {
+      const result = await executeControlledPlayerRecovery({
+        actor: currentUser,
+        dryRunReport: recoveryDryRunReport,
+        confirmReviewedConflicts: recoveryConfirmed,
+        excludePlayerIds: excludedRecoveryIds,
+      });
+      setRecoveryExecutionResult(result);
+      loadLocalCounts();
+      if (result.ok) {
+        toast.success(
+          `Recuperación completada: ${result.firestore.inserted} en Firestore, ${result.supabase.playersInserted} en Supabase, ${result.indexedDB.inserted} en IndexedDB.`,
+          { id: toastId }
+        );
+      } else {
+        toast.warning(
+          `Recuperación aplicada con avisos en Supabase: ${result.supabase.errors.join(' | ')}`,
+          { id: toastId }
+        );
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Error ejecutando la recuperación controlada.', {
+        id: toastId,
+      });
+    } finally {
+      setExecutingRecovery(false);
+    }
   };
 
   const handleAddObserver = async (e: React.FormEvent) => {
@@ -1855,6 +2002,332 @@ export default function Admin() {
           )}
         </CardContent>
       </Card>
+
+      {/* SECTION 2B: CONTROLLED NON-DESTRUCTIVE PLAYER RECOVERY (STRICT ADMIN ONLY + MANDATORY DRY-RUN) */}
+      {isStrictPrimaryAdminActor && (
+        <Card
+          className="border border-amber-500/30 bg-slate-900/90 shadow-xl rounded-2xl overflow-hidden"
+          id="controlled-player-recovery-card"
+        >
+          <CardHeader className="border-b border-slate-800 bg-slate-950/80 py-5">
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center justify-center text-amber-400 shrink-0">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <CardTitle className="text-lg font-bold text-white flex flex-wrap items-center gap-2">
+                    <span>Recuperación Controlada de Jugadores (Solo ADMIN)</span>
+                    <Badge className="bg-amber-500/15 text-amber-300 border-amber-500/30 text-[10px]">
+                      DRY-RUN OBLIGATORIO
+                    </Badge>
+                  </CardTitle>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Fusiona únicamente registros ausentes comparando por UUID sin sobrescribir fichas existentes, protegiendo los tombstones de bajas, conservando fotografías/atributos, corrigiendo atributos desalineados únicamente en su ficha y proyectando al esquema SQL de Supabase.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </CardHeader>
+
+          <CardContent className="p-6 space-y-5">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="cursor-pointer inline-flex items-center justify-center px-4 h-10 rounded-md border border-slate-700 bg-slate-950 hover:bg-slate-800 text-xs font-bold text-slate-200">
+                <Upload className="w-4 h-4 mr-2 text-amber-400" />
+                <span>
+                  {recoveryFileName
+                    ? `Archivo: ${recoveryFileName}`
+                    : 'Cargar JSON de Recuperación (.json)'}
+                </span>
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleLoadControlledRecoveryFile}
+                  className="hidden"
+                  id="controlled-recovery-file-input"
+                />
+              </label>
+
+              <Button
+                type="button"
+                onClick={handleRunControlledRecoveryDryRun}
+                disabled={!recoveryRawJson || runningRecoveryDryRun || executingRecovery}
+                className="bg-amber-600 hover:bg-amber-500 text-white font-bold h-10"
+                id="controlled-recovery-dryrun-btn"
+              >
+                {runningRecoveryDryRun ? (
+                  <>
+                    <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                    Analizando (Solo Lectura)...
+                  </>
+                ) : (
+                  <>
+                    <FileCheck2 className="w-4 h-4 mr-2" />
+                    Ejecutar DRY-RUN (Solo Lectura)
+                  </>
+                )}
+              </Button>
+            </div>
+
+            {recoveryDryRunReport && (
+              <div
+                className="space-y-4 p-4 rounded-xl border border-slate-800 bg-slate-950/70"
+                id="controlled-recovery-dryrun-report"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                  <div className="text-sm font-bold text-white flex items-center gap-2">
+                    <CheckCircle className="w-4 h-4 text-emerald-400" />
+                    <span>
+                      Informe DRY-RUN — {recoveryDryRunReport.validUuidRecords} fichas válidas analizadas (0 escrituras realizadas)
+                    </span>
+                  </div>
+                  <span className="font-mono text-[11px] text-slate-400">
+                    Checksum: {recoveryDryRunReport.batchChecksum}
+                  </span>
+                </div>
+
+                {/* Snapshot counts before */}
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
+                  <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] uppercase text-slate-400 block">Firestore Actual</span>
+                    <strong className="text-white">{recoveryDryRunReport.existingCounts.firestore}</strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] uppercase text-slate-400 block">Supabase Actual</span>
+                    <strong className={recoveryDryRunReport.supabaseReadVerified ? 'text-white' : 'text-rose-400'}>
+                      {recoveryDryRunReport.supabaseReadVerified
+                        ? recoveryDryRunReport.existingCounts.supabase
+                        : 'No verificado'}
+                    </strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] uppercase text-slate-400 block">IndexedDB Actual</span>
+                    <strong className="text-white">{recoveryDryRunReport.existingCounts.indexedDB}</strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] uppercase text-slate-400 block">Tombstones Scouting</span>
+                    <strong className="text-amber-300">{recoveryDryRunReport.existingCounts.scoutingTombstones}</strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] uppercase text-slate-400 block">Tombstones Equipos</span>
+                    <strong className="text-amber-300">{recoveryDryRunReport.existingCounts.teamTombstones}</strong>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800">
+                    <span className="text-[10px] uppercase text-slate-400 block">Atributos Realineados</span>
+                    <strong className="text-cyan-300">{recoveryDryRunReport.totalRealignedAttributes}</strong>
+                  </div>
+                </div>
+
+                {!recoveryDryRunReport.supabaseReadVerified && (
+                  <div
+                    className="p-3 rounded-lg bg-rose-950/50 border border-rose-500/50 text-xs text-rose-200 flex items-start gap-2"
+                    id="controlled-recovery-supabase-rls-block"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                    <div>
+                      <strong className="block text-rose-300">
+                        Lectura completa de Supabase no garantizada (RLS / Sesión / Paginación) — Ejecución bloqueada
+                      </strong>
+                      <span>
+                        {recoveryDryRunReport.supabaseReadWarning ||
+                          'No se estimarán inserciones como si la base estuviera vacía hasta verificar visibilidad completa.'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-store action summary */}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                  {(
+                    [
+                      { key: 'firestore', label: 'Firestore (scouting_players_master)' },
+                      { key: 'supabase', label: 'Supabase (public.players)' },
+                      { key: 'indexedDB', label: 'IndexedDB (scouting_players)' },
+                    ] as const
+                  ).map((store) => {
+                    const s = recoveryDryRunReport.summaryByStore[store.key];
+                    const isBlockedSupabase =
+                      store.key === 'supabase' && !recoveryDryRunReport.supabaseReadVerified;
+                    return (
+                      <div key={store.key} className="p-3 rounded-lg bg-slate-900/90 border border-slate-800 space-y-1">
+                        <div className="font-bold text-slate-200">{store.label}</div>
+                        {isBlockedSupabase ? (
+                          <div className="text-rose-300 font-semibold pt-1">
+                            Bloqueado: visibilidad RLS no verificada (0 inserciones estimadas). Tombstones protegidos: {s.omitTombstone}
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex items-center justify-between text-emerald-300">
+                              <span>A insertar (UUID nuevo):</span>
+                              <strong>{s.insert}</strong>
+                            </div>
+                            <div className="flex items-center justify-between text-slate-400">
+                              <span>Omitir (UUID existente):</span>
+                              <strong>{s.omitExisting}</strong>
+                            </div>
+                            <div className="flex items-center justify-between text-amber-300">
+                              <span>Omitir (Tombstone protegido):</span>
+                              <strong>{s.omitTombstone}</strong>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Realigned Attributes Report */}
+                {recoveryDryRunReport.attributeRealignments.length > 0 && (
+                  <div className="p-3 rounded-lg bg-cyan-950/30 border border-cyan-500/30 text-xs text-cyan-200 space-y-1">
+                    <div className="font-bold">
+                      Corrección controlada de player_id en atributos desalineados:
+                    </div>
+                    {recoveryDryRunReport.attributeRealignments.map((fix) => (
+                      <div key={fix.playerId} className="font-mono text-[11px]">
+                        • {fix.playerName} ({fix.playerId}): {fix.fixedCount} atributos realineados desde{' '}
+                        {fix.previousPlayerIds.join(', ')}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Warnings */}
+                {recoveryDryRunReport.warnings.length > 0 && (
+                  <div className="p-3 rounded-lg bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 space-y-1">
+                    {recoveryDryRunReport.warnings.map((w, idx) => (
+                      <div key={idx} className="flex items-start gap-2">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-400" />
+                        <span>{w}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Name conflicts (including CELIA PORRAS x3) */}
+                {recoveryDryRunReport.nameConflicts.length > 0 && (
+                  <div className="space-y-2 p-3 rounded-lg bg-slate-900 border border-amber-500/40 text-xs">
+                    <div className="font-bold text-amber-300">
+                      Conflictos de nombre detectados ({recoveryDryRunReport.nameConflicts.length}) — marca si deseas excluir alguna ficha:
+                    </div>
+                    <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                      {recoveryDryRunReport.nameConflicts.map((c) => {
+                        const isExcluded = excludedRecoveryIds.includes(c.playerId);
+                        return (
+                          <label
+                            key={c.playerId}
+                            className="flex items-start justify-between gap-3 p-2 rounded bg-slate-950/80 border border-slate-800 cursor-pointer"
+                          >
+                            <div className="space-y-0.5">
+                              <div className="font-bold text-white flex flex-wrap items-center gap-2">
+                                <span>{c.fullName}</span>
+                                <Badge variant="outline" className="text-[10px]">
+                                  {c.estado || '-'}
+                                </Badge>
+                                {c.anioNacimiento && (
+                                  <span className="text-slate-400">Año {c.anioNacimiento}</span>
+                                )}
+                                {c.hasPhoto && (
+                                  <span className="text-emerald-300">Con foto</span>
+                                )}
+                                {c.attributesCount > 0 && (
+                                  <span className="text-cyan-300">{c.attributesCount} attrs</span>
+                                )}
+                              </div>
+                              <div className="font-mono text-[10px] text-slate-400">
+                                ID: {c.playerId} | Equipo: {c.equipoAsignado || 'N/A'} | Club actual: {c.equipoActual || 'N/A'}
+                              </div>
+                              {c.conflictingExistingMatches.length > 0 && (
+                                <div className="text-[10px] text-amber-300">
+                                  Homónimo en BD existente:{' '}
+                                  {c.conflictingExistingMatches
+                                    .map((m) => `${m.store}:${m.id} (${m.estado || '-'})`)
+                                    .join(', ')}
+                                </div>
+                              )}
+                            </div>
+                            <span className="flex items-center gap-1.5 shrink-0 text-[11px] text-slate-300">
+                              <input
+                                type="checkbox"
+                                checked={isExcluded}
+                                onChange={() => handleToggleExcludeConflictId(c.playerId)}
+                              />
+                              Excluir
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Confirmation Gate + Execute Button */}
+                <div className="pt-2 border-t border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={recoveryConfirmed}
+                      onChange={(e) => setRecoveryConfirmed(e.target.checked)}
+                      id="controlled-recovery-confirm-checkbox"
+                    />
+                    <span>
+                      Confirmo que he revisado el informe DRY-RUN, los tombstones y los conflictos de nombre.
+                    </span>
+                  </label>
+
+                  <Button
+                    type="button"
+                    onClick={handleExecuteControlledRecovery}
+                    disabled={
+                      !recoveryConfirmed ||
+                      !recoveryDryRunReport.canExecute ||
+                      !recoveryDryRunReport.supabaseReadVerified ||
+                      runningRecoveryDryRun ||
+                      executingRecovery ||
+                      recoveryDryRunReport.validUuidRecords === 0
+                    }
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold h-10 shrink-0"
+                    id="controlled-recovery-execute-btn"
+                  >
+                    {executingRecovery ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                        Aplicando Recuperación...
+                      </>
+                    ) : (
+                      <>
+                        <CloudUpload className="w-4 h-4 mr-2" />
+                        Ejecutar Recuperación Controlada
+                      </>
+                    )}
+                  </Button>
+                </div>
+
+                {recoveryExecutionResult && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs space-y-1 ${
+                      recoveryExecutionResult.ok
+                        ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-200'
+                        : 'bg-amber-950/30 border-amber-500/40 text-amber-200'
+                    }`}
+                    id="controlled-recovery-execution-result"
+                  >
+                    <div className="font-bold">Resultado de Recuperación Controlada:</div>
+                    <div>
+                      • IndexedDB: +{recoveryExecutionResult.indexedDB.inserted} insertados, {recoveryExecutionResult.indexedDB.skipped} omitidos (total: {recoveryExecutionResult.indexedDB.totalAfter})
+                    </div>
+                    <div>
+                      • Firestore: +{recoveryExecutionResult.firestore.inserted} insertados, {recoveryExecutionResult.firestore.skipped} omitidos, {recoveryExecutionResult.firestore.tombstonesPreserved} tombstones preservados (shards: {recoveryExecutionResult.firestore.chunkCount})
+                    </div>
+                    <div>
+                      • Supabase: +{recoveryExecutionResult.supabase.playersInserted} jugadores insertados, +{recoveryExecutionResult.supabase.attributesInserted} atributos, {recoveryExecutionResult.supabase.playersSkipped} omitidos
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {/* SYNC PANEL CARD */}
       <Card className="border border-blue-900/40 bg-slate-950/40 shadow-xl rounded-2xl overflow-hidden">

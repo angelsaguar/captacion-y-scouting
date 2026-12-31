@@ -13,6 +13,7 @@ import { migrateAllStoredMatches } from '@/lib/matchDuration';
 import {
   ClubModuleId,
   clearClubSyncHashCache,
+  isControlledRecoveryInProgress,
   isRouteAllowedForUser,
   isStrictAdminEmail,
   subscribeToClubSyncUpdates,
@@ -204,6 +205,7 @@ export default function App() {
     let lastFocusPullAt = 0;
     const handleDataFocusSync = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (isControlledRecoveryInProgress()) return;
       const now = Date.now();
       if (now - lastFocusPullAt < 20_000) return;
       lastFocusPullAt = now;

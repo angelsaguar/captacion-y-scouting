@@ -14,6 +14,7 @@ import { signOut as firebaseSignOut } from 'firebase/auth';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
 import { canManageUsers, getRegisteredRbacActor } from './permissions';
 import { supabase } from './supabase';
+import { normalizePlayerNameKey } from './utils';
 import { CLUB_TEAMS, Role, User } from '@/types';
 import {
   addDeletedMatchTombstone,
@@ -64,6 +65,7 @@ import {
   getTeamRosterDeletedTombstones,
   isTeamRosterStorageKey,
   mergeDeletedPlayerTombstones,
+  mergePlayerRecordFieldsPreservingValidValues,
   mergeScoutingPlayerRecords,
   mergeTeamRosterRecords,
   normalizeDeletedPlayerTombstones,
@@ -1593,19 +1595,180 @@ let clubSyncVerifiedUserKey: string | null = null;
 let clubSyncPullVerified = false;
 let clubSyncPullFailed = false;
 const clubSyncVerifiedScopeKeys = new Set<string>();
+let lastPulledCloudScoutingItems: any[] = [];
+let lastPulledCloudScoutingSyncedAtMs = 0;
+let lastPulledCloudScoutingAttrs: any[] = [];
+let lastPulledScoutingDocIncomplete = false;
+const lastPulledIncompleteRosterTeams = new Set<string>();
+let incompleteCloudShardLock = false;
+let controlledRecoveryLockCount = 0;
+
+export function setControlledRecoveryLock(locked: boolean): void {
+  if (locked) {
+    controlledRecoveryLockCount += 1;
+  } else {
+    controlledRecoveryLockCount = Math.max(0, controlledRecoveryLockCount - 1);
+  }
+}
+
+export function isControlledRecoveryInProgress(): boolean {
+  return controlledRecoveryLockCount > 0;
+}
 
 export function getClubSyncSafetyStateForTests(): {
   pullVerified: boolean;
   pullFailed: boolean;
   verifiedUserKey: string | null;
   verifiedScopes: string[];
+  incompleteScoutingPull: boolean;
+  incompleteRosterTeams: string[];
+  incompleteShardLock: boolean;
+  cachedCloudScoutingCount: number;
+  recoveryLocked: boolean;
 } {
   return {
     pullVerified: clubSyncPullVerified,
     pullFailed: clubSyncPullFailed,
     verifiedUserKey: clubSyncVerifiedUserKey,
     verifiedScopes: Array.from(clubSyncVerifiedScopeKeys),
+    incompleteScoutingPull: lastPulledScoutingDocIncomplete,
+    incompleteRosterTeams: Array.from(lastPulledIncompleteRosterTeams),
+    incompleteShardLock: incompleteCloudShardLock,
+    cachedCloudScoutingCount: lastPulledCloudScoutingItems.length,
+    recoveryLocked: isControlledRecoveryInProgress(),
   };
+}
+
+function safeParseJsonArray(raw: string | null): any[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeSetLocalStorageItem(key: string, value: string): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch (err) {
+    console.warn(`Notice writing localStorage key "${key}" (continuing with IndexedDB):`, err);
+    return false;
+  }
+}
+
+function compactScoutingPlayerForStorageMirror(player: any): any {
+  if (!player || typeof player !== 'object') return player;
+  const { attributes: _attrs, ...rest } = player;
+  const rawFoto = typeof rest.foto_url === 'string' ? rest.foto_url : '';
+  return {
+    ...rest,
+    foto_url: rawFoto.startsWith('data:') ? '' : rawFoto,
+  };
+}
+
+function safeMirrorScoutingPlayersToLocalStorage(players: any[]): {
+  written: boolean;
+  compacted: boolean;
+} {
+  if (typeof localStorage === 'undefined') {
+    return { written: false, compacted: false };
+  }
+  const fullJson = JSON.stringify(players);
+  try {
+    localStorage.setItem('ud_lapoveda_table_players', fullJson);
+    return { written: true, compacted: false };
+  } catch (err) {
+    console.warn(
+      'localStorage quota exceeded for ud_lapoveda_table_players; retaining full snapshot in IndexedDB and writing compacted mirror:',
+      err
+    );
+  }
+
+  try {
+    const compacted = players.map(compactScoutingPlayerForStorageMirror);
+    localStorage.setItem('ud_lapoveda_table_players', JSON.stringify(compacted));
+    return { written: true, compacted: true };
+  } catch (compactErr) {
+    console.warn(
+      'Compact localStorage mirror skipped due to quota; IndexedDB holds full scouting snapshot:',
+      compactErr
+    );
+    return { written: false, compacted: true };
+  }
+}
+
+function getSyncRecordUpdatedMs(record: any): number {
+  if (!record || typeof record !== 'object') return 0;
+  if (typeof record._updatedAtMs === 'number' && Number.isFinite(record._updatedAtMs)) {
+    return record._updatedAtMs;
+  }
+  const updated = record.updated_at ? Date.parse(String(record.updated_at)) : NaN;
+  if (Number.isFinite(updated)) return updated;
+  const updatedAlt = record.updatedAt ? Date.parse(String(record.updatedAt)) : NaN;
+  if (Number.isFinite(updatedAlt)) return updatedAlt;
+  const created = record.created_at ? Date.parse(String(record.created_at)) : NaN;
+  if (Number.isFinite(created)) return created;
+  return 0;
+}
+
+function combineScoutingSourcesForMerge(primaryItems: any[], secondaryItems: any[]): any[] {
+  const byId = new Map<string, any>();
+
+  const upsert = (item: any, allowOverwriteOnTie: boolean) => {
+    if (!item || typeof item !== 'object' || !item.id) return;
+    const id = String(item.id);
+    const existing = byId.get(id);
+    if (!existing) {
+      byId.set(id, { ...item });
+      return;
+    }
+
+    const existingTs = getSyncRecordUpdatedMs(existing);
+    const incomingTs = getSyncRecordUpdatedMs(item);
+    const incomingWins = incomingTs > existingTs || (incomingTs === existingTs && allowOverwriteOnTie);
+    const winner = incomingWins ? item : existing;
+    const fallback = incomingWins ? existing : item;
+
+    const winnerFoto = typeof winner.foto_url === 'string' ? winner.foto_url.trim() : '';
+    const fallbackFoto = typeof fallback.foto_url === 'string' ? fallback.foto_url.trim() : '';
+    const mergedAttributes =
+      Array.isArray(winner.attributes) && winner.attributes.length > 0
+        ? winner.attributes
+        : Array.isArray(fallback.attributes) && fallback.attributes.length > 0
+          ? fallback.attributes
+          : winner.attributes ?? fallback.attributes;
+
+    const baseMerged = mergePlayerRecordFieldsPreservingValidValues(winner, fallback);
+    byId.set(id, {
+      ...baseMerged,
+      ...(winnerFoto || fallbackFoto ? { foto_url: winnerFoto || fallbackFoto } : {}),
+      ...(mergedAttributes !== undefined ? { attributes: mergedAttributes } : {}),
+    });
+  };
+
+  for (const item of Array.isArray(primaryItems) ? primaryItems : []) {
+    upsert(item, true);
+  }
+  for (const item of Array.isArray(secondaryItems) ? secondaryItems : []) {
+    upsert(item, false);
+  }
+
+  return Array.from(byId.values());
+}
+
+function isScoutingRecordInDeletedList(player: any, deletedIds: string[]): boolean {
+  if (!player || !Array.isArray(deletedIds) || deletedIds.length === 0) return false;
+  const deletedSet = new Set(deletedIds.map((v) => String(v || '').trim().toLowerCase()).filter(Boolean));
+  const pId = String(player.id || '').trim().toLowerCase();
+  const cleanN = String(player.nombre || '').trim();
+  const cleanA = String(player.apellidos || '').trim();
+  const norm = normalizePlayerNameKey(cleanN, cleanA);
+  const simple = `${cleanN} ${cleanA}`.trim().toLowerCase();
+  return Boolean((pId && deletedSet.has(pId)) || (norm && deletedSet.has(norm)) || (simple && deletedSet.has(simple)));
 }
 
 function ensureHashCacheSyncedWithStorage(): void {
@@ -1654,6 +1817,12 @@ export function clearClubSyncHashCache(): void {
   clubSyncPullVerified = false;
   clubSyncPullFailed = false;
   clubSyncVerifiedScopeKeys.clear();
+  lastPulledCloudScoutingItems = [];
+  lastPulledCloudScoutingSyncedAtMs = 0;
+  lastPulledCloudScoutingAttrs = [];
+  lastPulledScoutingDocIncomplete = false;
+  lastPulledIncompleteRosterTeams.clear();
+  incompleteCloudShardLock = false;
   lastHashStorageRef = typeof localStorage !== 'undefined' ? localStorage : null;
   if (typeof localStorage !== 'undefined') {
     try {
@@ -1671,6 +1840,7 @@ export function resetClubSyncRuntimeStateForTests(): void {
   inFlightFullSyncPromise = null;
   inFlightFullSyncDirection = null;
   syncSerialQueue = Promise.resolve();
+  controlledRecoveryLockCount = 0;
   clearClubSyncHashCache();
 }
 
@@ -2092,9 +2262,55 @@ async function upsertShardedClubSyncArrayDoc(params: {
   return wroteAny;
 }
 
+export async function writeControlledRecoveryScoutingMasterByAdmin(params: {
+  items: any[];
+  deletedScoutingPlayers?: string[];
+  previousCloudChunkCount?: number;
+}): Promise<{ wrote: boolean; chunkCount: number }> {
+  const currentUser = activeClubSyncDriver.getCurrentUser();
+  if (!currentUser || !currentUser.emailVerified || !isStrictAdminEmail(currentUser.email)) {
+    throw new Error('Permiso denegado: solo el administrador principal verificado puede escribir scouting_players_master en recuperación controlada.');
+  }
+
+  if (typeof params.previousCloudChunkCount === 'number' && params.previousCloudChunkCount >= 1) {
+    knownCloudChunkPartsByBaseId.set('scouting_players_master', params.previousCloudChunkCount);
+  }
+
+  const cleanDeleted = Array.isArray(params.deletedScoutingPlayers)
+    ? Array.from(new Set(params.deletedScoutingPlayers.filter(Boolean)))
+    : [];
+
+  const wrote = await upsertShardedClubSyncArrayDoc({
+    baseId: 'scouting_players_master',
+    module: 'scouting',
+    category: 'scouting_players',
+    chunkCategory: 'scouting_players_chunk',
+    team: 'ALL',
+    items: params.items,
+    ...(cleanDeleted.length > 0
+      ? { extraPayload: { deletedScoutingPlayers: cleanDeleted } }
+      : {}),
+  });
+
+  lastPulledCloudScoutingItems = (Array.isArray(params.items) ? params.items : []).map((p) =>
+    p && typeof p === 'object' ? { ...p } : p
+  );
+  lastPulledCloudScoutingSyncedAtMs = Date.now();
+  lastPulledScoutingDocIncomplete = false;
+
+  return {
+    wrote,
+    chunkCount: knownCloudChunkPartsByBaseId.get('scouting_players_master') || 1,
+  };
+}
+
 async function runSyncAllClubDataInternal(
   options?: ClubSyncOptions
 ): Promise<{ pushed: number; pulled: number; pullFailed?: boolean }> {
+  if (isControlledRecoveryInProgress()) {
+    return { pushed: 0, pulled: 0 };
+  }
+
   const currentUser = activeClubSyncDriver.getCurrentUser();
   if (!currentUser || !currentUser.emailVerified) {
     return { pushed: 0, pulled: 0 };
@@ -2106,6 +2322,9 @@ async function runSyncAllClubDataInternal(
     clubSyncVerifiedUserKey = userSessionKey;
     clubSyncPullVerified = false;
     clubSyncPullFailed = false;
+    incompleteCloudShardLock = false;
+    lastPulledScoutingDocIncomplete = false;
+    lastPulledIncompleteRosterTeams.clear();
     clubSyncVerifiedScopeKeys.clear();
   }
 
@@ -2156,9 +2375,12 @@ async function runSyncAllClubDataInternal(
       }
     });
   }
+  const isGlobalFullPull = !scopesSet && !teamFilterSet;
+
   const isTargetScopeVerified =
     clubSyncPullVerified &&
     !clubSyncPullFailed &&
+    !incompleteCloudShardLock &&
     (clubSyncVerifiedScopeKeys.has('__FULL__') ||
       requestedVerificationKeys.every((k) => clubSyncVerifiedScopeKeys.has(k)));
 
@@ -2175,7 +2397,8 @@ async function runSyncAllClubDataInternal(
     direction === 'pull' ||
     direction === 'bidirectional' ||
     !isTargetScopeVerified ||
-    clubSyncPullFailed;
+    clubSyncPullFailed ||
+    incompleteCloudShardLock;
 
   if (mustPullBeforeAction) {
     try {
@@ -2184,6 +2407,9 @@ async function runSyncAllClubDataInternal(
         allowedModules,
       });
       const seenDocIds = new Set<string>();
+      let incompleteShardsInThisPull = false;
+      let scoutingShardFailedInThisPull = false;
+      const failedRosterTeamsInThisPull = new Set<string>();
 
       // Index sharded chunks by baseId + syncBatchId + chunkIndex and record known part counts
       const chunkLookup = new Map<string, Array<{ docId: string; chunkIndex: number; items: any[]; payload: Record<string, any> }>>();
@@ -2268,11 +2494,17 @@ async function runSyncAllClubDataInternal(
               String(d.team),
               assembled.items.map((p: any) => ({ ...p, equipo_asignado: p?.equipo_asignado || d.team }))
             );
+          } else {
+            incompleteShardsInThisPull = true;
+            failedRosterTeamsInThisPull.add(String(d.team));
           }
         } else if (d?.category === 'scouting_players' && Array.isArray(d?.payload?.items)) {
           const assembled = reassembleShardedItems(cleanDocId, d.payload);
           if (assembled.complete) {
             cachedScoutingReference = assembled.items;
+          } else {
+            incompleteShardsInThisPull = true;
+            scoutingShardFailedInThisPull = true;
           }
         }
       }
@@ -2338,12 +2570,22 @@ async function runSyncAllClubDataInternal(
           const assembled = reassembleShardedItems(cleanDocId || 'scouting_players_master', data.payload);
           if (!assembled.complete) {
             syncedClubDocHashCache.delete(cleanDocId || 'scouting_players_master');
-            console.warn('Skipping partial sharded scouting_players_master batch until all chunks arrive.');
+            lastPulledScoutingDocIncomplete = true;
+            scoutingShardFailedInThisPull = true;
+            incompleteShardsInThisPull = true;
+            console.warn('Skipping partial sharded scouting_players_master batch until all chunks arrive; PUSH blocked.');
             continue;
           }
 
-          const existingRaw = localStorage.getItem('ud_lapoveda_table_players');
-          const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
+          lastPulledScoutingDocIncomplete = false;
+          const cloudSyncedAtMs = Number(data.payload?.syncedAtMs || 0);
+          lastPulledCloudScoutingItems = assembled.items.map((p: any) =>
+            p && typeof p === 'object' ? { ...p } : p
+          );
+          lastPulledCloudScoutingSyncedAtMs = cloudSyncedAtMs;
+
+          const existingRaw = typeof localStorage !== 'undefined' ? localStorage.getItem('ud_lapoveda_table_players') : null;
+          const existing: any[] = safeParseJsonArray(existingRaw);
           await ensureScoutingPlayersHydrated().catch(() => []);
           const localScouting: any[] = getScoutingLocalPlayers();
 
@@ -2355,20 +2597,31 @@ async function runSyncAllClubDataInternal(
             saveScoutingDeletedList(mergedDeletedIds);
           }
 
-          const cloudSyncedAtMs = Number(data.payload?.syncedAtMs || 0);
           const mergedPlayers = mergeScoutingPlayerRecords({
             cloudItems: assembled.items,
-            localItems: [...existing, ...localScouting],
+            localItems: combineScoutingSourcesForMerge(localScouting, existing),
             deletedIds: mergedDeletedIds,
             cloudSyncedAtMs,
           });
           if (mergedPlayers.length > 0 || existingRaw !== null) {
-            const nextJson = JSON.stringify(mergedPlayers);
-            const changedLocal = nextJson !== existingRaw;
-            localStorage.setItem('ud_lapoveda_table_players', nextJson);
-            if (mergedPlayers.length !== localScouting.length || cloudSyncedAtMs > 0) {
-              await saveScoutingLocalPlayers(mergedPlayers as any).catch(() => {});
-            }
+            // 1. Always save complete records (with base64 photos & attributes) to IndexedDB FIRST
+            const shouldSaveIdb =
+              mergedPlayers.length !== localScouting.length ||
+              cloudSyncedAtMs > 0 ||
+              computeSyncContentHash(mergedPlayers) !== computeSyncContentHash(localScouting);
+            const idbResult = shouldSaveIdb
+              ? await saveScoutingLocalPlayers(mergedPlayers as any).catch((err) => {
+                  console.warn('Notice saving scouting players to IndexedDB:', err);
+                  return { ok: false, persistedToIdb: false };
+                })
+              : { ok: true, persistedToIdb: true };
+
+            // 2. Mirror to localStorage safely so QuotaExceededError never aborts the pull or IDB save
+            const mirrorRes = safeMirrorScoutingPlayersToLocalStorage(mergedPlayers);
+            const changedLocal =
+              computeSyncContentHash(mergedPlayers) !== computeSyncContentHash(existing) ||
+              (!mirrorRes.written && Boolean(idbResult?.ok)) ||
+              mirrorRes.compacted;
             if (changedLocal && typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent(SCOUTING_PLAYERS_UPDATED_EVENT));
               window.dispatchEvent(new CustomEvent('player-updated'));
@@ -2376,8 +2629,12 @@ async function runSyncAllClubDataInternal(
             pulled++;
           }
         } else if (data.category === 'scouting_attributes' && Array.isArray(items) && hasScope('scouting')) {
-          const existingRaw = localStorage.getItem('ud_lapoveda_table_player_attributes');
-          const existing: any[] = existingRaw ? JSON.parse(existingRaw) : [];
+          lastPulledCloudScoutingAttrs = items.map((r: any) => (r && typeof r === 'object' ? { ...r } : r));
+          const existingRaw =
+            typeof localStorage !== 'undefined'
+              ? localStorage.getItem('ud_lapoveda_table_player_attributes')
+              : null;
+          const existing: any[] = safeParseJsonArray(existingRaw);
           const attrByKey = new Map<string, any>();
           items.forEach((row: any) => {
             if (row && row.player_id && row.atributo) {
@@ -2405,7 +2662,7 @@ async function runSyncAllClubDataInternal(
           if (mergedAttrs.length > 0) {
             const nextAttrJson = JSON.stringify(mergedAttrs);
             const changedAttrs = nextAttrJson !== existingRaw;
-            localStorage.setItem('ud_lapoveda_table_player_attributes', nextAttrJson);
+            safeSetLocalStorageItem('ud_lapoveda_table_player_attributes', nextAttrJson);
             if (changedAttrs && typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent(SCOUTING_PLAYERS_UPDATED_EVENT));
               window.dispatchEvent(new CustomEvent('player-updated'));
@@ -2413,12 +2670,14 @@ async function runSyncAllClubDataInternal(
             pulled++;
           }
         } else if (data.category === 'club_needs' && Array.isArray(items) && hasScope('needs')) {
-          localStorage.setItem('ud_lapoveda_needs_backup', JSON.stringify(items));
-          localStorage.setItem('ud_lapoveda_table_needs', JSON.stringify(items));
+          const needsJson = JSON.stringify(items);
+          safeSetLocalStorageItem('ud_lapoveda_needs_backup', needsJson);
+          safeSetLocalStorageItem('ud_lapoveda_table_needs', needsJson);
           pulled++;
         } else if (data.category === 'club_coaches' && Array.isArray(items) && hasScope('coaches')) {
-          localStorage.setItem('ud_lapoveda_coaches_backup', JSON.stringify(items));
-          localStorage.setItem('ud_lapoveda_table_coaches', JSON.stringify(items));
+          const coachesJson = JSON.stringify(items);
+          safeSetLocalStorageItem('ud_lapoveda_coaches_backup', coachesJson);
+          safeSetLocalStorageItem('ud_lapoveda_table_coaches', coachesJson);
           pulled++;
         } else if (
           data.category === 'team_roster' &&
@@ -2430,13 +2689,16 @@ async function runSyncAllClubDataInternal(
           const assembled = reassembleShardedItems(cleanDocId || `roster_${sanitizeDocId(data.team.toLowerCase())}`, data.payload);
           if (!assembled.complete) {
             syncedClubDocHashCache.delete(cleanDocId);
-            console.warn(`Skipping partial sharded roster batch for ${data.team} until all chunks arrive.`);
+            lastPulledIncompleteRosterTeams.add(String(data.team));
+            failedRosterTeamsInThisPull.add(String(data.team));
+            incompleteShardsInThisPull = true;
+            console.warn(`Skipping partial sharded roster batch for ${data.team} until all chunks arrive; PUSH blocked.`);
             continue;
           }
 
           const key = `team_roster_${data.team}`;
-          const localRaw = localStorage.getItem(key);
-          const localArr: any[] = localRaw ? JSON.parse(localRaw) : [];
+          const localRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+          const localArr: any[] = safeParseJsonArray(localRaw);
 
           const cloudDeleted = normalizeDeletedPlayerTombstones(data.payload?.deletedPlayers);
           const localDeleted = getTeamRosterDeletedTombstones(data.team);
@@ -2467,7 +2729,7 @@ async function runSyncAllClubDataInternal(
           if (mergedRoster.length > 0 || isCloudAuthoritative || mergedDeleted.length > 0) {
             const nextJson = JSON.stringify(mergedRoster);
             if (localRaw !== nextJson) {
-              localStorage.setItem(key, nextJson);
+              safeSetLocalStorageItem(key, nextJson);
               if (typeof window !== 'undefined') {
                 window.dispatchEvent(new CustomEvent('player-updated', { detail: { team: data.team } }));
               }
@@ -2482,10 +2744,8 @@ async function runSyncAllClubDataInternal(
           (!teamFilterSet || teamFilterSet.has(data.team))
         ) {
           const delKey = `team_deleted_sessions_${data.team}`;
-          const localDelRaw = localStorage.getItem(delKey);
-          const localDelList: DeletedSessionTombstone[] = localDelRaw
-            ? JSON.parse(localDelRaw)
-            : [];
+          const localDelRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(delKey) : null;
+          const localDelList: DeletedSessionTombstone[] = safeParseJsonArray(localDelRaw);
           const mergedTombstones = [...localDelList];
           items.forEach((cloudTomb: any) => {
             if (!cloudTomb || typeof cloudTomb !== 'object') return;
@@ -2498,7 +2758,7 @@ async function runSyncAllClubDataInternal(
               mergedTombstones.push(cloudTomb);
             }
           });
-          localStorage.setItem(delKey, JSON.stringify(mergedTombstones));
+          safeSetLocalStorageItem(delKey, JSON.stringify(mergedTombstones));
           pulled++;
         } else if (
           data.category === 'team_sessions' &&
@@ -2511,12 +2771,13 @@ async function runSyncAllClubDataInternal(
             registerOrPersistCustomTeam(data.team);
           }
           const key = `team_sessions_${data.team}`;
-          const localRaw = localStorage.getItem(key);
-          const localArr: any[] = localRaw ? JSON.parse(localRaw) : [];
-          const deletedRaw = localStorage.getItem(`team_deleted_sessions_${data.team}`);
-          const deletedList: DeletedSessionTombstone[] = deletedRaw
-            ? JSON.parse(deletedRaw)
-            : [];
+          const localRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+          const localArr: any[] = safeParseJsonArray(localRaw);
+          const deletedRaw =
+            typeof localStorage !== 'undefined'
+              ? localStorage.getItem(`team_deleted_sessions_${data.team}`)
+              : null;
+          const deletedList: DeletedSessionTombstone[] = safeParseJsonArray(deletedRaw);
           const mergedSessions = mergeAndFilterTeamSessionsForTargetTeam(
             items,
             localArr,
@@ -2527,7 +2788,7 @@ async function runSyncAllClubDataInternal(
             (mergedSessions.length > 0 || localRaw !== null) &&
             JSON.stringify(mergedSessions) !== JSON.stringify(localArr)
           ) {
-            localStorage.setItem(key, JSON.stringify(mergedSessions));
+            safeSetLocalStorageItem(key, JSON.stringify(mergedSessions));
             pulled++;
           }
         } else if (
@@ -2560,8 +2821,8 @@ async function runSyncAllClubDataInternal(
           (!teamFilterSet || teamFilterSet.has(data.team))
         ) {
           const key = `team_matches_${data.team}`;
-          const localRaw = localStorage.getItem(key);
-          const localArr = localRaw ? JSON.parse(localRaw) : [];
+          const localRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+          const localArr = safeParseJsonArray(localRaw);
           const deletedIds = getDeletedMatchIdsForTeam(data.team);
           const merged = mergeMatchRecords(
             items,
@@ -2569,7 +2830,7 @@ async function runSyncAllClubDataInternal(
             deletedIds
           );
           if (merged.length > 0) {
-            localStorage.setItem(key, JSON.stringify(merged));
+            safeSetLocalStorageItem(key, JSON.stringify(merged));
             pulled++;
           }
         } else if (
@@ -2580,8 +2841,8 @@ async function runSyncAllClubDataInternal(
           (!teamFilterSet || teamFilterSet.has(data.team))
         ) {
           const key = `team_gameplans_${data.team}`;
-          const localRaw = localStorage.getItem(key);
-          const localArr = localRaw ? JSON.parse(localRaw) : [];
+          const localRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+          const localArr = safeParseJsonArray(localRaw);
           const deletedPlanIds = getDeletedPlanIdsForTeam(data.team);
           const merged = mergeMatchPlanRecords(
             items,
@@ -2589,7 +2850,7 @@ async function runSyncAllClubDataInternal(
             deletedPlanIds
           );
           if (merged.length > 0) {
-            localStorage.setItem(key, JSON.stringify(merged));
+            safeSetLocalStorageItem(key, JSON.stringify(merged));
             pulled++;
           }
         } else if (
@@ -2599,8 +2860,13 @@ async function runSyncAllClubDataInternal(
           hasScope('competitions')
         ) {
           const key = 'club_teams_competition_configs_v2';
-          const localRaw = localStorage.getItem(key);
-          const localMap: Record<string, any> = localRaw ? JSON.parse(localRaw) : {};
+          const localRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+          let localMap: Record<string, any> = {};
+          try {
+            localMap = localRaw ? JSON.parse(localRaw) : {};
+          } catch {
+            localMap = {};
+          }
           const { mergedMap, changed } = mergeCompetitionConfigsMap(items as Record<string, any>, localMap, !localRaw);
 
           if (changed) {
@@ -2635,7 +2901,7 @@ async function runSyncAllClubDataInternal(
               });
             });
 
-            localStorage.setItem(key, JSON.stringify(storageMap));
+            safeSetLocalStorageItem(key, JSON.stringify(storageMap));
             if (typeof window !== 'undefined') {
               window.dispatchEvent(new CustomEvent('club_competition_config_updated', { detail: { all: true } }));
             }
@@ -2652,6 +2918,44 @@ async function runSyncAllClubDataInternal(
       });
       persistHashCacheToStorage();
 
+      if (scoutingShardFailedInThisPull) {
+        lastPulledScoutingDocIncomplete = true;
+      }
+      failedRosterTeamsInThisPull.forEach((t) => lastPulledIncompleteRosterTeams.add(t));
+
+      if (incompleteShardsInThisPull) {
+        incompleteCloudShardLock = true;
+        clubSyncPullFailed = true;
+        clubSyncPullVerified = false;
+        clubSyncVerifiedScopeKeys.clear();
+        console.warn('Pull from /club_sync had incomplete sharded documents; blocking subsequent push until a full global pull completes.');
+        return { pushed: 0, pulled, pullFailed: true };
+      }
+
+      if (incompleteCloudShardLock && !isGlobalFullPull) {
+        clubSyncPullFailed = true;
+        clubSyncPullVerified = false;
+        clubSyncVerifiedScopeKeys.clear();
+        console.warn(
+          'Partial /club_sync pull cannot clear an active incomplete-shard PUSH lock; a full global pull is required.'
+        );
+        return { pushed: 0, pulled, pullFailed: true };
+      }
+
+      // Reset shard lock only after a complete, verified global pull (or scope clear when unlocked)
+      if (isGlobalFullPull) {
+        incompleteCloudShardLock = false;
+        lastPulledScoutingDocIncomplete = false;
+        lastPulledIncompleteRosterTeams.clear();
+      } else {
+        if (hasScope('scouting')) {
+          lastPulledScoutingDocIncomplete = false;
+        }
+        if (hasScope('rosters') && !teamFilterSet) {
+          lastPulledIncompleteRosterTeams.clear();
+        }
+      }
+
       // Mark pull verified ONLY after completing the /club_sync pull cleanly
       clubSyncPullVerified = true;
       clubSyncPullFailed = false;
@@ -2665,8 +2969,15 @@ async function runSyncAllClubDataInternal(
     }
   }
 
-  // Block PUSH unless this session has verified it holds the latest Firestore snapshot
-  if ((direction === 'push' || direction === 'bidirectional') && (!clubSyncPullVerified || clubSyncPullFailed)) {
+  // Block PUSH unless this session has verified it holds the latest complete Firestore snapshot
+  if (
+    (direction === 'push' || direction === 'bidirectional') &&
+    (!clubSyncPullVerified ||
+      clubSyncPullFailed ||
+      incompleteCloudShardLock ||
+      lastPulledScoutingDocIncomplete ||
+      lastPulledIncompleteRosterTeams.size > 0)
+  ) {
     return { pushed: 0, pulled, pullFailed: true };
   }
 
@@ -2678,63 +2989,110 @@ async function runSyncAllClubDataInternal(
         allowedModules.includes('scouting') &&
         hasScope('scouting')
       ) {
-        const playersData = await activeClubSyncDriver.fetchSupabaseTable('players');
-        const localTablePlayersRaw = localStorage.getItem('ud_lapoveda_table_players');
-        const localTablePlayers: any[] = localTablePlayersRaw ? JSON.parse(localTablePlayersRaw) : [];
-        await ensureScoutingPlayersHydrated().catch(() => []);
-        const localScoutingPlayers: any[] = getScoutingLocalPlayers();
+        if (lastPulledScoutingDocIncomplete) {
+          console.warn('Blocked scouting_players_master PUSH because prior Firestore download was incomplete.');
+        } else {
+          const playersData = await activeClubSyncDriver.fetchSupabaseTable('players').catch(() => []);
+          const localTablePlayersRaw =
+            typeof localStorage !== 'undefined' ? localStorage.getItem('ud_lapoveda_table_players') : null;
+          const localTablePlayers: any[] = safeParseJsonArray(localTablePlayersRaw);
+          await ensureScoutingPlayersHydrated().catch(() => []);
+          const localScoutingPlayers: any[] = getScoutingLocalPlayers();
 
-        const deletedScoutingList = getScoutingDeletedList();
-        const combinedPlayers = mergeScoutingPlayerRecords({
-          cloudItems: Array.isArray(playersData) ? playersData : [],
-          localItems: [...localTablePlayers, ...localScoutingPlayers],
-          deletedIds: deletedScoutingList,
-          cloudSyncedAtMs: Date.now(),
-        });
-        if (combinedPlayers.length > 0 || deletedScoutingList.length > 0) {
-          if (
-            await upsertShardedClubSyncArrayDoc({
-              baseId: 'scouting_players_master',
-              module: 'scouting',
-              category: 'scouting_players',
-              chunkCategory: 'scouting_players_chunk',
-              team: 'ALL',
-              items: combinedPlayers,
-              ...(deletedScoutingList.length > 0
-                ? { extraPayload: { deletedScoutingPlayers: deletedScoutingList } }
-                : {}),
-            })
-          ) {
-            pushed++;
-          }
-        }
+          const deletedScoutingList = getScoutingDeletedList();
+          const combinedCloudScouting = combineScoutingSourcesForMerge(
+            lastPulledCloudScoutingItems,
+            Array.isArray(playersData) ? playersData : []
+          );
+          const combinedLocalScouting = combineScoutingSourcesForMerge(
+            localScoutingPlayers,
+            localTablePlayers
+          );
 
-        const attrData = await activeClubSyncDriver.fetchSupabaseTable('player_attributes');
-        const localAttrsRaw = localStorage.getItem('ud_lapoveda_table_player_attributes');
-        const localAttrs: any[] = localAttrsRaw ? JSON.parse(localAttrsRaw) : [];
-        const attrMap = new Map<string, any>();
-        (Array.isArray(attrData) ? attrData : []).forEach((row: any) => {
-          if (row && row.player_id && row.atributo) {
-            attrMap.set(`${row.player_id}::${row.atributo}`, row);
+          const combinedPlayers = mergeScoutingPlayerRecords({
+            cloudItems: combinedCloudScouting,
+            localItems: combinedLocalScouting,
+            deletedIds: deletedScoutingList,
+            cloudSyncedAtMs: Math.max(lastPulledCloudScoutingSyncedAtMs, Date.now()),
+          });
+
+          // Shrinkage guard: never drop a previously pulled non-tombstoned cloud record
+          const presentIds = new Set(combinedPlayers.map((p: any) => String(p?.id || '').trim()));
+          for (const prevCloud of lastPulledCloudScoutingItems) {
+            const prevId = String(prevCloud?.id || '').trim();
+            if (!prevId || presentIds.has(prevId)) continue;
+            if (!isScoutingRecordInDeletedList(prevCloud, deletedScoutingList)) {
+              combinedPlayers.push(prevCloud);
+              presentIds.add(prevId);
+            }
           }
-        });
-        localAttrs.forEach((row: any) => {
-          if (row && row.player_id && row.atributo) {
-            attrMap.set(`${row.player_id}::${row.atributo}`, row);
+
+          if (combinedPlayers.length > 0 || deletedScoutingList.length > 0) {
+            if (
+              await upsertShardedClubSyncArrayDoc({
+                baseId: 'scouting_players_master',
+                module: 'scouting',
+                category: 'scouting_players',
+                chunkCategory: 'scouting_players_chunk',
+                team: 'ALL',
+                items: combinedPlayers,
+                ...(deletedScoutingList.length > 0
+                  ? { extraPayload: { deletedScoutingPlayers: deletedScoutingList } }
+                  : {}),
+              })
+            ) {
+              pushed++;
+              lastPulledCloudScoutingItems = combinedPlayers.map((p: any) =>
+                p && typeof p === 'object' ? { ...p } : p
+              );
+              lastPulledCloudScoutingSyncedAtMs = Date.now();
+            }
           }
-        });
-        const combinedAttrs = Array.from(attrMap.values());
-        if (combinedAttrs.length > 0) {
-          if (
-            await upsertClubSyncDoc({
-              id: 'scouting_attributes_master',
-              module: 'scouting',
-              category: 'scouting_attributes',
-              team: 'ALL',
-              items: combinedAttrs,
-            })
-          ) {
-            pushed++;
+
+          const attrData = await activeClubSyncDriver.fetchSupabaseTable('player_attributes').catch(() => []);
+          const localAttrsRaw =
+            typeof localStorage !== 'undefined'
+              ? localStorage.getItem('ud_lapoveda_table_player_attributes')
+              : null;
+          const localAttrs: any[] = safeParseJsonArray(localAttrsRaw);
+          const attrMap = new Map<string, any>();
+          const mergeAttrRow = (row: any, preferNewerLocal: boolean) => {
+            if (!row || !row.player_id || !row.atributo) return;
+            const key = `${row.player_id}::${row.atributo}`;
+            const prev = attrMap.get(key);
+            if (!prev) {
+              attrMap.set(key, row);
+              return;
+            }
+            const nextVal = Number(row.valor) || 0;
+            const prevVal = Number(prev.valor) || 0;
+            const nextTs = row.updated_at ? Date.parse(row.updated_at) : 0;
+            const prevTs = prev.updated_at ? Date.parse(prev.updated_at) : 0;
+            if (nextTs > prevTs || (preferNewerLocal && nextTs >= prevTs) || (nextVal > 0 && prevVal === 0)) {
+              attrMap.set(key, row);
+            }
+          };
+
+          lastPulledCloudScoutingAttrs.forEach((row) => mergeAttrRow(row, false));
+          (Array.isArray(attrData) ? attrData : []).forEach((row) => mergeAttrRow(row, false));
+          localAttrs.forEach((row) => mergeAttrRow(row, true));
+
+          const combinedAttrs = Array.from(attrMap.values());
+          if (combinedAttrs.length > 0) {
+            if (
+              await upsertClubSyncDoc({
+                id: 'scouting_attributes_master',
+                module: 'scouting',
+                category: 'scouting_attributes',
+                team: 'ALL',
+                items: combinedAttrs,
+              })
+            ) {
+              pushed++;
+              lastPulledCloudScoutingAttrs = combinedAttrs.map((r: any) =>
+                r && typeof r === 'object' ? { ...r } : r
+              );
+            }
           }
         }
       }
@@ -2952,7 +3310,7 @@ async function runSyncAllClubDataInternal(
                 );
 
                 if (mergedMatches.length > 0 || localMatchesRaw !== null) {
-                  localStorage.setItem(`team_matches_${team}`, JSON.stringify(mergedMatches));
+                  safeSetLocalStorageItem(`team_matches_${team}`, JSON.stringify(mergedMatches));
                 }
 
                 if (direction === 'push' || direction === 'bidirectional') {
@@ -3037,7 +3395,7 @@ async function runSyncAllClubDataInternal(
                 );
 
                 if (mergedPlans.length > 0 || localPlansRaw !== null) {
-                  localStorage.setItem(`team_gameplans_${team}`, JSON.stringify(mergedPlans));
+                  safeSetLocalStorageItem(`team_gameplans_${team}`, JSON.stringify(mergedPlans));
                 }
 
                 if (direction === 'push' || direction === 'bidirectional') {
@@ -3306,6 +3664,7 @@ export async function pushTeamCompetitionsToCloudBestEffort(
   configsMap?: Record<string, any>
 ): Promise<boolean> {
   if (typeof localStorage === 'undefined') return false;
+  if (clubSyncPullFailed || incompleteCloudShardLock) return false;
   const currentUser = activeClubSyncDriver.getCurrentUser();
   if (!currentUser || !currentUser.emailVerified) return false;
 
@@ -3384,6 +3743,7 @@ export function subscribeToClubSyncUpdates(params: {
 
   const flushPull = () => {
     debounceTimer = null;
+    if (isControlledRecoveryInProgress()) return;
     if (pendingScopes.size === 0) return;
     const scopes = Array.from(pendingScopes);
     const teams = Array.from(pendingTeams);
@@ -3407,6 +3767,9 @@ export function subscribeToClubSyncUpdates(params: {
       (snapshot) => {
         if (isFirstSnapshot) {
           isFirstSnapshot = false;
+          return;
+        }
+        if (isControlledRecoveryInProgress()) {
           return;
         }
         let hasRemoteChanges = false;

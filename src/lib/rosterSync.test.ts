@@ -654,3 +654,78 @@ test('Two devices editing distinct players in the same roster concurrently prese
   assert.equal(finalCloudItems.find((p: any) => p.id === 'infb-2')?.dorsal, '7');
 });
 
+test('mergeScoutingPlayerRecords and reconcileSingleRosterPair preserve valid values over newer null unless explicitly cleared', async () => {
+  const { mergePlayerRecordFieldsPreservingValidValues, mergeScoutingPlayerRecords, reconcileSingleRosterPair } =
+    await import('./rosterSync');
+
+  const direct = mergePlayerRecordFieldsPreservingValidValues(
+    {
+      id: 'p1',
+      nombre: 'Alba',
+      telefono: null,
+      observaciones: null,
+      potencial: null,
+      _clearedFields: ['observaciones'],
+    },
+    {
+      id: 'p1',
+      nombre: 'Alba',
+      telefono: '600999888',
+      observaciones: 'Valor previo',
+      potencial: 5,
+    }
+  );
+  assert.equal(direct.telefono, '600999888');
+  assert.equal(direct.potencial, 5);
+  assert.equal(direct.observaciones, null);
+
+  const rosterMerged = reconcileSingleRosterPair({
+    teamName: 'SENIOR FEMENINO',
+    cloudSyncedAtMs: 1000,
+    cloud: {
+      id: 'p2',
+      nombre: 'Irene',
+      apellidos: 'Gil',
+      dorsal: '6',
+      posicion: 'Mediocentro',
+      telefono: '655444333',
+      _updatedAtMs: 2000,
+    },
+    local: {
+      id: 'p2',
+      nombre: 'Irene',
+      apellidos: 'Gil',
+      dorsal: '6',
+      posicion: null,
+      telefono: null,
+      _updatedAtMs: 5000,
+    },
+  });
+  assert.equal(rosterMerged.posicion, 'Mediocentro');
+  assert.equal(rosterMerged.telefono, '655444333');
+
+  const scoutingMerged = mergeScoutingPlayerRecords({
+    cloudSyncedAtMs: 1000,
+    cloudItems: [
+      {
+        id: 'p3',
+        nombre: 'Marta',
+        apellidos: 'Soler',
+        observaciones: 'Ojeada en torneo',
+        _updatedAtMs: 1000,
+      },
+    ],
+    localItems: [
+      {
+        id: 'p3',
+        nombre: 'Marta',
+        apellidos: 'Soler',
+        observaciones: null,
+        _updatedAtMs: 8000,
+      },
+    ],
+  });
+  assert.equal(scoutingMerged[0].observaciones, 'Ojeada en torneo');
+});
+
+
