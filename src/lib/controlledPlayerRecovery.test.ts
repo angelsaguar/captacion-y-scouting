@@ -39,6 +39,7 @@ import {
 import {
   SUPABASE_PLAYERS_VALID_COLUMNS,
   auditSupabasePlayersVisibilityWithClient,
+  buildControlledRecoveryDryRunExportReport,
   executeControlledPlayerRecovery,
   extractTeamRosterTombstonesFromFirestoreDocs,
   projectPlayerToSupabaseSchema,
@@ -675,5 +676,172 @@ test('Direct Firestore club_sync/roster_* payload.deletedPlayers tombstones prot
   assert.equal(writtenFs.some((p) => p.id === targetDeletedPlayer.id), false);
   assert.equal(writtenSb.some((p) => p.id === targetDeletedPlayer.id), false);
   assert.equal(writtenIdb.some((p) => p.id === targetDeletedPlayer.id), false);
+});
+
+test('buildControlledRecoveryDryRunExportReport builds all 6 read-only diagnostic sections with tombstone origins, 3 CELIA PORRAS, df82f533, ee1bca78 and unverified Supabase audit', async () => {
+  const existingFsAndIdb = {
+    ...fixtureParsed.players_to_restore[0],
+    foto_url: 'data:image/jpeg;base64,AAAA1234',
+  };
+  const tombFsScouting = fixtureParsed.players_to_restore[1];
+  const tombLocalTeam = fixtureParsed.players_to_restore[2];
+
+  const fsTeamTombstones = extractTeamRosterTombstonesFromFirestoreDocs([]);
+  const localTeamMap = new Map();
+  localTeamMap.set(
+    String(tombLocalTeam.equipo_asignado || 'SENIOR FEMENINO').trim().toUpperCase(),
+    [
+      {
+        id: tombLocalTeam.id,
+        fullName: `${tombLocalTeam.nombre} ${tombLocalTeam.apellidos}`.toLowerCase(),
+        deletedAtMs: 1700000000000,
+      },
+    ]
+  );
+
+  const fsTeamRostersMap = new Map<string, any[]>();
+  fsTeamRostersMap.set('SENIOR FEMENINO', [
+    {
+      id: 'df82f533-dcd5-4178-b3a9-6c68bf215fe0',
+      nombre: 'CELIA',
+      apellidos: 'PORRAS',
+      estado: 'Interesa',
+      equipo_asignado: 'SENIOR FEMENINO',
+    },
+  ]);
+
+  let writeCalls = 0;
+  setControlledRecoveryDriverForTests({
+    getAuthUser: () => ({
+      uid: 'admin-uid',
+      email: ADMIN_EMAIL,
+      emailVerified: true,
+    }),
+    readFirestoreScoutingSnapshot: async () => ({
+      items: [existingFsAndIdb],
+      deletedScoutingPlayers: [tombFsScouting.id],
+      chunkCount: 2,
+      docExists: true,
+    }),
+    readFirestoreTeamRosterTombstones: async () => fsTeamTombstones,
+    readFirestoreTeamRostersItems: async () => fsTeamRostersMap,
+    readFirestoreAttributesSnapshot: async () => [
+      { player_id: 'ee1bca78-010d-41b5-a442-67ab0fe370a3', atributo: 'Velocidad', valor: 4 },
+    ],
+    readSupabasePlayersAudit: async () => ({
+      rows: [],
+      complete: false,
+      exactCount: null,
+      reason: 'No se pudo verificar la visibilidad RLS en Supabase public.users (permission denied for table users).',
+      checks: {
+        hasAccessToken: true,
+        rpcIsAdminStatus: 'error',
+        rpcIsAdminError: 'permission denied for function is_admin',
+        usersQueryStatus: 'error',
+        usersQueryError: 'permission denied for table users',
+        playersCountStatus: 'skipped',
+      },
+    }),
+    readSupabaseUserIds: async () => [],
+    readSupabaseAttributes: async () => {
+      throw new Error('Should not read Supabase attributes when Supabase read is unverified');
+    },
+    readIndexedDbPlayers: async () => [existingFsAndIdb],
+    readLocalPlayerAttributes: () => [
+      { player_id: 'df82f533-dcd5-4178-b3a9-6c68bf215fe0', atributo: 'Control', valor: 3 },
+      { player_id: 'ee1bca78-010d-41b5-a442-67ab0fe370a3', atributo: 'Velocidad', valor: 4 },
+    ],
+    readLocalTeamRosters: () => [],
+    readLocalTombstones: () => ({
+      scoutingDeletedIds: [],
+      teamDeletedByTeam: localTeamMap,
+    }),
+    writeIndexedDbPlayers: async () => {
+      writeCalls++;
+    },
+    writeFirestoreScoutingMaster: async () => {
+      writeCalls++;
+      return { wrote: true, chunkCount: 1 };
+    },
+    upsertSupabasePlayersIgnoreDuplicates: async () => {
+      writeCalls++;
+      return { inserted: 0, errors: [] };
+    },
+  });
+
+  const dryRun = await runControlledRecoveryDryRun({
+    actor: ADMIN_ACTOR,
+    rawInput: fixtureParsed,
+    sourceFileName: 'RECUPERACION_SEGURA_71_JUGADORES.json',
+  });
+  assert.equal(writeCalls, 0);
+
+  const exported = buildControlledRecoveryDryRunExportReport(dryRun);
+  assert.equal(exported.metadatos.solo_lectura, true);
+  assert.equal(exported.metadatos.escrituras_realizadas, 0);
+  assert.equal(exported.metadatos.recuperacion_ejecutada, false);
+
+  // Section 1: existing UUIDs
+  const sec1 = exported['1_fichas_existentes_por_uuid'];
+  assert.equal(sec1.total, 1);
+  assert.equal(sec1.fichas[0].uuid, existingFsAndIdb.id);
+  assert.deepEqual(sec1.fichas[0].almacenes_encontrados, [
+    'firestore:club_sync/scouting_players_master',
+    'indexedDB:scouting_players',
+  ]);
+  assert.equal(sec1.fichas[0].estado_supabase, 'no_verificado_por_bloqueo_rls');
+  assert.equal(sec1.fichas[0].resumen_por_almacen.firestore.tiene_foto, true);
+  assert.equal(sec1.fichas[0].resumen_por_almacen.firestore.foto_url, undefined);
+
+  // Section 2: tombstones with origins
+  const sec2 = exported['2_fichas_protegidas_por_tombstones'];
+  assert.equal(sec2.total, 2);
+  const tombFsEntry = sec2.fichas.find((f: any) => f.uuid === tombFsScouting.id);
+  assert.deepEqual(tombFsEntry.almacenes_origen_tombstone, [
+    'firestore:club_sync/scouting_players_master.deletedScoutingPlayers',
+  ]);
+  const tombLocalEntry = sec2.fichas.find((f: any) => f.uuid === tombLocalTeam.id);
+  assert.deepEqual(tombLocalEntry.almacenes_origen_tombstone, [
+    'localStorage:team_deleted_players',
+  ]);
+
+  // Section 3: 3 CELIA PORRAS individually
+  const sec3 = exported['3_detalle_celia_porras'];
+  assert.equal(sec3.total_en_lote, 3);
+  assert.deepEqual(
+    sec3.fichas_en_lote.map((c: any) => c.uuid).sort(),
+    [
+      '23f36cbb-39b7-44b8-9bb5-b0da310f1130',
+      'd5806fd3-5cbd-4f51-946b-30ba5157e20b',
+      'df82f533-dcd5-4178-b3a9-6c68bf215fe0',
+    ].sort()
+  );
+
+  // Section 4: df82f533 state in Firestore & IndexedDB
+  const sec4 = exported['4_ficha_df82f533_celia_porras'];
+  assert.equal(sec4.uuid, 'df82f533-dcd5-4178-b3a9-6c68bf215fe0');
+  assert.equal(sec4.en_lote_recuperacion.atributos_desalineados_detectados, 41);
+  assert.equal(sec4.estado_firestore.presente_en_plantillas_equipos.length, 1);
+  assert.equal(sec4.estado_indexedDB.atributos_en_ud_lapoveda_table_player_attributes, 1);
+  assert.equal(sec4.estado_supabase.verificado, false);
+
+  // Section 5: ee1bca78 status & attributes
+  const sec5 = exported['5_uuid_ee1bca78_y_atributos'];
+  assert.equal(sec5.uuid, 'ee1bca78-010d-41b5-a442-67ab0fe370a3');
+  assert.equal(sec5.presencia_fichas.en_lote_recuperacion.presente, false);
+  assert.equal(sec5.atributos_asociados.en_firestore_scouting_attributes_master.conteo, 1);
+  assert.equal(sec5.atributos_asociados.en_localStorage_ud_lapoveda_table_player_attributes.conteo, 1);
+  assert.equal(sec5.atributos_asociados.en_supabase_player_attributes.estado, 'no_verificado');
+  assert.equal(
+    sec5.atributos_asociados.en_lote_recuperacion_origen_antes_de_realinear[0].ficha_uuid,
+    'df82f533-dcd5-4178-b3a9-6c68bf215fe0'
+  );
+
+  // Section 6: Supabase audit marked unverified
+  const sec6 = exported['6_auditoria_supabase'];
+  assert.equal(sec6.lectura_verificada, false);
+  assert.equal(sec6.estado, 'NO_VERIFICADA_BLOQUEADA');
+  assert.equal(sec6.ejecucion_recuperacion_permitida, false);
+  assert.equal(sec6.comprobaciones.usersQueryError, 'permission denied for table users');
 });
 

@@ -76,9 +76,14 @@ import {
 import {
   ControlledRecoveryDryRunReport,
   ControlledRecoveryExecutionResult,
+  buildControlledRecoveryDryRunExportReport,
   executeControlledPlayerRecovery,
   runControlledRecoveryDryRun,
 } from '@/lib/controlledPlayerRecovery';
+import {
+  CeliaPorrasCleanupDryRunReport,
+  runCeliaPorrasCleanupDryRun,
+} from '@/lib/celiaPorrasCleanup';
 
 export default function Admin() {
   const { user: currentUser } = useAuthStore();
@@ -134,6 +139,11 @@ export default function Admin() {
   const [excludedRecoveryIds, setExcludedRecoveryIds] = useState<string[]>([]);
   const [recoveryExecutionResult, setRecoveryExecutionResult] =
     useState<ControlledRecoveryExecutionResult | null>(null);
+
+  // CELIA PORRAS Controlled Cleanup Simulation (DRY-RUN only, zero writes)
+  const [runningCeliaCleanupDryRun, setRunningCeliaCleanupDryRun] = useState(false);
+  const [celiaCleanupReport, setCeliaCleanupReport] =
+    useState<CeliaPorrasCleanupDryRunReport | null>(null);
 
   const projectVerification = verifyFirebaseProjectConfig();
 
@@ -839,6 +849,98 @@ export default function Admin() {
       });
     } finally {
       setRunningRecoveryDryRun(false);
+    }
+  };
+
+  const handleDownloadControlledRecoveryDryRunJson = () => {
+    if (!isStrictPrimaryAdminActor) {
+      toast.error('Acceso denegado: herramienta exclusiva del Administrador Principal.');
+      return;
+    }
+    if (!recoveryDryRunReport) {
+      toast.error('Ejecuta primero el DRY-RUN para generar el informe.');
+      return;
+    }
+
+    try {
+      const exportPayload = buildControlledRecoveryDryRunExportReport(recoveryDryRunReport);
+      const serialized = JSON.stringify(exportPayload, null, 2);
+      const blob = new Blob([serialized], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const filename = `informe-dry-run-recuperacion-${stamp}.json`;
+
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      toast.success(`Informe DRY-RUN exportado localmente (${filename}).`);
+    } catch (err: any) {
+      toast.error(err?.message || 'No se pudo exportar el informe DRY-RUN en JSON.');
+    }
+  };
+
+  const handleRunCeliaPorrasCleanupDryRun = async () => {
+    if (!isStrictPrimaryAdminActor) {
+      toast.error('Acceso denegado: herramienta exclusiva del Administrador Principal.');
+      return;
+    }
+    setRunningCeliaCleanupDryRun(true);
+    const toastId = toast.loading(
+      'Simulando limpieza controlada de CELIA PORRAS (DRY-RUN solo lectura)...'
+    );
+    try {
+      let batchJsonForCrossCheck = recoveryRawJson;
+      if (!batchJsonForCrossCheck) {
+        try {
+          const resp = await fetch('/assets/aistudio/RECUPERACION_SEGURA_71_JUGADORES_2fe26b20.json');
+          if (resp.ok) {
+            batchJsonForCrossCheck = await resp.text();
+          }
+        } catch {
+          // Optional cross-check
+        }
+      }
+      const report = await runCeliaPorrasCleanupDryRun({
+        actor: currentUser,
+        recoveryBatchRawJson: batchJsonForCrossCheck,
+      });
+      setCeliaCleanupReport(report);
+      toast.success(
+        'Simulación DRY-RUN de CELIA PORRAS completada (0 escrituras realizadas).',
+        { id: toastId }
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'Error ejecutando la simulación DRY-RUN de CELIA PORRAS.', {
+        id: toastId,
+      });
+    } finally {
+      setRunningCeliaCleanupDryRun(false);
+    }
+  };
+
+  const handleDownloadCeliaCleanupDryRunJson = () => {
+    if (!isStrictPrimaryAdminActor || !celiaCleanupReport) return;
+    try {
+      const serialized = JSON.stringify(celiaCleanupReport, null, 2);
+      const blob = new Blob([serialized], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      const filename = `simulacion-limpieza-celia-porras-${stamp}.json`;
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast.success(`Simulación exportada (${filename}).`);
+    } catch (err: any) {
+      toast.error(err?.message || 'No se pudo exportar la simulación JSON.');
     }
   };
 
@@ -2081,9 +2183,22 @@ export default function Admin() {
                       Informe DRY-RUN — {recoveryDryRunReport.validUuidRecords} fichas válidas analizadas (0 escrituras realizadas)
                     </span>
                   </div>
-                  <span className="font-mono text-[11px] text-slate-400">
-                    Checksum: {recoveryDryRunReport.batchChecksum}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="font-mono text-[11px] text-slate-400">
+                      Checksum: {recoveryDryRunReport.batchChecksum}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleDownloadControlledRecoveryDryRunJson}
+                      className="border-cyan-500/40 bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 font-semibold h-8 text-xs"
+                      id="controlled-recovery-export-dryrun-btn"
+                    >
+                      <Download className="w-3.5 h-3.5 mr-1.5" />
+                      Exportar Informe DRY-RUN (.json)
+                    </Button>
+                  </div>
                 </div>
 
                 {/* Snapshot counts before */}
@@ -2325,6 +2440,154 @@ export default function Admin() {
                 )}
               </div>
             )}
+
+            {/* CELIA PORRAS CONTROLLED CLEANUP SIMULATION (DRY-RUN ONLY, ZERO WRITES) */}
+            <div className="pt-4 border-t border-slate-800 space-y-3" id="celia-porras-cleanup-dryrun-panel">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
+                    <span>Simulación Controlada: Limpieza Duplicados CELIA PORRAS</span>
+                    <Badge className="bg-cyan-500/15 text-cyan-300 border-cyan-500/30 text-[10px]">
+                      SOLO LECTURA · SIN EJECUCIÓN
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Simula la conservación exclusiva de <code className="text-slate-200">df82f533</code> (Interesa · SENIOR FEMENINO), la eliminación por UUID de <code className="text-slate-200">23f36cbb</code> y <code className="text-slate-200">d5806fd3</code>, los 41 atributos en 0 de <code className="text-slate-200">ee1bca78</code> y la protección frente a tombstones por nombre.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    onClick={handleRunCeliaPorrasCleanupDryRun}
+                    disabled={runningCeliaCleanupDryRun}
+                    className="bg-cyan-700 hover:bg-cyan-600 text-white font-bold h-9 text-xs"
+                    id="celia-cleanup-dryrun-btn"
+                  >
+                    {runningCeliaCleanupDryRun ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                        Simulando (0 escrituras)...
+                      </>
+                    ) : (
+                      <>
+                        <FileCheck2 className="w-3.5 h-3.5 mr-1.5" />
+                        Simular Limpieza CELIA PORRAS (DRY-RUN)
+                      </>
+                    )}
+                  </Button>
+
+                  {celiaCleanupReport && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleDownloadCeliaCleanupDryRunJson}
+                      className="border-cyan-500/40 bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 font-semibold h-9 text-xs"
+                      id="celia-cleanup-export-btn"
+                    >
+                      <Download className="w-3.5 h-3.5 mr-1.5" />
+                      Exportar Simulación (.json)
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {celiaCleanupReport && (
+                <div className="space-y-3 p-4 rounded-xl border border-cyan-500/30 bg-slate-950/80 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                    <span className="font-bold text-white flex items-center gap-2">
+                      <CheckCircle className="w-4 h-4 text-cyan-400" />
+                      Simulación CELIA PORRAS completada ({celiaCleanupReport.writesExecuted} escrituras realizadas)
+                    </span>
+                    <Badge
+                      className={
+                        celiaCleanupReport.tombstonesPlan.keptPlayerBlockedAfterPlannedTombstones
+                          ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 text-[10px]'
+                          : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px]'
+                      }
+                    >
+                      {celiaCleanupReport.tombstonesPlan.keptPlayerBlockedAfterPlannedTombstones
+                        ? 'ALERTA: df82f533 bloqueada'
+                        : 'df82f533 protegida (0 bloqueos tras plan)'}
+                    </Badge>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="p-2.5 rounded-lg bg-emerald-950/20 border border-emerald-500/30 space-y-1">
+                      <div className="font-bold text-emerald-300">CONSERVAR (UUID)</div>
+                      <div className="font-mono text-[10px] text-white break-all">
+                        {celiaCleanupReport.recordToKeep.uuid}
+                      </div>
+                      <div className="text-slate-300">
+                        Estado: <strong>{celiaCleanupReport.recordToKeep.currentFields?.estado || '-'}</strong> · Equipo:{' '}
+                        <strong>{celiaCleanupReport.recordToKeep.currentFields?.equipo_asignado || '-'}</strong>
+                      </div>
+                      <div className="text-slate-400">
+                        Foto: {celiaCleanupReport.recordToKeep.photoPreservation.hasPhoto ? `Sí (${celiaCleanupReport.recordToKeep.photoPreservation.photoBytes} B)` : 'No'} · Almacenes: {celiaCleanupReport.recordToKeep.foundInStores.length}
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-rose-950/20 border border-rose-500/30 space-y-1">
+                      <div className="font-bold text-rose-300">ELIMINAR (SOLO POR UUID)</div>
+                      {celiaCleanupReport.recordsToDelete.map((d) => (
+                        <div key={d.uuid} className="font-mono text-[10px] text-slate-200">
+                          • {d.uuid} ({d.foundInStores.length} fuente(s))
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-cyan-950/20 border border-cyan-500/30 space-y-1">
+                      <div className="font-bold text-cyan-300">ATRIBUTOS ({celiaCleanupReport.attributesAnalysis.orphanUuid.slice(0, 8)}…)</div>
+                      <div className="text-slate-200">
+                        Recomendación: <strong>{celiaCleanupReport.attributesAnalysis.recommendation}</strong>
+                      </div>
+                      <div className="text-slate-400">
+                        En 0: {celiaCleanupReport.attributesAnalysis.totalsForEe1bca78.totalZeroAcrossSources} · &gt;0:{' '}
+                        {celiaCleanupReport.attributesAnalysis.totalsForEe1bca78.totalNonZeroAcrossSources}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
+                      <div className="font-bold text-slate-200">Simulación Scouting &amp; Plantilla</div>
+                      <div className="text-slate-300">
+                        • Scouting tras limpieza: <strong>{celiaCleanupReport.postCleanupSimulation.scoutingDirectory.celiaCountAfterSimulation}</strong> ficha (UUID{' '}
+                        <span className="font-mono text-[10px]">{celiaCleanupReport.postCleanupSimulation.scoutingDirectory.visibleUuidAfter || 'N/A'}</span>)
+                      </div>
+                      <div className="text-slate-300">
+                        • Duplicados en Plantilla SENIOR FEMENINO:{' '}
+                        <strong>{celiaCleanupReport.postCleanupSimulation.plantillaSeniorFemenino.duplicateInPlantillaAfter ? 'SÍ (revisar)' : '0 (correcto)'}</strong>
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
+                      <div className="font-bold text-slate-200">Tombstones y Permisos</div>
+                      <div className="text-slate-300">
+                        • Bloqueada antes: <strong>{celiaCleanupReport.tombstonesPlan.keptPlayerBlockedBeforeCleanup ? 'SÍ' : 'No'}</strong> · Tras plan:{' '}
+                        <strong className="text-emerald-300">{celiaCleanupReport.tombstonesPlan.keptPlayerBlockedAfterPlannedTombstones ? 'SÍ' : 'No (Protegida)'}</strong>
+                      </div>
+                      <div className="text-slate-300">
+                        • Operaciones bloqueadas por permisos/RLS:{' '}
+                        <strong className={celiaCleanupReport.permissionsAudit.blockedOperationsByPermissions.length > 0 ? 'text-rose-300' : 'text-emerald-300'}>
+                          {celiaCleanupReport.permissionsAudit.blockedOperationsByPermissions.length}
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  {celiaCleanupReport.risksAndInconsistencies.length > 0 && (
+                    <div className="p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/30 text-amber-200 space-y-1">
+                      <div className="font-bold">Riesgos / Inconsistencias detectadas en la simulación:</div>
+                      {celiaCleanupReport.risksAndInconsistencies.map((risk, i) => (
+                        <div key={i}>• {risk}</div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </CardContent>
         </Card>
       )}

@@ -2304,6 +2304,48 @@ export async function writeControlledRecoveryScoutingMasterByAdmin(params: {
   };
 }
 
+export async function writeControlledCleanupTeamRosterByAdmin(params: {
+  team: string;
+  items: any[];
+  deletedPlayers?: DeletedPlayerTombstone[];
+  authoritative?: boolean;
+  previousCloudChunkCount?: number;
+}): Promise<{ wrote: boolean; chunkCount: number }> {
+  const currentUser = activeClubSyncDriver.getCurrentUser();
+  if (!currentUser || !currentUser.emailVerified || !isStrictAdminEmail(currentUser.email)) {
+    throw new Error(
+      'Permiso denegado: solo el administrador principal verificado puede escribir rosters en limpieza controlada.'
+    );
+  }
+
+  const slug = sanitizeDocId(params.team.toLowerCase());
+  const baseId = `roster_${slug}`;
+  if (typeof params.previousCloudChunkCount === 'number' && params.previousCloudChunkCount >= 1) {
+    knownCloudChunkPartsByBaseId.set(baseId, params.previousCloudChunkCount);
+  }
+
+  const cleanDeleted = normalizeDeletedPlayerTombstones(params.deletedPlayers || []);
+  const cleanItems = cleanRosterItemsPreservingPhotos(Array.isArray(params.items) ? params.items : []);
+
+  const wrote = await upsertShardedClubSyncArrayDoc({
+    baseId,
+    module: 'gestion-equipo',
+    category: 'team_roster',
+    chunkCategory: 'team_roster_chunk',
+    team: params.team,
+    items: cleanItems,
+    extraPayload: {
+      authoritative: Boolean(params.authoritative),
+      ...(cleanDeleted.length > 0 ? { deletedPlayers: cleanDeleted } : {}),
+    },
+  });
+
+  return {
+    wrote,
+    chunkCount: knownCloudChunkPartsByBaseId.get(baseId) || 1,
+  };
+}
+
 async function runSyncAllClubDataInternal(
   options?: ClubSyncOptions
 ): Promise<{ pushed: number; pulled: number; pullFailed?: boolean }> {

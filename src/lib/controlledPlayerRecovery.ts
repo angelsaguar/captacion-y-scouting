@@ -86,6 +86,20 @@ export interface RecoveryConflictEntry {
   batchSiblingIds: string[];
 }
 
+export interface TombstoneMatchDetail {
+  source:
+    | 'localStorage:scouting_deleted_players'
+    | 'firestore:club_sync/scouting_players_master.deletedScoutingPlayers'
+    | 'localStorage:team_deleted_players'
+    | 'firestore:club_sync/roster_team.deletedPlayers';
+  team?: string | null;
+  matchedBy: 'id' | 'codjugador' | 'nombre_normalizado' | 'nombre_simple';
+  tombstoneValue: string;
+  deletedAtMs?: number | null;
+  deletedAtIso?: string | null;
+  tombstoneFullName?: string | null;
+}
+
 export interface RecoveryRecordDryRunItem {
   id: string;
   fullName: string;
@@ -98,6 +112,7 @@ export interface RecoveryRecordDryRunItem {
   strippedSupabaseFields: string[];
   tombstoneMatched: boolean;
   tombstoneReason: string | null;
+  tombstoneMatches?: TombstoneMatchDetail[];
   actions: {
     firestore: 'insert' | 'omit_existing' | 'omit_tombstone';
     supabase: 'insert' | 'omit_existing' | 'omit_tombstone' | 'blocked_unverified';
@@ -108,11 +123,21 @@ export interface RecoveryRecordDryRunItem {
   supabaseAttributeRows: Array<{ player_id: string; atributo: string; valor: number }>;
 }
 
+export interface SupabasePlayersReadAuditChecks {
+  hasAccessToken: boolean;
+  rpcIsAdminStatus: 'ok_true' | 'ok_false' | 'error' | 'not_supported';
+  rpcIsAdminError: string | null;
+  usersQueryStatus: 'ok' | 'error' | 'skipped';
+  usersQueryError: string | null;
+  playersCountStatus: 'ok' | 'error' | 'skipped';
+}
+
 export interface SupabasePlayersReadAudit {
   rows: any[];
   complete: boolean;
   exactCount: number | null;
   reason: string | null;
+  checks?: SupabasePlayersReadAuditChecks;
 }
 
 export interface ControlledRecoveryDryRunReport {
@@ -152,6 +177,22 @@ export interface ControlledRecoveryDryRunReport {
     firestoreAttrs: any[];
     supabaseExistingIds: string[];
     indexedDbItems: any[];
+    localScoutingDeletedIds?: string[];
+    localTeamTombstones?: Array<{ team: string; tombstones: DeletedPlayerTombstone[] }>;
+    firestoreTeamTombstones?: Array<{ team: string; tombstones: DeletedPlayerTombstone[] }>;
+    localPlayerAttributes?: any[];
+    localTeamRosters?: Array<{ team: string; items: any[] }>;
+    firestoreTeamRosterItems?: Array<{ team: string; items: any[] }>;
+    supabaseAuditDetails?: {
+      exactCount: number | null;
+      reason: string | null;
+      checks?: SupabasePlayersReadAuditChecks;
+    };
+    supabaseAttrsSnapshot?: {
+      verified: boolean;
+      rows: any[];
+      reason: string | null;
+    };
   };
 }
 
@@ -186,12 +227,15 @@ export interface ControlledRecoveryDriver {
     docExists: boolean;
   }>;
   readFirestoreTeamRosterTombstones?: () => Promise<Map<string, DeletedPlayerTombstone[]>>;
+  readFirestoreTeamRostersItems?: () => Promise<Map<string, any[]>>;
   readFirestoreAttributesSnapshot: () => Promise<any[]>;
   readSupabasePlayers: () => Promise<any[]>;
   readSupabasePlayersAudit?: () => Promise<SupabasePlayersReadAudit>;
   readSupabaseUserIds: () => Promise<string[]>;
   readSupabaseAttributes: () => Promise<any[]>;
   readIndexedDbPlayers: () => Promise<any[]>;
+  readLocalPlayerAttributes?: () => any[];
+  readLocalTeamRosters?: () => Array<{ team: string; items: any[] }>;
   writeIndexedDbPlayers: (players: any[]) => Promise<void>;
   writeFirestoreScoutingMaster: (params: {
     items: any[];
@@ -303,9 +347,18 @@ export async function auditSupabasePlayersVisibilityWithClient(
   }
 ): Promise<SupabasePlayersReadAudit> {
   const pageSize = Math.max(1, Math.trunc(options.pageSize ?? 500));
+  const checks: SupabasePlayersReadAuditChecks = {
+    hasAccessToken: !options.isConfigured,
+    rpcIsAdminStatus: 'not_supported',
+    rpcIsAdminError: null,
+    usersQueryStatus: 'skipped',
+    usersQueryError: null,
+    playersCountStatus: 'skipped',
+  };
 
   if (options.isConfigured) {
     const token = await options.getAccessToken().catch(() => null);
+    checks.hasAccessToken = Boolean(token && String(token).trim());
     if (!token || !String(token).trim()) {
       return {
         rows: [],
@@ -313,35 +366,46 @@ export async function auditSupabasePlayersVisibilityWithClient(
         exactCount: null,
         reason:
           'No hay token JWT verificado para autenticar la lectura en Supabase. Con RLS activo, una consulta sin token devolvería 0 filas falsas; ejecución bloqueada.',
+        checks,
       };
     }
 
     let rpcAdminConfirmed = false;
     if (typeof client?.rpc === 'function') {
       const rpcRes = await client.rpc('is_admin');
-      if (!rpcRes?.error) {
+      if (rpcRes?.error) {
+        checks.rpcIsAdminStatus = 'error';
+        checks.rpcIsAdminError = String(rpcRes.error.message || rpcRes.error);
+      } else {
         if (rpcRes?.data !== true) {
+          checks.rpcIsAdminStatus = 'ok_false';
           return {
             rows: [],
             complete: false,
             exactCount: null,
             reason:
               'Supabase RLS no reconoce la sesión actual como ADMIN (is_admin() = false); no se puede garantizar lectura completa de public.players.',
+            checks,
           };
         }
+        checks.rpcIsAdminStatus = 'ok_true';
         rpcAdminConfirmed = true;
       }
     }
 
     const usersRes = await client.from('users').select('id, email, role, active');
     if (usersRes?.error) {
+      checks.usersQueryStatus = 'error';
+      checks.usersQueryError = String(usersRes.error.message || usersRes.error);
       return {
         rows: [],
         complete: false,
         exactCount: null,
         reason: `No se pudo verificar la visibilidad RLS en Supabase public.users (${usersRes.error.message}).`,
+        checks,
       };
     }
+    checks.usersQueryStatus = 'ok';
     const usersList = Array.isArray(usersRes?.data) ? usersRes.data : [];
     const hasVisibleActiveAdmin = usersList.some(
       (u: any) =>
@@ -356,6 +420,7 @@ export async function auditSupabasePlayersVisibilityWithClient(
         exactCount: null,
         reason:
           'La consulta a public.users no devolvió un administrador activo visible bajo RLS; no se puede garantizar la lectura completa de public.players.',
+        checks,
       };
     }
   }
@@ -373,33 +438,40 @@ export async function auditSupabasePlayersVisibilityWithClient(
       .range(from, from + pageSize - 1);
 
     if (queryRes?.error) {
+      checks.playersCountStatus = 'error';
       return {
         rows: collected,
         complete: false,
         exactCount: expectedCount,
         reason: `Error leyendo Supabase public.players: ${queryRes.error.message}`,
+        checks,
       };
     }
 
     if (typeof queryRes?.count === 'number' && Number.isFinite(queryRes.count)) {
       expectedCount = queryRes.count;
+      checks.playersCountStatus = 'ok';
     } else if (expectedCount === null) {
+      checks.playersCountStatus = 'error';
       return {
         rows: collected,
         complete: false,
         exactCount: null,
         reason:
           'Supabase no devolvió count exacto para public.players; no se puede garantizar que no haya truncado por límite de filas o RLS.',
+        checks,
       };
     }
 
     const pageRows = Array.isArray(queryRes?.data) ? queryRes.data : null;
     if (!pageRows) {
+      checks.playersCountStatus = 'error';
       return {
         rows: collected,
         complete: false,
         exactCount: expectedCount,
         reason: 'Respuesta inválida leyendo Supabase public.players.',
+        checks,
       };
     }
 
@@ -421,19 +493,23 @@ export async function auditSupabasePlayersVisibilityWithClient(
   }
 
   if (expectedCount === null || collected.length !== expectedCount) {
+    checks.playersCountStatus = 'error';
     return {
       rows: collected,
       complete: false,
       exactCount: expectedCount,
       reason: `Lectura incompleta de Supabase public.players: se obtuvieron ${collected.length} de ${expectedCount ?? 'desconocidos'} registros esperados.`,
+      checks,
     };
   }
 
+  checks.playersCountStatus = 'ok';
   return {
     rows: collected,
     complete: true,
     exactCount: expectedCount,
     reason: null,
+    checks,
   };
 }
 
@@ -457,6 +533,26 @@ const defaultControlledRecoveryDriver: ControlledRecoveryDriver = {
       return extractTeamRosterTombstonesFromFirestoreDocs(docs);
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, 'club_sync/roster_*');
+    }
+  },
+  readFirestoreTeamRostersItems: async () => {
+    try {
+      const q = query(collection(db, 'club_sync'), where('category', 'in', ['team_roster', 'team_roster_chunk']));
+      const snap = await getDocs(q);
+      const byTeam = new Map<string, any[]>();
+      for (const docSnap of snap.docs) {
+        const d = docSnap.data() as Record<string, any>;
+        const rawTeam = String(d.team || docSnap.id.replace(/^roster_/, '').replace(/_part_\d+$/, '')).trim();
+        const normTeam = normalizeTeamCompareKey(rawTeam);
+        const items = d?.payload?.items;
+        if (!normTeam || !Array.isArray(items) || items.length === 0) continue;
+        const prev = byTeam.get(normTeam) || [];
+        prev.push(...items);
+        byTeam.set(normTeam, prev);
+      }
+      return byTeam;
+    } catch {
+      return new Map<string, any[]>();
     }
   },
   readFirestoreAttributesSnapshot: async () => {
@@ -508,6 +604,33 @@ const defaultControlledRecoveryDriver: ControlledRecoveryDriver = {
   readIndexedDbPlayers: async () => {
     await ensureScoutingPlayersHydrated().catch(() => []);
     return getScoutingLocalPlayers();
+  },
+  readLocalPlayerAttributes: () => {
+    if (typeof localStorage === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem('ud_lapoveda_table_player_attributes');
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  },
+  readLocalTeamRosters: () => {
+    if (typeof localStorage === 'undefined') return [];
+    const rosters: Array<{ team: string; items: any[] }> = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith('team_roster_') && !k.startsWith('team_roster_cloud_meta_')) {
+        const team = k.slice('team_roster_'.length).trim();
+        try {
+          const parsed = JSON.parse(localStorage.getItem(k) || '[]');
+          if (team && Array.isArray(parsed)) {
+            rosters.push({ team, items: parsed });
+          }
+        } catch {}
+      }
+    }
+    return rosters;
   },
   writeIndexedDbPlayers: async (players) => {
     const res = await saveScoutingLocalPlayers(players as any);
@@ -575,6 +698,23 @@ const defaultControlledRecoveryDriver: ControlledRecoveryDriver = {
 
 let activeRecoveryDriver: ControlledRecoveryDriver = defaultControlledRecoveryDriver;
 
+export function getActiveControlledRecoveryDriverForReadOnlyAudit(): Pick<
+  ControlledRecoveryDriver,
+  | 'getAuthUser'
+  | 'readFirestoreScoutingSnapshot'
+  | 'readFirestoreTeamRosterTombstones'
+  | 'readFirestoreTeamRostersItems'
+  | 'readFirestoreAttributesSnapshot'
+  | 'readSupabasePlayersAudit'
+  | 'readSupabaseAttributes'
+  | 'readIndexedDbPlayers'
+  | 'readLocalPlayerAttributes'
+  | 'readLocalTeamRosters'
+  | 'readLocalTombstones'
+> {
+  return activeRecoveryDriver;
+}
+
 export function setControlledRecoveryDriverForTests(
   overrides?: Partial<ControlledRecoveryDriver> | null
 ): void {
@@ -615,6 +755,15 @@ export function setControlledRecoveryDriverForTests(
 
   if (overrides.readFirestoreScoutingSnapshot && !overrides.readFirestoreTeamRosterTombstones) {
     nextDriver.readFirestoreTeamRosterTombstones = async () => new Map();
+  }
+  if (overrides.readFirestoreScoutingSnapshot && !overrides.readFirestoreTeamRostersItems) {
+    nextDriver.readFirestoreTeamRostersItems = async () => new Map();
+  }
+  if (overrides.readIndexedDbPlayers && !overrides.readLocalPlayerAttributes) {
+    nextDriver.readLocalPlayerAttributes = () => [];
+  }
+  if (overrides.readIndexedDbPlayers && !overrides.readLocalTeamRosters) {
+    nextDriver.readLocalTeamRosters = () => [];
   }
 
   activeRecoveryDriver = nextDriver;
@@ -763,8 +912,169 @@ function computeRecoveryBatchChecksum(records: any[]): string {
   return `rec_${(h >>> 0).toString(16).padStart(8, '0')}_${records.length}`;
 }
 
-function normalizeTeamKey(raw?: string | null): string {
-  return String(raw || '').trim().toUpperCase();
+function formatIsoTimestamp(ms?: number | null): string | null {
+  if (!ms || !Number.isFinite(ms) || ms <= 0) return null;
+  try {
+    return new Date(ms).toISOString();
+  } catch {
+    return null;
+  }
+}
+
+function summarizePhotoMeta(rawFoto: unknown): {
+  tiene_foto: boolean;
+  foto_bytes: number;
+  foto_tipo: string | null;
+} {
+  if (typeof rawFoto !== 'string') {
+    return { tiene_foto: false, foto_bytes: 0, foto_tipo: null };
+  }
+  const trimmed = rawFoto.trim();
+  if (!trimmed) {
+    return { tiene_foto: false, foto_bytes: 0, foto_tipo: null };
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'null' || lower === 'undefined') {
+    return { tiene_foto: false, foto_bytes: 0, foto_tipo: null };
+  }
+  const fotoTipo = trimmed.startsWith('data:image/')
+    ? trimmed.slice(0, Math.min(32, trimmed.indexOf(';') > 0 ? trimmed.indexOf(';') : 32))
+    : trimmed.startsWith('http')
+      ? 'url_externa'
+      : 'cadena';
+  return {
+    tiene_foto: true,
+    foto_bytes: trimmed.length,
+    foto_tipo: fotoTipo,
+  };
+}
+
+function summarizePlayerRecordForDiagnostic(p: any): Record<string, any> | null {
+  if (!p || typeof p !== 'object') return null;
+  const photoMeta = summarizePhotoMeta(p.foto_url);
+  return {
+    uuid: String(p.id || ''),
+    codjugador: p.codjugador ?? null,
+    nombre: p.nombre ?? null,
+    apellidos: p.apellidos ?? null,
+    estado: p.estado ?? null,
+    equipo_asignado: p.equipo_asignado ?? null,
+    equipo_actual: p.equipo_actual ?? null,
+    anio_nacimiento: p.anio_nacimiento ?? null,
+    posicion: p.posicion ?? null,
+    dorsal: p.dorsal ?? null,
+    es_plantilla: p.es_plantilla ?? null,
+    observador: p.observador ?? null,
+    created_at: p.created_at ?? null,
+    updated_at: p.updated_at ?? p.updatedAt ?? null,
+    atributos_embebidos: Array.isArray(p.attributes) ? p.attributes.length : 0,
+    ...photoMeta,
+  };
+}
+
+function collectTombstoneMatchesForPlayer(params: {
+  player: {
+    id?: string;
+    codjugador?: string;
+    nombre?: string;
+    apellidos?: string;
+    equipo_asignado?: string | null;
+  };
+  localScoutingDeletedIds: string[];
+  firestoreScoutingDeletedIds: string[];
+  localTeamDeletedByTeam: Map<string, DeletedPlayerTombstone[]>;
+  firestoreTeamDeletedByTeam: Map<string, DeletedPlayerTombstone[]>;
+}): TombstoneMatchDetail[] {
+  const matches: TombstoneMatchDetail[] = [];
+  const cleanId = String(params.player?.id || '').trim();
+  const lowerId = cleanId.toLowerCase();
+  const cleanCod = String(params.player?.codjugador || '').trim();
+  const lowerCod = cleanCod.toLowerCase();
+  const cleanN = String(params.player?.nombre || '').trim();
+  const cleanA = String(params.player?.apellidos || '').trim();
+  const normKey = normalizePlayerNameKey(cleanN, cleanA);
+  const simpleName = `${cleanN} ${cleanA}`.trim().toLowerCase();
+  const assignedNorm = normalizeTeamCompareKey(params.player?.equipo_asignado);
+
+  const inspectScoutingSource = (
+    list: string[],
+    source:
+      | 'localStorage:scouting_deleted_players'
+      | 'firestore:club_sync/scouting_players_master.deletedScoutingPlayers'
+  ) => {
+    for (const rawVal of Array.isArray(list) ? list : []) {
+      const val = String(rawVal || '').trim();
+      const lowerVal = val.toLowerCase();
+      if (!lowerVal) continue;
+      if (lowerId && lowerVal === lowerId) {
+        matches.push({ source, matchedBy: 'id', tombstoneValue: val });
+      } else if (normKey && lowerVal === normKey.toLowerCase()) {
+        matches.push({ source, matchedBy: 'nombre_normalizado', tombstoneValue: val });
+      } else if (simpleName && lowerVal === simpleName) {
+        matches.push({ source, matchedBy: 'nombre_simple', tombstoneValue: val });
+      }
+    }
+  };
+
+  inspectScoutingSource(params.localScoutingDeletedIds, 'localStorage:scouting_deleted_players');
+  inspectScoutingSource(
+    params.firestoreScoutingDeletedIds,
+    'firestore:club_sync/scouting_players_master.deletedScoutingPlayers'
+  );
+
+  const inspectTeamSource = (
+    byTeam: Map<string, DeletedPlayerTombstone[]>,
+    source:
+      | 'localStorage:team_deleted_players'
+      | 'firestore:club_sync/roster_team.deletedPlayers'
+  ) => {
+    byTeam.forEach((list, teamKey) => {
+      for (const dp of Array.isArray(list) ? list : []) {
+        if (!dp) continue;
+        const dpId = String(dp.id || '').trim();
+        const dpCod = String(dp.codjugador || '').trim();
+        const dpFullName = String(dp.fullName || '').trim().toLowerCase();
+        const dpNormName = normalizePlayerNameKey(dpFullName, '');
+
+        let matchedBy: TombstoneMatchDetail['matchedBy'] | null = null;
+        let tombstoneValue = '';
+
+        if (dpId && lowerId && dpId.toLowerCase() === lowerId) {
+          matchedBy = 'id';
+          tombstoneValue = dpId;
+        } else if (dpCod && lowerCod && dpCod.toLowerCase() === lowerCod) {
+          matchedBy = 'codjugador';
+          tombstoneValue = dpCod;
+        } else if (assignedNorm && teamKey === assignedNorm) {
+          if (normKey && dpNormName && dpNormName === normKey) {
+            matchedBy = 'nombre_normalizado';
+            tombstoneValue = dpFullName;
+          } else if (simpleName && dpFullName && dpFullName === simpleName) {
+            matchedBy = 'nombre_simple';
+            tombstoneValue = dpFullName;
+          }
+        }
+
+        if (matchedBy) {
+          const delMs = Number(dp.deletedAtMs || 0) || null;
+          matches.push({
+            source,
+            team: teamKey,
+            matchedBy,
+            tombstoneValue,
+            deletedAtMs: delMs,
+            deletedAtIso: formatIsoTimestamp(delMs),
+            tombstoneFullName: dp.fullName || null,
+          });
+        }
+      }
+    });
+  };
+
+  inspectTeamSource(params.localTeamDeletedByTeam, 'localStorage:team_deleted_players');
+  inspectTeamSource(params.firestoreTeamDeletedByTeam, 'firestore:club_sync/roster_team.deletedPlayers');
+
+  return matches;
 }
 
 export async function runControlledRecoveryDryRun(params: {
@@ -827,10 +1137,20 @@ export async function runControlledRecoveryDryRun(params: {
     const readFsTeamTombstones = activeRecoveryDriver.readFirestoreTeamRosterTombstones
       ? activeRecoveryDriver.readFirestoreTeamRosterTombstones
       : async () => new Map<string, DeletedPlayerTombstone[]>();
+    const readFsTeamRostersItems = activeRecoveryDriver.readFirestoreTeamRostersItems
+      ? activeRecoveryDriver.readFirestoreTeamRostersItems
+      : async () => new Map<string, any[]>();
+    const readLocalAttrs = activeRecoveryDriver.readLocalPlayerAttributes
+      ? activeRecoveryDriver.readLocalPlayerAttributes
+      : () => [];
+    const readLocalRosters = activeRecoveryDriver.readLocalTeamRosters
+      ? activeRecoveryDriver.readLocalTeamRosters
+      : () => [];
 
     const [
       firestoreSnapshot,
       firestoreTeamTombstones,
+      firestoreTeamRostersMap,
       firestoreAttrs,
       supabaseAudit,
       supabaseUserIds,
@@ -838,6 +1158,7 @@ export async function runControlledRecoveryDryRun(params: {
     ] = await Promise.all([
       activeRecoveryDriver.readFirestoreScoutingSnapshot(),
       readFsTeamTombstones(),
+      readFsTeamRostersItems(),
       activeRecoveryDriver.readFirestoreAttributesSnapshot(),
       readSbAudit(),
       activeRecoveryDriver.readSupabaseUserIds(),
@@ -851,6 +1172,28 @@ export async function runControlledRecoveryDryRun(params: {
         'No se pudo garantizar una lectura completa de Supabase (RLS/sesión/paginación).';
     const supabasePlayers = Array.isArray(supabaseAudit.rows) ? supabaseAudit.rows : [];
 
+    let supabaseAttrsSnapshot: { verified: boolean; rows: any[]; reason: string | null } = {
+      verified: false,
+      rows: [],
+      reason: supabaseReadWarning,
+    };
+    if (supabaseReadVerified) {
+      try {
+        const sbAttrs = await activeRecoveryDriver.readSupabaseAttributes();
+        supabaseAttrsSnapshot = {
+          verified: true,
+          rows: Array.isArray(sbAttrs) ? sbAttrs : [],
+          reason: null,
+        };
+      } catch (err: any) {
+        supabaseAttrsSnapshot = {
+          verified: false,
+          rows: [],
+          reason: err?.message || 'Error leyendo public.player_attributes.',
+        };
+      }
+    }
+
     if (!supabaseReadVerified) {
       warnings.unshift(
         `BLOQUEO DE SEGURIDAD SUPABASE / RLS: ${supabaseReadWarning} No se estimarán inserciones en Supabase ni se permitirá ejecutar la recuperación.`
@@ -858,11 +1201,23 @@ export async function runControlledRecoveryDryRun(params: {
     }
 
     const localTombstones = activeRecoveryDriver.readLocalTombstones();
-    const mergedTeamDeletedByTeam = new Map<string, DeletedPlayerTombstone[]>();
+    const localPlayerAttributes = readLocalAttrs();
+    const localTeamRosters = readLocalRosters();
+
+    const normalizedLocalTeamDeletedByTeam = new Map<string, DeletedPlayerTombstone[]>();
     localTombstones.teamDeletedByTeam.forEach((list, teamKey) => {
-      mergedTeamDeletedByTeam.set(teamKey, normalizeDeletedPlayerTombstones(list));
+      normalizedLocalTeamDeletedByTeam.set(teamKey, normalizeDeletedPlayerTombstones(list));
     });
+    const normalizedFsTeamDeletedByTeam = new Map<string, DeletedPlayerTombstone[]>();
     firestoreTeamTombstones.forEach((list, teamKey) => {
+      normalizedFsTeamDeletedByTeam.set(teamKey, normalizeDeletedPlayerTombstones(list));
+    });
+
+    const mergedTeamDeletedByTeam = new Map<string, DeletedPlayerTombstone[]>();
+    normalizedLocalTeamDeletedByTeam.forEach((list, teamKey) => {
+      mergedTeamDeletedByTeam.set(teamKey, list);
+    });
+    normalizedFsTeamDeletedByTeam.forEach((list, teamKey) => {
       const prev = mergedTeamDeletedByTeam.get(teamKey) || [];
       mergedTeamDeletedByTeam.set(teamKey, mergeDeletedPlayerTombstones(prev, list));
     });
@@ -967,6 +1322,7 @@ export async function runControlledRecoveryDryRun(params: {
         isPlayerDeletedInScoutingOrTeams(
           {
             id: alignedRec.id,
+            codjugador: alignedRec.codjugador,
             nombre: alignedRec.nombre,
             apellidos: alignedRec.apellidos,
             equipo_asignado: alignedRec.equipo_asignado,
@@ -976,11 +1332,24 @@ export async function runControlledRecoveryDryRun(params: {
           mergedTeamDeletedByTeam
         );
 
-      const tombstoneReason = isScoutingTombstoneByIdOrName
-        ? 'Protegido por tombstone en scouting_deleted_players'
-        : isDeletedInTeamOrScouting
-          ? `Protegido por tombstone de baja en equipo (${normalizeTeamKey(alignedRec.equipo_asignado) || 'EQUIPO'})`
-          : null;
+      const tombstoneMatches = collectTombstoneMatchesForPlayer({
+        player: alignedRec,
+        localScoutingDeletedIds: localTombstones.scoutingDeletedIds,
+        firestoreScoutingDeletedIds: firestoreSnapshot.deletedScoutingPlayers,
+        localTeamDeletedByTeam: normalizedLocalTeamDeletedByTeam,
+        firestoreTeamDeletedByTeam: normalizedFsTeamDeletedByTeam,
+      });
+
+      const tombstoneReason =
+        tombstoneMatches.length > 0
+          ? `Protegido por tombstone (${Array.from(
+              new Set(tombstoneMatches.map((m) => `${m.source} [${m.matchedBy}]`))
+            ).join(', ')})`
+          : isScoutingTombstoneByIdOrName
+            ? 'Protegido por tombstone en scouting_deleted_players'
+            : isDeletedInTeamOrScouting
+              ? `Protegido por tombstone de baja en equipo (${normalizeTeamCompareKey(alignedRec.equipo_asignado) || 'EQUIPO'})`
+              : null;
 
       const fsAction: RecoveryRecordDryRunItem['actions']['firestore'] = isDeletedInTeamOrScouting
         ? 'omit_tombstone'
@@ -1074,6 +1443,7 @@ export async function runControlledRecoveryDryRun(params: {
         strippedSupabaseFields: strippedFields,
         tombstoneMatched: isDeletedInTeamOrScouting,
         tombstoneReason,
+        tombstoneMatches,
         actions: {
           firestore: fsAction,
           supabase: sbAction,
@@ -1144,11 +1514,469 @@ export async function runControlledRecoveryDryRun(params: {
         firestoreAttrs,
         supabaseExistingIds: Array.from(supabaseIds),
         indexedDbItems,
+        localScoutingDeletedIds: localTombstones.scoutingDeletedIds,
+        localTeamTombstones: Array.from(normalizedLocalTeamDeletedByTeam.entries()).map(
+          ([team, tombstones]) => ({ team, tombstones })
+        ),
+        firestoreTeamTombstones: Array.from(normalizedFsTeamDeletedByTeam.entries()).map(
+          ([team, tombstones]) => ({ team, tombstones })
+        ),
+        localPlayerAttributes,
+        localTeamRosters,
+        firestoreTeamRosterItems: Array.from(firestoreTeamRostersMap.entries()).map(
+          ([team, items]) => ({ team, items })
+        ),
+        supabaseAuditDetails: {
+          exactCount: supabaseAudit.exactCount,
+          reason: supabaseAudit.reason,
+          checks: supabaseAudit.checks,
+        },
+        supabaseAttrsSnapshot,
       },
     };
   } finally {
     setControlledRecoveryLock(false);
   }
+}
+
+const DF82_CELIA_UUID = 'df82f533-dcd5-4178-b3a9-6c68bf215fe0';
+const EE1B_UUID = 'ee1bca78-010d-41b5-a442-67ab0fe370a3';
+const CELIA_TRIO_UUIDS = [
+  '23f36cbb-39b7-44b8-9bb5-b0da310f1130',
+  'd5806fd3-5cbd-4f51-946b-30ba5157e20b',
+  DF82_CELIA_UUID,
+];
+
+export function buildControlledRecoveryDryRunExportReport(
+  report: ControlledRecoveryDryRunReport
+): Record<string, any> {
+  const snapshots = report.internalSnapshots || ({} as ControlledRecoveryDryRunReport['internalSnapshots']);
+  const fsItems = Array.isArray(snapshots.firestoreItems) ? snapshots.firestoreItems : [];
+  const idbItems = Array.isArray(snapshots.indexedDbItems) ? snapshots.indexedDbItems : [];
+  const fsAttrs = Array.isArray(snapshots.firestoreAttrs) ? snapshots.firestoreAttrs : [];
+  const localAttrs = Array.isArray(snapshots.localPlayerAttributes)
+    ? snapshots.localPlayerAttributes
+    : [];
+  const fsTeamRosters = Array.isArray(snapshots.firestoreTeamRosterItems)
+    ? snapshots.firestoreTeamRosterItems
+    : [];
+  const localTeamRosters = Array.isArray(snapshots.localTeamRosters)
+    ? snapshots.localTeamRosters
+    : [];
+  const sbExistingIdSet = new Set(
+    (Array.isArray(snapshots.supabaseExistingIds) ? snapshots.supabaseExistingIds : []).map((id) =>
+      String(id || '').trim().toLowerCase()
+    )
+  );
+
+  const fsByLowerId = new Map<string, any>();
+  for (const item of fsItems) {
+    const lid = String(item?.id || '').trim().toLowerCase();
+    if (lid && !fsByLowerId.has(lid)) fsByLowerId.set(lid, item);
+  }
+  const idbByLowerId = new Map<string, any>();
+  for (const item of idbItems) {
+    const lid = String(item?.id || '').trim().toLowerCase();
+    if (lid && !idbByLowerId.has(lid)) idbByLowerId.set(lid, item);
+  }
+
+  const findInTeamRosters = (
+    targetUuidLower: string,
+    rosters: Array<{ team: string; items: any[] }>
+  ): Array<{ team: string; registro: Record<string, any> | null }> => {
+    const found: Array<{ team: string; registro: Record<string, any> | null }> = [];
+    for (const r of rosters) {
+      for (const p of Array.isArray(r.items) ? r.items : []) {
+        if (String(p?.id || '').trim().toLowerCase() === targetUuidLower) {
+          found.push({ team: r.team, registro: summarizePlayerRecordForDiagnostic(p) });
+        }
+      }
+    }
+    return found;
+  };
+
+  // 1. Existing UUIDs across stores
+  const existingRecords = report.records.filter(
+    (r) =>
+      r.actions.firestore === 'omit_existing' ||
+      r.actions.indexedDB === 'omit_existing' ||
+      r.actions.supabase === 'omit_existing'
+  );
+
+  const section1Entries = existingRecords.map((rec) => {
+    const lid = rec.id.toLowerCase();
+    const fsRec = fsByLowerId.get(lid) || null;
+    const idbRec = idbByLowerId.get(lid) || null;
+    const sbPresent = report.supabaseReadVerified ? sbExistingIdSet.has(lid) : null;
+
+    const almacenesEncontrados: string[] = [];
+    if (fsRec) almacenesEncontrados.push('firestore:club_sync/scouting_players_master');
+    if (idbRec) almacenesEncontrados.push('indexedDB:scouting_players');
+    if (sbPresent === true) almacenesEncontrados.push('supabase:public.players');
+
+    const refRec = fsRec || idbRec || rec.preparedRecord;
+    return {
+      uuid: rec.id,
+      nombre: String(refRec?.nombre ?? rec.preparedRecord?.nombre ?? ''),
+      apellidos: String(refRec?.apellidos ?? rec.preparedRecord?.apellidos ?? ''),
+      nombre_completo: rec.fullName,
+      estado: String(refRec?.estado ?? rec.estado ?? ''),
+      equipo_asignado: refRec?.equipo_asignado ?? rec.equipoAsignado ?? null,
+      almacenes_encontrados: almacenesEncontrados,
+      estado_supabase: report.supabaseReadVerified
+        ? sbPresent
+          ? 'presente'
+          : 'ausente'
+        : 'no_verificado_por_bloqueo_rls',
+      acciones_dry_run: rec.actions,
+      resumen_por_almacen: {
+        firestore: summarizePlayerRecordForDiagnostic(fsRec),
+        indexedDB: summarizePlayerRecordForDiagnostic(idbRec),
+        lote_recuperacion: summarizePlayerRecordForDiagnostic(rec.preparedRecord),
+      },
+    };
+  });
+
+  // 2. Protected by tombstones with exact origin breakdown
+  const tombstoneRecords = report.records.filter((r) => r.tombstoneMatched);
+  const originCounter: Record<string, number> = {};
+  const section2Entries = tombstoneRecords.map((rec) => {
+    const matches = Array.isArray(rec.tombstoneMatches) ? rec.tombstoneMatches : [];
+    const origenes = Array.from(new Set(matches.map((m) => m.source)));
+    for (const orig of origenes) {
+      originCounter[orig] = (originCounter[orig] || 0) + 1;
+    }
+    return {
+      uuid: rec.id,
+      nombre: String(rec.preparedRecord?.nombre || ''),
+      apellidos: String(rec.preparedRecord?.apellidos || ''),
+      nombre_completo: rec.fullName,
+      estado_en_lote: rec.estado,
+      equipo_asignado: rec.equipoAsignado ?? null,
+      equipo_actual: rec.preparedRecord?.equipo_actual ?? null,
+      anio_nacimiento: rec.preparedRecord?.anio_nacimiento ?? null,
+      almacenes_origen_tombstone: origenes,
+      motivo_bloqueo: rec.tombstoneReason,
+      coincidencias_tombstone: matches,
+      en_almacenes_activos: {
+        firestore: fsByLowerId.has(rec.id.toLowerCase()),
+        indexedDB: idbByLowerId.has(rec.id.toLowerCase()),
+        supabase: report.supabaseReadVerified ? sbExistingIdSet.has(rec.id.toLowerCase()) : 'no_verificado',
+      },
+    };
+  });
+
+  const localTeamTombstonesCount = (snapshots.localTeamTombstones || []).reduce(
+    (acc, entry) => acc + entry.tombstones.length,
+    0
+  );
+  const fsTeamTombstonesCount = (snapshots.firestoreTeamTombstones || []).reduce(
+    (acc, entry) => acc + entry.tombstones.length,
+    0
+  );
+
+  // 3. Individual detail of the 3 CELIA PORRAS records
+  const celiaBatchRecords = report.records.filter(
+    (r) =>
+      r.normalizedNameKey === 'celia porras' ||
+      CELIA_TRIO_UUIDS.includes(r.id.toLowerCase())
+  );
+  const celiaBatchUuidSet = new Set(celiaBatchRecords.map((r) => r.id.toLowerCase()));
+
+  const celiaEntries = celiaBatchRecords.map((rec) => {
+    const lid = rec.id.toLowerCase();
+    const rawAttrs = Array.isArray(rec.preparedRecord?.attributes)
+      ? rec.preparedRecord.attributes
+      : [];
+    const realignEntry = report.attributeRealignments.find(
+      (a) => a.playerId.toLowerCase() === lid
+    );
+    const fsRosterHits = findInTeamRosters(lid, fsTeamRosters);
+    const localRosterHits = findInTeamRosters(lid, localTeamRosters);
+
+    return {
+      uuid: rec.id,
+      nombre: String(rec.preparedRecord?.nombre || ''),
+      apellidos: String(rec.preparedRecord?.apellidos || ''),
+      estado: rec.estado,
+      equipo_asignado: rec.equipoAsignado,
+      equipo_actual: rec.preparedRecord?.equipo_actual ?? null,
+      anio_nacimiento: rec.preparedRecord?.anio_nacimiento ?? null,
+      fecha_nacimiento: rec.preparedRecord?.fecha_nacimiento ?? null,
+      es_plantilla: rec.preparedRecord?.es_plantilla ?? null,
+      posicion: rec.preparedRecord?.posicion ?? null,
+      dorsal: rec.preparedRecord?.dorsal ?? null,
+      ...summarizePhotoMeta(rec.preparedRecord?.foto_url),
+      atributos_en_lote: {
+        total: rawAttrs.length,
+        realineados_en_dry_run: rec.realignedAttributesCount,
+        player_ids_originales_detectados: realignEntry?.previousPlayerIds || [],
+      },
+      acciones_dry_run: rec.actions,
+      protegido_por_tombstone: rec.tombstoneMatched,
+      motivo_tombstone: rec.tombstoneReason,
+      coincidencias_tombstone: rec.tombstoneMatches || [],
+      estado_en_almacenes: {
+        firestore_scouting_master: summarizePlayerRecordForDiagnostic(fsByLowerId.get(lid) || null),
+        firestore_plantillas_equipos: fsRosterHits,
+        indexedDB_scouting_players: summarizePlayerRecordForDiagnostic(idbByLowerId.get(lid) || null),
+        localStorage_plantillas_equipos: localRosterHits,
+        supabase_players: report.supabaseReadVerified
+          ? sbExistingIdSet.has(lid)
+            ? 'presente'
+            : 'ausente'
+          : 'no_verificado_por_bloqueo_rls',
+      },
+    };
+  });
+
+  const extraCeliaHomonymsInStores: Array<Record<string, any>> = [];
+  for (const [storeLabel, list] of [
+    ['firestore:scouting_players_master', fsItems],
+    ['indexedDB:scouting_players', idbItems],
+  ] as const) {
+    for (const item of list) {
+      const nk = normalizePlayerNameKey(item?.nombre, item?.apellidos);
+      const lid = String(item?.id || '').trim().toLowerCase();
+      if (nk === 'celia porras' && !celiaBatchUuidSet.has(lid)) {
+        extraCeliaHomonymsInStores.push({
+          almacen: storeLabel,
+          registro: summarizePlayerRecordForDiagnostic(item),
+        });
+      }
+    }
+  }
+
+  // 4. Status of df82f533-dcd5-4178-b3a9-6c68bf215fe0 in Firestore & IndexedDB
+  const df82Batch = report.records.find((r) => r.id.toLowerCase() === DF82_CELIA_UUID) || null;
+  const df82FsRec = fsByLowerId.get(DF82_CELIA_UUID) || null;
+  const df82IdbRec = idbByLowerId.get(DF82_CELIA_UUID) || null;
+  const df82FsAttrs = fsAttrs.filter(
+    (a: any) => String(a?.player_id || '').trim().toLowerCase() === DF82_CELIA_UUID
+  );
+  const df82LocalAttrs = localAttrs.filter(
+    (a: any) => String(a?.player_id || '').trim().toLowerCase() === DF82_CELIA_UUID
+  );
+  const df82FsRosters = findInTeamRosters(DF82_CELIA_UUID, fsTeamRosters);
+  const df82LocalRosters = findInTeamRosters(DF82_CELIA_UUID, localTeamRosters);
+  const df82Realign =
+    report.attributeRealignments.find((a) => a.playerId.toLowerCase() === DF82_CELIA_UUID) || null;
+
+  // 5. Status of ee1bca78-010d-41b5-a442-67ab0fe370a3 and associated attributes
+  const ee1bBatch = report.records.find((r) => r.id.toLowerCase() === EE1B_UUID) || null;
+  const ee1bFsRec = fsByLowerId.get(EE1B_UUID) || null;
+  const ee1bIdbRec = idbByLowerId.get(EE1B_UUID) || null;
+  const ee1bFsRosters = findInTeamRosters(EE1B_UUID, fsTeamRosters);
+  const ee1bLocalRosters = findInTeamRosters(EE1B_UUID, localTeamRosters);
+
+  const ee1bBatchSourceRecords = report.records
+    .filter(
+      (r) =>
+        (Array.isArray(r.preparedRecord?.attributes) &&
+          r.preparedRecord.attributes.some(
+            (a: any) => String(a?.player_id || '').trim().toLowerCase() === EE1B_UUID
+          )) ||
+        report.attributeRealignments.some(
+          (a) =>
+            a.playerId.toLowerCase() === r.id.toLowerCase() &&
+            a.previousPlayerIds.some((pid) => pid.toLowerCase() === EE1B_UUID)
+        )
+    )
+    .map((r) => ({
+      ficha_uuid: r.id,
+      nombre_completo: r.fullName,
+      atributos_con_player_id_ee1bca78_en_lote_original: r.realignedAttributesCount,
+    }));
+
+  const ee1bFsAttrs = fsAttrs.filter(
+    (a: any) => String(a?.player_id || '').trim().toLowerCase() === EE1B_UUID
+  );
+  const ee1bLocalAttrs = localAttrs.filter(
+    (a: any) => String(a?.player_id || '').trim().toLowerCase() === EE1B_UUID
+  );
+  const sbAttrsSnap = snapshots.supabaseAttrsSnapshot || {
+    verified: false,
+    rows: [],
+    reason: report.supabaseReadWarning,
+  };
+  const ee1bSbAttrs = sbAttrsSnap.verified
+    ? sbAttrsSnap.rows.filter(
+        (a: any) => String(a?.player_id || '').trim().toLowerCase() === EE1B_UUID
+      )
+    : [];
+
+  const ee1bTombstoneMatches = collectTombstoneMatchesForPlayer({
+    player: { id: EE1B_UUID },
+    localScoutingDeletedIds: snapshots.localScoutingDeletedIds || [],
+    firestoreScoutingDeletedIds: snapshots.firestoreDeletedScoutingPlayers || [],
+    localTeamDeletedByTeam: new Map(
+      (snapshots.localTeamTombstones || []).map((e) => [e.team, e.tombstones])
+    ),
+    firestoreTeamDeletedByTeam: new Map(
+      (snapshots.firestoreTeamTombstones || []).map((e) => [e.team, e.tombstones])
+    ),
+  });
+
+  // 6. Supabase audit details
+  const auditDetails = snapshots.supabaseAuditDetails;
+
+  return {
+    metadatos: {
+      tipo_informe: 'DRY_RUN_RECUPERACION_CONTROLADA',
+      solo_lectura: true,
+      escrituras_realizadas: 0,
+      recuperacion_ejecutada: false,
+      generado_en: report.generatedAt,
+      archivo_origen: report.sourceFileName,
+      batch_checksum: report.batchChecksum,
+      total_registros_entrada: report.totalInputRecords,
+      registros_uuid_validos: report.validUuidRecords,
+      registros_invalidos: report.invalidRecords,
+      ids_duplicados_en_lote: report.internalDuplicateIds,
+      conteos_almacenes: {
+        firestore_scouting_players_master: report.existingCounts.firestore,
+        firestore_chunks: snapshots.firestoreChunkCount ?? 0,
+        indexedDB_scouting_players: report.existingCounts.indexedDB,
+        supabase_public_players: report.supabaseReadVerified
+          ? report.existingCounts.supabase
+          : 'no_verificado',
+        tombstones_scouting_unificados: report.existingCounts.scoutingTombstones,
+        tombstones_equipos_unificados: report.existingCounts.teamTombstones,
+      },
+      resumen_acciones_dry_run: report.summaryByStore,
+      advertencias: report.warnings,
+    },
+    '1_fichas_existentes_por_uuid': {
+      total: section1Entries.length,
+      resumen_presencia: {
+        en_firestore: section1Entries.filter((e) =>
+          e.almacenes_encontrados.includes('firestore:club_sync/scouting_players_master')
+        ).length,
+        en_indexedDB: section1Entries.filter((e) =>
+          e.almacenes_encontrados.includes('indexedDB:scouting_players')
+        ).length,
+        en_supabase: report.supabaseReadVerified
+          ? section1Entries.filter((e) => e.estado_supabase === 'presente').length
+          : 'no_verificado_por_bloqueo_rls',
+      },
+      fichas: section1Entries,
+    },
+    '2_fichas_protegidas_por_tombstones': {
+      total: section2Entries.length,
+      inventarios_origenes_tombstones: {
+        localStorage_scouting_deleted_players: (snapshots.localScoutingDeletedIds || []).length,
+        firestore_scouting_players_master_deletedScoutingPlayers: (
+          snapshots.firestoreDeletedScoutingPlayers || []
+        ).length,
+        localStorage_team_deleted_players: localTeamTombstonesCount,
+        firestore_club_sync_roster_deletedPlayers: fsTeamTombstonesCount,
+      },
+      coincidencias_por_almacen_origen: originCounter,
+      fichas: section2Entries,
+    },
+    '3_detalle_celia_porras': {
+      total_en_lote: celiaEntries.length,
+      regla_seguridad: 'No fusionar automáticamente: las tres fichas tienen UUID distinto y se evalúan por separado.',
+      fichas_en_lote: celiaEntries,
+      otras_coincidencias_homonimas_en_almacenes: extraCeliaHomonymsInStores,
+    },
+    '4_ficha_df82f533_celia_porras': {
+      uuid: DF82_CELIA_UUID,
+      en_lote_recuperacion: df82Batch
+        ? {
+            presente: true,
+            nombre_completo: df82Batch.fullName,
+            estado: df82Batch.estado,
+            equipo_asignado: df82Batch.equipoAsignado,
+            acciones_dry_run: df82Batch.actions,
+            protegido_por_tombstone: df82Batch.tombstoneMatched,
+            motivo_tombstone: df82Batch.tombstoneReason,
+            coincidencias_tombstone: df82Batch.tombstoneMatches || [],
+            atributos_en_lote: df82Batch.attributesCount,
+            atributos_desalineados_detectados: df82Realign?.fixedCount || 0,
+            player_ids_desalineados_origen: df82Realign?.previousPlayerIds || [],
+            resumen_registro_lote: summarizePlayerRecordForDiagnostic(df82Batch.preparedRecord),
+          }
+        : { presente: false },
+      estado_firestore: {
+        presente_en_scouting_players_master: Boolean(df82FsRec),
+        registro_scouting_master: summarizePlayerRecordForDiagnostic(df82FsRec),
+        presente_en_plantillas_equipos: df82FsRosters,
+        atributos_en_scouting_attributes_master: df82FsAttrs.length,
+      },
+      estado_indexedDB: {
+        presente_en_scouting_players: Boolean(df82IdbRec),
+        registro_indexedDB: summarizePlayerRecordForDiagnostic(df82IdbRec),
+        presente_en_localStorage_plantillas: df82LocalRosters,
+        atributos_en_ud_lapoveda_table_player_attributes: df82LocalAttrs.length,
+      },
+      estado_supabase: {
+        verificado: report.supabaseReadVerified,
+        presente_en_public_players: report.supabaseReadVerified
+          ? sbExistingIdSet.has(DF82_CELIA_UUID)
+          : 'no_verificado_por_bloqueo_rls',
+      },
+    },
+    '5_uuid_ee1bca78_y_atributos': {
+      uuid: EE1B_UUID,
+      presencia_fichas: {
+        en_lote_recuperacion: {
+          presente: Boolean(ee1bBatch),
+          registro: ee1bBatch ? summarizePlayerRecordForDiagnostic(ee1bBatch.preparedRecord) : null,
+        },
+        en_firestore_scouting_players_master: {
+          presente: Boolean(ee1bFsRec),
+          registro: summarizePlayerRecordForDiagnostic(ee1bFsRec),
+        },
+        en_firestore_plantillas_equipos: ee1bFsRosters,
+        en_indexedDB_scouting_players: {
+          presente: Boolean(ee1bIdbRec),
+          registro: summarizePlayerRecordForDiagnostic(ee1bIdbRec),
+        },
+        en_localStorage_plantillas_equipos: ee1bLocalRosters,
+        en_supabase_public_players: {
+          verificado: report.supabaseReadVerified,
+          estado: report.supabaseReadVerified
+            ? sbExistingIdSet.has(EE1B_UUID)
+              ? 'presente'
+              : 'ausente'
+            : 'no_verificado_por_bloqueo_rls',
+        },
+        en_tombstones: {
+          protegido: ee1bTombstoneMatches.length > 0,
+          coincidencias: ee1bTombstoneMatches,
+        },
+      },
+      atributos_asociados: {
+        en_lote_recuperacion_origen_antes_de_realinear: ee1bBatchSourceRecords,
+        en_firestore_scouting_attributes_master: {
+          conteo: ee1bFsAttrs.length,
+          muestra: ee1bFsAttrs.slice(0, 10),
+        },
+        en_localStorage_ud_lapoveda_table_player_attributes: {
+          conteo: ee1bLocalAttrs.length,
+          muestra: ee1bLocalAttrs.slice(0, 10),
+        },
+        en_supabase_player_attributes: {
+          verificado: sbAttrsSnap.verified,
+          estado: sbAttrsSnap.verified ? 'verificado' : 'no_verificado',
+          motivo: sbAttrsSnap.reason,
+          conteo: sbAttrsSnap.verified ? ee1bSbAttrs.length : null,
+          muestra: sbAttrsSnap.verified ? ee1bSbAttrs.slice(0, 10) : [],
+        },
+      },
+    },
+    '6_auditoria_supabase': {
+      lectura_verificada: report.supabaseReadVerified,
+      estado: report.supabaseReadVerified ? 'VERIFICADA' : 'NO_VERIFICADA_BLOQUEADA',
+      motivo: report.supabaseReadWarning || auditDetails?.reason || null,
+      ejecucion_recuperacion_permitida: report.canExecute,
+      inserciones_estimadas_reportadas: report.summaryByStore.supabase.insert,
+      tombstones_omitidos_reportados: report.summaryByStore.supabase.omitTombstone,
+      conteo_exacto_public_players: auditDetails?.exactCount ?? null,
+      comprobaciones: auditDetails?.checks || null,
+    },
+  };
 }
 
 export async function executeControlledPlayerRecovery(params: {

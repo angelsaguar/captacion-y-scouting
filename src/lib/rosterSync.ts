@@ -83,14 +83,21 @@ export function getPlayerUpdatedAtMs(player: any, fallbackMs = 0): number {
   return fallbackMs;
 }
 
+const STRICT_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function normalizeBirthDateKey(raw: unknown): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return s.slice(0, 10);
+}
+
 /**
  * Strict player matcher scoped to a team to prevent cross-team and homonym photo corruption:
  * 1. If both have non-empty differing codjugador -> NEVER match.
- * 2. If either explicitly belongs to a different team from `scopeTeam` -> NEVER match.
+ * 2. If either explicitly belongs to a different team from `scopeTeam` (or in unscoped mode, explicit teams differ including set vs unset) -> NEVER match by name.
  * 3. Match exact `id` or exact `codjugador`.
- * 4. Match normalized full name ONLY when:
- *    - Both records have non-empty `apellidos`, OR
- *    - Both have empty `apellidos` AND share the same explicit `equipo_asignado`/`team` (or same `anio_nacimiento` inside `scopeTeam`).
+ * 4. If both have differing valid `anio_nacimiento` or differing `fecha_nacimiento`, or both carry distinct valid UUIDs (without matching `codjugador`) -> NEVER collapse by name.
+ * 5. Match normalized full name ONLY when surnames/team constraints align cleanly.
  */
 export function isStrictScopedPlayerMatch(
   p1?: any | null,
@@ -119,12 +126,40 @@ export function isStrictScopedPlayerMatch(
 
   const id1 = String(p1.id || '').trim();
   const id2 = String(p2.id || '').trim();
-  if (id1 && id2 && id1 === id2) {
+  if (id1 && id2 && id1.toLowerCase() === id2.toLowerCase()) {
     return true;
   }
 
   if (cod1 && cod2 && cod1 === cod2) {
     return true;
+  }
+
+  // Never collapse two distinct UUID entities solely by name
+  if (
+    id1 &&
+    id2 &&
+    STRICT_UUID_REGEX.test(id1) &&
+    STRICT_UUID_REGEX.test(id2) &&
+    id1.toLowerCase() !== id2.toLowerCase()
+  ) {
+    return false;
+  }
+
+  // In global unscoped directory matching, an unassigned player must not collapse with a team-assigned homonym
+  if (!scopeNorm && t1 !== t2) {
+    return false;
+  }
+
+  const y1 = Number(p1.anio_nacimiento || 0);
+  const y2 = Number(p2.anio_nacimiento || 0);
+  if (y1 > 0 && y2 > 0 && y1 !== y2) {
+    return false;
+  }
+
+  const dob1 = normalizeBirthDateKey(p1.fecha_nacimiento);
+  const dob2 = normalizeBirthDateKey(p2.fecha_nacimiento);
+  if (dob1 && dob2 && dob1 !== dob2) {
+    return false;
   }
 
   const n1 = String(p1.nombre || '').trim();
@@ -140,8 +175,6 @@ export function isStrictScopedPlayerMatch(
     const norm1 = normalizePlayerNameKey(n1, '');
     const norm2 = normalizePlayerNameKey(n2, '');
     if (!norm1 || norm1 !== norm2) return false;
-    const y1 = Number(p1.anio_nacimiento || 0);
-    const y2 = Number(p2.anio_nacimiento || 0);
     if (y1 > 0 && y2 > 0) return y1 === y2;
     return Boolean((t1 && t2 && t1 === t2) || (scopeNorm && (t1 === scopeNorm || t2 === scopeNorm)));
   }

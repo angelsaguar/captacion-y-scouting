@@ -490,9 +490,14 @@ export default function PlayerForm() {
       const normKey = normalizePlayerNameKey(finalPlayerRecord.nombre, finalPlayerRecord.apellidos);
       await ensureScoutingPlayersHydrated().catch(() => []);
       const existingScouting = getScoutingLocalPlayers().find((p: any) =>
-        (targetId && p.id === targetId) ||
-        (id && p.id === id) ||
-        normalizePlayerNameKey(p.nombre, p.apellidos) === normKey
+        (targetId && String(p.id || '') === String(targetId)) ||
+        (id && String(p.id || '') === String(id)) ||
+        (!id &&
+          isStrictScopedPlayerMatch(
+            p,
+            finalPlayerRecord,
+            finalPlayerRecord.equipo_asignado || undefined
+          ))
       );
       const preservedId = existingScouting?.id || targetId;
       const normalizedAttrs = attributePayloads.map((a) => ({
@@ -515,9 +520,15 @@ export default function PlayerForm() {
         const localPlayersTable: any[] = rawLocalPlayers ? JSON.parse(rawLocalPlayers) : [];
         const pIdx = localPlayersTable.findIndex(
           (p: any) =>
+            String(p?.id ?? '') === String(preservedId) ||
             String(p?.id ?? '') === String(targetId) ||
             String(p?.id ?? '') === String(effectiveDbPlayerId) ||
-            normalizePlayerNameKey(p?.nombre, p?.apellidos) === normKey
+            (!id &&
+              isStrictScopedPlayerMatch(
+                p,
+                finalPlayerRecord,
+                finalPlayerRecord.equipo_asignado || undefined
+              ))
         );
         if (pIdx >= 0) {
           localPlayersTable[pIdx] = {
