@@ -3,6 +3,7 @@ import { setControlledRecoveryLock } from './clubAccessAndSync';
 import {
   assertAdminRecoveryActor,
   extractRecoveryPlayersFromJsonInput,
+  getActiveControlledRecoveryDriverForExecution,
   getActiveControlledRecoveryDriverForReadOnlyAudit,
   SupabasePlayersReadAudit,
 } from './controlledPlayerRecovery';
@@ -13,12 +14,16 @@ import {
   isPlayerDeletedInScoutingOrTeams,
   isPlayerMarkedDeleted,
   isStrictScopedPlayerMatch,
+  isTeamRosterStorageKey,
   mergeDeletedPlayerTombstones,
   mergeScoutingPlayerRecords,
   normalizeDeletedPlayerTombstones,
   normalizeTeamCompareKey,
   reconcilePlayersDirectoryList,
+  saveScoutingDeletedList,
+  saveTeamRosterDeletedTombstones,
 } from './rosterSync';
+import { SCOUTING_PLAYERS_UPDATED_EVENT } from './scoutingPlayersStore';
 import { supabase } from './supabase';
 import { cleanPhotoUrl, normalizePlayerNameKey } from './utils';
 
@@ -1459,6 +1464,1067 @@ export async function runCeliaPorrasCleanupDryRun(params: {
       exactPlannedOperations,
       risksAndInconsistencies,
       postCleanupVerificationChecklist,
+    };
+  } finally {
+    setControlledRecoveryLock(false);
+  }
+}
+
+export const CELIA_ALL_KNOWN_UUIDS = [
+  '23f36cbb-39b7-44b8-9bb5-b0da310f1130',
+  'd5806fd3-5cbd-4f51-946b-30ba5157e20b',
+  'df82f533-dcd5-4178-b3a9-6c68bf215fe0',
+  'ee1bca78-010d-41b5-a442-67ab0fe370a3',
+] as const;
+
+export interface CeliaFullPurgeOverrides {
+  localStorageAdapter?: {
+    keys: () => string[];
+    getItem: (key: string) => string | null;
+    setItem: (key: string, value: string) => void;
+    removeItem?: (key: string) => void;
+  };
+}
+
+export interface CeliaPorrasFullPurgeResult {
+  ok: boolean;
+  executedAt: string;
+  actorEmail: string;
+  purgedUuids: string[];
+  extraDiscoveredUuids: string[];
+  deletedRecordsByStore: {
+    firestoreScouting: number;
+    firestoreAttributes: number;
+    firestoreRosters: Array<{ docId: string; team: string; removedCount: number }>;
+    indexedDB: number;
+    localStoragePlayers: number;
+    localStorageAttributes: number;
+    localStorageTags: number;
+    localStorageRosters: Array<{ key: string; team: string; removedCount: number }>;
+  };
+  auxiliaryCleaned: {
+    localStorageKeys: Array<{ key: string; referencesRemoved: number }>;
+    firestoreDocs: Array<{ docId: string; category: string; team: string; referencesRemoved: number }>;
+    totalReferencesRemoved: number;
+  };
+  tombstonesUpdated: {
+    scoutingNameTombstonesRemoved: number;
+    scoutingUuidTombstonesTotal: number;
+    teamTombstonesCleanedTeams: string[];
+    firestoreScoutingWrote: boolean;
+    firestoreChunkCount: number;
+  };
+  supabase: {
+    status: 'deleted' | 'blocked_by_rls' | 'partial_error';
+    reason: string | null;
+    playersDeleted: number;
+    attributesDeleted: number;
+    playerTagsDeleted: number;
+    pendingTables: string[];
+    pendingUuids: string[];
+    errors: string[];
+  };
+  postVerification: {
+    passed: boolean;
+    firestoreScoutingRemaining: number;
+    firestoreAttributesRemaining: number;
+    firestoreRostersRemaining: number;
+    firestoreAuxReferencesRemaining: number;
+    indexedDbRemaining: number;
+    localStoragePlayersRemaining: number;
+    localStorageAttributesRemaining: number;
+    localStorageTagsRemaining: number;
+    localStorageRostersRemaining: number;
+    localStorageAuxReferencesRemaining: number;
+    nameTombstonesRemaining: number;
+    allUuidTombstonesActiveInScouting: boolean;
+    scoutingVisibleCountAfter: number;
+    plantillaRemainingCountAfter: number;
+  };
+}
+
+const AUX_HISTORY_KEYS = new Set([
+  'ud_poveda_physical_test_history',
+  'afe_physical_test_history',
+  'ud_poveda_anthropometric_history',
+  'afe_anthropometric_history',
+]);
+
+function isCeliaNameRecord(record: any): boolean {
+  if (!record || typeof record !== 'object') return false;
+  const n = String(record.nombre || '').trim();
+  const a = String(record.apellidos || '').trim();
+  if (n && normalizePlayerNameKey(n, a) === CELIA_EXPECTED_NAME_KEY) {
+    return true;
+  }
+  const combinedCandidates = [record.fullName, record.player_name, record.playerName, record.name];
+  for (const c of combinedCandidates) {
+    if (typeof c === 'string' && c.trim() && normalizePlayerNameKey(c, '') === CELIA_EXPECTED_NAME_KEY) {
+      return true;
+    }
+  }
+  const pn = String(record.playerName || '').trim();
+  const pa = String(record.playerLastName || '').trim();
+  if (pn && normalizePlayerNameKey(pn, pa) === CELIA_EXPECTED_NAME_KEY) {
+    return true;
+  }
+  return false;
+}
+
+function matchesAnyTargetUuid(val: unknown, targetUuidSet: Set<string>): boolean {
+  if (typeof val !== 'string' && typeof val !== 'number') return false;
+  const clean = String(val).trim().toLowerCase();
+  return Boolean(clean && targetUuidSet.has(clean));
+}
+
+function containsAnyTargetUuid(str: string, targetUuidSet: Set<string>): boolean {
+  const lower = str.toLowerCase();
+  for (const u of targetUuidSet) {
+    if (lower.includes(u)) return true;
+  }
+  return false;
+}
+
+function isTargetAttributeEntry(row: any, targetUuidSet: Set<string>): boolean {
+  if (!row || typeof row !== 'object') return false;
+  if (matchesAnyTargetUuid(row.player_id, targetUuidSet)) return true;
+  if (matchesAnyTargetUuid(row.playerId, targetUuidSet)) return true;
+  const idStr = String(row.id || '').trim();
+  return Boolean(idStr && containsAnyTargetUuid(idStr, targetUuidSet));
+}
+
+function isTargetTagEntry(row: any, targetUuidSet: Set<string>): boolean {
+  if (!row || typeof row !== 'object') return false;
+  return (
+    matchesAnyTargetUuid(row.player_id, targetUuidSet) ||
+    matchesAnyTargetUuid(row.playerId, targetUuidSet)
+  );
+}
+
+function isTargetPlayerEntry(p: any, targetUuidSet: Set<string>): boolean {
+  if (!p || typeof p !== 'object') return false;
+  return matchesAnyTargetUuid(p.id, targetUuidSet) || isCeliaNameRecord(p);
+}
+
+function isCeliaNameTombstoneString(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return false;
+  return trimmed === CELIA_EXPECTED_NAME_KEY || normalizePlayerNameKey(trimmed, '') === CELIA_EXPECTED_NAME_KEY;
+}
+
+function cleanTeamTombstonesForFullPurge(params: {
+  existing: DeletedPlayerTombstone[];
+  targetUuidSet: Set<string>;
+  canonicalUuids: string[];
+  ensureUuidsPresent: boolean;
+  purgeTs: number;
+}): DeletedPlayerTombstone[] {
+  const { existing, targetUuidSet, canonicalUuids, ensureUuidsPresent, purgeTs } = params;
+  const cleaned: DeletedPlayerTombstone[] = [];
+  const presentIds = new Set<string>();
+
+  for (const dp of normalizeDeletedPlayerTombstones(existing)) {
+    const dpId = String(dp.id || '').trim();
+    const dpIdLower = dpId.toLowerCase();
+    const isTargetId = Boolean(dpIdLower && targetUuidSet.has(dpIdLower));
+    const isCeliaName = isCeliaNameTombstoneString(dp.fullName);
+
+    // Drop pure name tombstones that do not reference a deleted UUID
+    if (isCeliaName && !isTargetId) {
+      continue;
+    }
+
+    if (isTargetId) {
+      presentIds.add(dpIdLower);
+      cleaned.push({
+        id: dpId,
+        ...(dp.codjugador ? { codjugador: dp.codjugador } : {}),
+        fullName: '',
+        deletedAtMs: Math.max(Number(dp.deletedAtMs || 0), purgeTs),
+      });
+      continue;
+    }
+
+    cleaned.push(dp);
+  }
+
+  if (ensureUuidsPresent) {
+    for (const uuid of canonicalUuids) {
+      const lower = uuid.toLowerCase();
+      if (!presentIds.has(lower)) {
+        presentIds.add(lower);
+        cleaned.push({
+          id: uuid,
+          fullName: '',
+          deletedAtMs: purgeTs,
+        });
+      }
+    }
+  }
+
+  return normalizeDeletedPlayerTombstones(cleaned);
+}
+
+function pruneAuxiliaryEntityDeep(
+  value: any,
+  targetUuidSet: Set<string>
+): { cleaned: any; removed: number } {
+  if (value === null || value === undefined) return { cleaned: value, removed: 0 };
+
+  if (typeof value === 'string') {
+    if (matchesAnyTargetUuid(value, targetUuidSet) || isCeliaNameTombstoneString(value)) {
+      return { cleaned: undefined, removed: 1 };
+    }
+    if ((value.startsWith('[') || value.startsWith('{')) && containsAnyTargetUuid(value, targetUuidSet)) {
+      try {
+        const parsed = JSON.parse(value);
+        const sub = pruneAuxiliaryEntityDeep(parsed, targetUuidSet);
+        if (sub.removed > 0) {
+          return { cleaned: JSON.stringify(sub.cleaned), removed: sub.removed };
+        }
+      } catch {
+        // Keep raw non-JSON string
+      }
+    }
+    return { cleaned: value, removed: 0 };
+  }
+
+  if (Array.isArray(value)) {
+    let removed = 0;
+    const nextArr: any[] = [];
+    for (const item of value) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const itemId = item.playerId ?? item.player_id ?? item.id;
+        if (matchesAnyTargetUuid(itemId, targetUuidSet) || isCeliaNameRecord(item)) {
+          removed++;
+          continue;
+        }
+        const sub = pruneAuxiliaryEntityDeep(item, targetUuidSet);
+        removed += sub.removed;
+        nextArr.push(sub.cleaned);
+      } else if (typeof item === 'string') {
+        if (matchesAnyTargetUuid(item, targetUuidSet) || isCeliaNameTombstoneString(item)) {
+          removed++;
+          continue;
+        }
+        nextArr.push(item);
+      } else {
+        const sub = pruneAuxiliaryEntityDeep(item, targetUuidSet);
+        removed += sub.removed;
+        if (sub.cleaned !== undefined) nextArr.push(sub.cleaned);
+      }
+    }
+    return { cleaned: nextArr, removed };
+  }
+
+  if (typeof value === 'object') {
+    let removed = 0;
+    const nextObj: Record<string, any> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (matchesAnyTargetUuid(k, targetUuidSet)) {
+        removed++;
+        continue;
+      }
+      if (Array.isArray(v)) {
+        const sub = pruneAuxiliaryEntityDeep(v, targetUuidSet);
+        removed += sub.removed;
+        nextObj[k] = sub.cleaned;
+      } else if (v && typeof v === 'object') {
+        const vId = (v as any).playerId ?? (v as any).player_id ?? (v as any).id;
+        if (matchesAnyTargetUuid(vId, targetUuidSet) || isCeliaNameRecord(v)) {
+          removed++;
+          continue;
+        }
+        const sub = pruneAuxiliaryEntityDeep(v, targetUuidSet);
+        removed += sub.removed;
+        nextObj[k] = sub.cleaned;
+      } else if (typeof v === 'string') {
+        if (k !== 'id' && matchesAnyTargetUuid(v, targetUuidSet)) {
+          removed++;
+          continue;
+        }
+        if (k !== 'id' && k !== 'playerId' && k !== 'player_id' && (v.startsWith('[') || v.startsWith('{'))) {
+          const sub = pruneAuxiliaryEntityDeep(v, targetUuidSet);
+          removed += sub.removed;
+          nextObj[k] = sub.cleaned;
+        } else {
+          nextObj[k] = v;
+        }
+      } else {
+        nextObj[k] = v;
+      }
+    }
+    return { cleaned: nextObj, removed };
+  }
+
+  return { cleaned: value, removed: 0 };
+}
+
+function cleanSurgicalAuxiliaryValue(
+  keyOrCategory: string,
+  parsed: any,
+  targetUuidSet: Set<string>
+): { cleaned: any; removedCount: number } {
+  if (parsed === null || parsed === undefined) {
+    return { cleaned: parsed, removedCount: 0 };
+  }
+
+  // 1. Keyed maps: team_evaluations_* & team_physical_tests_*
+  if (
+    keyOrCategory.startsWith('team_evaluations_') ||
+    keyOrCategory.startsWith('team_physical_tests_')
+  ) {
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      let removedCount = 0;
+      const nextMap: Record<string, any> = {};
+      for (const [playerKey, val] of Object.entries(parsed)) {
+        if (matchesAnyTargetUuid(playerKey, targetUuidSet) || isCeliaNameRecord(val)) {
+          removedCount++;
+          continue;
+        }
+        nextMap[playerKey] = val;
+      }
+      return { cleaned: nextMap, removedCount };
+    }
+  }
+
+  // 2. Flat history arrays (physical tests & anthropometry)
+  if (AUX_HISTORY_KEYS.has(keyOrCategory)) {
+    if (Array.isArray(parsed)) {
+      let removedCount = 0;
+      const nextList = parsed.filter((row) => {
+        const hit =
+          matchesAnyTargetUuid(row?.player_id, targetUuidSet) ||
+          matchesAnyTargetUuid(row?.playerId, targetUuidSet) ||
+          (typeof row?.id === 'string' && containsAnyTargetUuid(row.id, targetUuidSet)) ||
+          isCeliaNameRecord(row);
+        if (hit) removedCount++;
+        return !hit;
+      });
+      return { cleaned: nextList, removedCount };
+    }
+  }
+
+  // 3. Attendance sessions: NEVER delete the session — filter ONLY records[] / attendees[] / playerIds[]
+  if (
+    keyOrCategory === 'team_sessions' ||
+    keyOrCategory.startsWith('team_sessions_') ||
+    keyOrCategory === 'ud_lapoveda_table_attendance_sessions'
+  ) {
+    if (Array.isArray(parsed)) {
+      let removedCount = 0;
+      const nextSessions = parsed.map((session) => {
+        if (!session || typeof session !== 'object') return session;
+        const copy: Record<string, any> = { ...session };
+        if (Array.isArray(session.records)) {
+          copy.records = session.records.filter((rec: any) => {
+            const recId = rec?.playerId ?? rec?.player_id ?? rec?.id;
+            const hit = matchesAnyTargetUuid(recId, targetUuidSet) || isCeliaNameRecord(rec);
+            if (hit) removedCount++;
+            return !hit;
+          });
+        }
+        if (Array.isArray(session.attendees)) {
+          copy.attendees = session.attendees.filter((att: any) => {
+            const hit =
+              typeof att === 'string'
+                ? matchesAnyTargetUuid(att, targetUuidSet) || isCeliaNameTombstoneString(att)
+                : matchesAnyTargetUuid(att?.playerId ?? att?.player_id ?? att?.id, targetUuidSet) ||
+                  isCeliaNameRecord(att);
+            if (hit) removedCount++;
+            return !hit;
+          });
+        }
+        if (Array.isArray(session.playerIds)) {
+          copy.playerIds = session.playerIds.filter((pid: any) => {
+            const hit = matchesAnyTargetUuid(pid, targetUuidSet);
+            if (hit) removedCount++;
+            return !hit;
+          });
+        }
+        return copy;
+      });
+      return { cleaned: nextSessions, removedCount };
+    }
+  }
+
+  // 4. Match plans, team matches, tactics, club needs: NEVER delete the match/plan/tactic — only detach player references
+  if (
+    keyOrCategory === 'team_gameplans' ||
+    keyOrCategory.startsWith('team_gameplans_') ||
+    keyOrCategory === 'ud_lapoveda_table_match_plans' ||
+    keyOrCategory === 'team_matches' ||
+    keyOrCategory.startsWith('team_matches_') ||
+    keyOrCategory === 'ud_lapoveda_table_team_matches' ||
+    keyOrCategory === 'tactics' ||
+    keyOrCategory === 'club_needs'
+  ) {
+    if (Array.isArray(parsed)) {
+      let totalRemoved = 0;
+      const nextItems = parsed.map((item) => {
+        if (!item || typeof item !== 'object') return item;
+        const { cleaned, removed } = pruneAuxiliaryEntityDeep(item, targetUuidSet);
+        totalRemoved += removed;
+        return cleaned;
+      });
+      return { cleaned: nextItems, removedCount: totalRemoved };
+    }
+    if (parsed && typeof parsed === 'object') {
+      const { cleaned, removed } = pruneAuxiliaryEntityDeep(parsed, targetUuidSet);
+      return { cleaned, removedCount: removed };
+    }
+  }
+
+  return { cleaned: parsed, removedCount: 0 };
+}
+
+function isManagedAuxiliaryLocalKey(key: string): boolean {
+  return (
+    key.startsWith('team_evaluations_') ||
+    key.startsWith('team_physical_tests_') ||
+    AUX_HISTORY_KEYS.has(key) ||
+    key.startsWith('team_sessions_') ||
+    key === 'ud_lapoveda_table_attendance_sessions' ||
+    key.startsWith('team_gameplans_') ||
+    key === 'ud_lapoveda_table_match_plans' ||
+    key.startsWith('team_matches_') ||
+    key === 'ud_lapoveda_table_team_matches' ||
+    key === 'tactics'
+  );
+}
+
+export async function executeCeliaPorrasFullPurge(params: {
+  actor: RbacActorLike;
+  confirmed: boolean;
+  overrides?: CeliaFullPurgeOverrides;
+}): Promise<CeliaPorrasFullPurgeResult> {
+  assertAdminRecoveryActor(params.actor);
+  if (params.confirmed !== true) {
+    throw new Error(
+      'Confirmación explícita requerida para ejecutar la eliminación definitiva de CELIA PORRAS.'
+    );
+  }
+
+  const lsAdapter = params.overrides?.localStorageAdapter || {
+    keys: () => {
+      if (typeof localStorage === 'undefined') return [];
+      const out: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k) out.push(k);
+      }
+      return out;
+    },
+    getItem: (k: string) => (typeof localStorage !== 'undefined' ? localStorage.getItem(k) : null),
+    setItem: (k: string, v: string) => {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(k, v);
+    },
+  };
+
+  const driver = getActiveControlledRecoveryDriverForExecution();
+  setControlledRecoveryLock(true);
+  try {
+    const purgeTs = Date.now();
+    const readSbAudit = driver.readSupabasePlayersAudit
+      ? driver.readSupabasePlayersAudit
+      : async (): Promise<SupabasePlayersReadAudit> => ({
+          rows: [],
+          complete: false,
+          exactCount: null,
+          reason: 'Auditoría de Supabase no disponible.',
+        });
+
+    const readFsRostersDetailed = async () => {
+      if (driver.readFirestoreTeamRostersDetailed) {
+        return await driver.readFirestoreTeamRostersDetailed();
+      }
+      const [itemsMap, tombstonesMap] = await Promise.all([
+        driver.readFirestoreTeamRostersItems
+          ? driver.readFirestoreTeamRostersItems()
+          : Promise.resolve(new Map<string, any[]>()),
+        driver.readFirestoreTeamRosterTombstones
+          ? driver.readFirestoreTeamRosterTombstones()
+          : Promise.resolve(new Map<string, DeletedPlayerTombstone[]>()),
+      ]);
+      const teams = new Set<string>([...itemsMap.keys(), ...tombstonesMap.keys()]);
+      return Array.from(teams).map((team) => ({
+        baseId: `roster_${team}`,
+        team,
+        items: itemsMap.get(team) || [],
+        deletedPlayers: tombstonesMap.get(team) || [],
+        authoritative: false,
+        chunkCount: 1,
+      }));
+    };
+
+    // 1. Read all stores BEFORE writing
+    const [
+      fsScoutingBefore,
+      fsAttrsBefore,
+      fsRostersBefore,
+      fsAuxDocsBefore,
+      idbBefore,
+      supabaseAuditBefore,
+    ] = await Promise.all([
+      driver.readFirestoreScoutingSnapshot(),
+      driver.readFirestoreAttributesSnapshot(),
+      readFsRostersDetailed(),
+      driver.readFirestoreAuxiliaryGestionDocs
+        ? driver.readFirestoreAuxiliaryGestionDocs()
+        : Promise.resolve([]),
+      driver.readIndexedDbPlayers(),
+      readSbAudit(),
+    ]);
+
+    const allLsKeysBefore = lsAdapter.keys();
+    const lsPlayersBefore = safeParseJsonArray(lsAdapter.getItem('ud_lapoveda_table_players'));
+    const lsAttrsBefore = safeParseJsonArray(lsAdapter.getItem('ud_lapoveda_table_player_attributes'));
+    const lsTagsBefore = safeParseJsonArray(lsAdapter.getItem('ud_lapoveda_table_player_tags'));
+    const lsRosterKeysBefore = allLsKeysBefore.filter((k) => isTeamRosterStorageKey(k));
+    const lsRostersBefore = lsRosterKeysBefore.map((k) => ({
+      key: k,
+      team: k.slice('team_roster_'.length).trim(),
+      items: safeParseJsonArray(lsAdapter.getItem(k)),
+    }));
+    const localTombstonesBefore = driver.readLocalTombstones();
+
+    // 2. Discover ALL UUIDs tied unequivocally to CELIA PORRAS
+    const targetUuidSet = new Set<string>(CELIA_ALL_KNOWN_UUIDS.map((u) => u.toLowerCase()));
+    const canonicalUuidMap = new Map<string, string>();
+    for (const u of CELIA_ALL_KNOWN_UUIDS) {
+      canonicalUuidMap.set(u.toLowerCase(), u);
+    }
+    const extraDiscoveredUuids: string[] = [];
+
+    const registerDiscoveredPlayer = (p: any) => {
+      if (!p || typeof p !== 'object') return;
+      const pid = String(p.id || '').trim();
+      const pidLower = pid.toLowerCase();
+      const isMatch = Boolean((pidLower && targetUuidSet.has(pidLower)) || isCeliaNameRecord(p));
+      if (!isMatch) return;
+      if (pidLower && !targetUuidSet.has(pidLower)) {
+        targetUuidSet.add(pidLower);
+        canonicalUuidMap.set(pidLower, pid);
+        extraDiscoveredUuids.push(pid);
+      }
+      if (Array.isArray(p.attributes)) {
+        for (const attr of p.attributes) {
+          const apid = String(attr?.player_id || attr?.playerId || '').trim();
+          const apidLower = apid.toLowerCase();
+          if (apidLower && !targetUuidSet.has(apidLower)) {
+            targetUuidSet.add(apidLower);
+            canonicalUuidMap.set(apidLower, apid);
+            extraDiscoveredUuids.push(apid);
+          }
+        }
+      }
+    };
+
+    [
+      ...fsScoutingBefore.items,
+      ...idbBefore,
+      ...lsPlayersBefore,
+      ...fsRostersBefore.flatMap((r) => r.items),
+      ...lsRostersBefore.flatMap((r) => r.items),
+      ...(supabaseAuditBefore.complete ? supabaseAuditBefore.rows : []),
+    ].forEach(registerDiscoveredPlayer);
+
+    const purgedUuids = Array.from(canonicalUuidMap.values());
+
+    // 3. Build clean tombstones (NO name tombstones, strict UUID-only tombstones)
+    const combinedScoutingTombstones = Array.from(
+      new Set([
+        ...localTombstonesBefore.scoutingDeletedIds,
+        ...fsScoutingBefore.deletedScoutingPlayers,
+      ])
+    );
+    let scoutingNameTombstonesRemoved = 0;
+    const cleanedScoutingTombstones = combinedScoutingTombstones.filter((entry) => {
+      if (isCeliaNameTombstoneString(entry)) {
+        scoutingNameTombstonesRemoved++;
+        return false;
+      }
+      return Boolean(String(entry || '').trim());
+    });
+    const nextScoutingDeletedIds = Array.from(
+      new Set([...cleanedScoutingTombstones, ...purgedUuids])
+    );
+
+    // Determine affected team keys for team-level UUID tombstones
+    const affectedTeamNorms = new Set<string>(['SENIOR FEMENINO']);
+    for (const r of fsRostersBefore) {
+      const norm = normalizeTeamCompareKey(r.team);
+      if (
+        r.items.some((p) => isTargetPlayerEntry(p, targetUuidSet)) ||
+        r.deletedPlayers.some(
+          (dp) =>
+            matchesAnyTargetUuid(dp.id, targetUuidSet) || isCeliaNameTombstoneString(dp.fullName)
+        )
+      ) {
+        if (norm) affectedTeamNorms.add(norm);
+      }
+    }
+    for (const r of lsRostersBefore) {
+      const norm = normalizeTeamCompareKey(r.team);
+      if (r.items.some((p) => isTargetPlayerEntry(p, targetUuidSet)) && norm) {
+        affectedTeamNorms.add(norm);
+      }
+    }
+    localTombstonesBefore.teamDeletedByTeam.forEach((list, teamKey) => {
+      if (
+        list.some(
+          (dp) =>
+            matchesAnyTargetUuid(dp.id, targetUuidSet) || isCeliaNameTombstoneString(dp.fullName)
+        )
+      ) {
+        const norm = normalizeTeamCompareKey(teamKey);
+        if (norm) affectedTeamNorms.add(norm);
+      }
+    });
+
+    // 4. Write Firestore Scouting Master + Attributes + Rosters
+    const nextFsScoutingItems = fsScoutingBefore.items.filter(
+      (p) => !isTargetPlayerEntry(p, targetUuidSet)
+    );
+    const fsScoutingRemoved = fsScoutingBefore.items.length - nextFsScoutingItems.length;
+    const fsScoutingWriteRes = await driver.writeFirestoreScoutingMaster({
+      items: nextFsScoutingItems,
+      deletedScoutingPlayers: nextScoutingDeletedIds,
+      previousChunkCount: fsScoutingBefore.chunkCount,
+    });
+
+    const nextFsAttrs = fsAttrsBefore.filter((row) => !isTargetAttributeEntry(row, targetUuidSet));
+    const fsAttrsRemoved = fsAttrsBefore.length - nextFsAttrs.length;
+    if (fsAttrsRemoved > 0) {
+      await driver.writeFirestoreAttributesMaster(nextFsAttrs);
+    }
+
+    const fsRostersResult: Array<{ docId: string; team: string; removedCount: number }> = [];
+    const teamTombstonesCleanedTeams = new Set<string>();
+
+    for (const roster of fsRostersBefore) {
+      const normTeam = normalizeTeamCompareKey(roster.team);
+      const nextItems = roster.items.filter((p) => !isTargetPlayerEntry(p, targetUuidSet));
+      const removedCount = roster.items.length - nextItems.length;
+      const isAffected = affectedTeamNorms.has(normTeam);
+      const cleanedDeleted = cleanTeamTombstonesForFullPurge({
+        existing: roster.deletedPlayers,
+        targetUuidSet,
+        canonicalUuids: purgedUuids,
+        ensureUuidsPresent: isAffected,
+        purgeTs,
+      });
+
+      const tombstonesChanged =
+        JSON.stringify(cleanedDeleted) !== JSON.stringify(roster.deletedPlayers);
+
+      if ((removedCount > 0 || tombstonesChanged) && driver.writeFirestoreTeamRoster) {
+        await driver.writeFirestoreTeamRoster({
+          team: roster.team,
+          items: nextItems,
+          deletedPlayers: cleanedDeleted,
+          authoritative: roster.authoritative,
+          previousChunkCount: roster.chunkCount,
+        });
+        teamTombstonesCleanedTeams.add(roster.team);
+      }
+      if (removedCount > 0) {
+        fsRostersResult.push({ docId: roster.baseId, team: roster.team, removedCount });
+      }
+    }
+
+    // 5. Write IndexedDB
+    const nextIdbItems = idbBefore.filter((p) => !isTargetPlayerEntry(p, targetUuidSet));
+    const idbRemoved = idbBefore.length - nextIdbItems.length;
+    if (idbRemoved > 0) {
+      await driver.writeIndexedDbPlayers(nextIdbItems);
+    }
+
+    // 6. Write localStorage players, attributes, tags, rosters & tombstones
+    const nextLsPlayers = lsPlayersBefore.filter((p) => !isTargetPlayerEntry(p, targetUuidSet));
+    const lsPlayersRemoved = lsPlayersBefore.length - nextLsPlayers.length;
+    if (lsPlayersRemoved > 0 && lsAdapter.getItem('ud_lapoveda_table_players') !== null) {
+      lsAdapter.setItem('ud_lapoveda_table_players', JSON.stringify(nextLsPlayers));
+    }
+
+    const nextLsAttrs = lsAttrsBefore.filter((row) => !isTargetAttributeEntry(row, targetUuidSet));
+    const lsAttrsRemoved = lsAttrsBefore.length - nextLsAttrs.length;
+    if (lsAttrsRemoved > 0 && lsAdapter.getItem('ud_lapoveda_table_player_attributes') !== null) {
+      lsAdapter.setItem('ud_lapoveda_table_player_attributes', JSON.stringify(nextLsAttrs));
+    }
+
+    const nextLsTags = lsTagsBefore.filter((row) => !isTargetTagEntry(row, targetUuidSet));
+    const lsTagsRemoved = lsTagsBefore.length - nextLsTags.length;
+    if (lsTagsRemoved > 0 && lsAdapter.getItem('ud_lapoveda_table_player_tags') !== null) {
+      lsAdapter.setItem('ud_lapoveda_table_player_tags', JSON.stringify(nextLsTags));
+    }
+
+    const lsRostersResult: Array<{ key: string; team: string; removedCount: number }> = [];
+    for (const r of lsRostersBefore) {
+      const nextItems = r.items.filter((p) => !isTargetPlayerEntry(p, targetUuidSet));
+      const removedCount = r.items.length - nextItems.length;
+      if (removedCount > 0) {
+        lsAdapter.setItem(r.key, JSON.stringify(nextItems));
+        lsRostersResult.push({ key: r.key, team: r.team, removedCount });
+      }
+    }
+
+    // Update localStorage tombstones strictly with UUIDs (removing "celia porras")
+    if (params.overrides?.localStorageAdapter) {
+      lsAdapter.setItem('scouting_deleted_players', JSON.stringify(nextScoutingDeletedIds));
+    } else {
+      saveScoutingDeletedList(nextScoutingDeletedIds);
+    }
+
+    const localTeamKeys = new Set<string>();
+    for (const k of allLsKeysBefore) {
+      if (k.startsWith('team_deleted_players_')) {
+        const team = k.slice('team_deleted_players_'.length).trim();
+        if (team) localTeamKeys.add(team);
+      }
+    }
+    for (const normTeam of affectedTeamNorms) {
+      if (!Array.from(localTeamKeys).some((t) => normalizeTeamCompareKey(t) === normTeam)) {
+        localTeamKeys.add(normTeam);
+      }
+    }
+
+    for (const teamName of localTeamKeys) {
+      const key = `team_deleted_players_${teamName}`;
+      const existingList = normalizeDeletedPlayerTombstones(safeParseJsonArray(lsAdapter.getItem(key)));
+      const normTeam = normalizeTeamCompareKey(teamName);
+      const ensureUuidsPresent = affectedTeamNorms.has(normTeam);
+      const nextList = cleanTeamTombstonesForFullPurge({
+        existing: existingList,
+        targetUuidSet,
+        canonicalUuids: purgedUuids,
+        ensureUuidsPresent,
+        purgeTs,
+      });
+      if (nextList.length > 0 || lsAdapter.getItem(key) !== null) {
+        if (params.overrides?.localStorageAdapter) {
+          lsAdapter.setItem(key, JSON.stringify(nextList));
+        } else {
+          saveTeamRosterDeletedTombstones(teamName, nextList);
+        }
+        teamTombstonesCleanedTeams.add(teamName);
+      }
+    }
+
+    // 7. Surgical Auxiliary Reference Cleanup (localStorage + Firestore club_sync)
+    const auxLsCleaned: Array<{ key: string; referencesRemoved: number }> = [];
+    for (const key of allLsKeysBefore) {
+      if (!isManagedAuxiliaryLocalKey(key)) continue;
+      const raw = lsAdapter.getItem(key);
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw);
+        const { cleaned, removedCount } = cleanSurgicalAuxiliaryValue(key, parsed, targetUuidSet);
+        if (removedCount > 0) {
+          lsAdapter.setItem(key, JSON.stringify(cleaned));
+          auxLsCleaned.push({ key, referencesRemoved: removedCount });
+        }
+      } catch {
+        // Ignore unparseable auxiliary keys
+      }
+    }
+
+    const auxFsCleaned: Array<{
+      docId: string;
+      category: string;
+      team: string;
+      referencesRemoved: number;
+    }> = [];
+    for (const docItem of fsAuxDocsBefore) {
+      const { cleaned, removedCount } = cleanSurgicalAuxiliaryValue(
+        docItem.category,
+        docItem.items,
+        targetUuidSet
+      );
+      if (removedCount > 0 && driver.writeFirestoreAuxiliaryGestionDoc) {
+        await driver.writeFirestoreAuxiliaryGestionDoc({
+          docId: docItem.docId,
+          module: docItem.module,
+          category: docItem.category,
+          team: docItem.team,
+          items: Array.isArray(cleaned) ? cleaned : docItem.items,
+        });
+        auxFsCleaned.push({
+          docId: docItem.docId,
+          category: docItem.category,
+          team: docItem.team,
+          referencesRemoved: removedCount,
+        });
+      }
+    }
+
+    // 8. Supabase remote deletion (only if verified & allowed by RLS; NEVER weaken RLS)
+    let supabaseResult: CeliaPorrasFullPurgeResult['supabase'];
+    if (!supabaseAuditBefore.complete) {
+      supabaseResult = {
+        status: 'blocked_by_rls',
+        reason:
+          supabaseAuditBefore.reason ||
+          'Lectura/borrado bloqueado por políticas RLS en Supabase; no se debilitan políticas ni se exponen claves.',
+        playersDeleted: 0,
+        attributesDeleted: 0,
+        playerTagsDeleted: 0,
+        pendingTables: ['public.players', 'public.player_attributes', 'public.player_tags'],
+        pendingUuids: [...purgedUuids],
+        errors: [],
+      };
+    } else {
+      const tagsDelRes = driver.deleteSupabasePlayerTagsByPlayerIds
+        ? await driver.deleteSupabasePlayerTagsByPlayerIds(purgedUuids)
+        : { deletedCount: 0, errors: ['deleteSupabasePlayerTagsByPlayerIds no disponible.'] };
+      const attrsDelRes = driver.deleteSupabaseAttributesByPlayerIds
+        ? await driver.deleteSupabaseAttributesByPlayerIds(purgedUuids)
+        : { deletedCount: 0, errors: ['deleteSupabaseAttributesByPlayerIds no disponible.'] };
+      const playersDelRes = driver.deleteSupabasePlayersByIds
+        ? await driver.deleteSupabasePlayersByIds(purgedUuids)
+        : { deletedCount: 0, errors: ['deleteSupabasePlayersByIds no disponible.'] };
+
+      const allErrors = [
+        ...tagsDelRes.errors,
+        ...attrsDelRes.errors,
+        ...playersDelRes.errors,
+      ];
+      const hasRlsError = allErrors.some((e) =>
+        /rls|permission|policy|denied|forbidden|jwt/i.test(e)
+      );
+      const pendingTables: string[] = [];
+      if (playersDelRes.errors.length > 0) pendingTables.push('public.players');
+      if (attrsDelRes.errors.length > 0) pendingTables.push('public.player_attributes');
+      if (tagsDelRes.errors.length > 0) pendingTables.push('public.player_tags');
+
+      supabaseResult = {
+        status:
+          allErrors.length === 0
+            ? 'deleted'
+            : hasRlsError
+              ? 'blocked_by_rls'
+              : 'partial_error',
+        reason: allErrors.length > 0 ? allErrors.join(' | ') : null,
+        playersDeleted: playersDelRes.deletedCount,
+        attributesDeleted: attrsDelRes.deletedCount,
+        playerTagsDeleted: tagsDelRes.deletedCount,
+        pendingTables,
+        pendingUuids: pendingTables.length > 0 ? [...purgedUuids] : [],
+        errors: allErrors,
+      };
+    }
+
+    // 9. Post-Purge Verification across readable stores
+    const [
+      fsScoutingAfter,
+      fsAttrsAfter,
+      fsRostersAfter,
+      fsAuxDocsAfter,
+      idbAfter,
+    ] = await Promise.all([
+      driver.readFirestoreScoutingSnapshot(),
+      driver.readFirestoreAttributesSnapshot(),
+      readFsRostersDetailed(),
+      driver.readFirestoreAuxiliaryGestionDocs
+        ? driver.readFirestoreAuxiliaryGestionDocs()
+        : Promise.resolve([]),
+      driver.readIndexedDbPlayers(),
+    ]);
+
+    const lsKeysAfter = lsAdapter.keys();
+    const lsPlayersAfter = safeParseJsonArray(lsAdapter.getItem('ud_lapoveda_table_players'));
+    const lsAttrsAfter = safeParseJsonArray(lsAdapter.getItem('ud_lapoveda_table_player_attributes'));
+    const lsTagsAfter = safeParseJsonArray(lsAdapter.getItem('ud_lapoveda_table_player_tags'));
+    const lsRostersAfter = lsKeysAfter
+      .filter((k) => isTeamRosterStorageKey(k))
+      .map((k) => ({
+        team: k.slice('team_roster_'.length).trim(),
+        items: safeParseJsonArray(lsAdapter.getItem(k)),
+      }));
+
+    const fsScoutingRemaining = fsScoutingAfter.items.filter((p) =>
+      isTargetPlayerEntry(p, targetUuidSet)
+    ).length;
+    const fsAttributesRemaining = fsAttrsAfter.filter((r) =>
+      isTargetAttributeEntry(r, targetUuidSet)
+    ).length;
+    const fsRostersRemaining = fsRostersAfter.reduce(
+      (sum, r) => sum + r.items.filter((p) => isTargetPlayerEntry(p, targetUuidSet)).length,
+      0
+    );
+    const fsAuxReferencesRemaining = fsAuxDocsAfter.reduce(
+      (sum, d) => sum + cleanSurgicalAuxiliaryValue(d.category, d.items, targetUuidSet).removedCount,
+      0
+    );
+    const indexedDbRemaining = idbAfter.filter((p) => isTargetPlayerEntry(p, targetUuidSet)).length;
+    const localStoragePlayersRemaining = lsPlayersAfter.filter((p) =>
+      isTargetPlayerEntry(p, targetUuidSet)
+    ).length;
+    const localStorageAttributesRemaining = lsAttrsAfter.filter((r) =>
+      isTargetAttributeEntry(r, targetUuidSet)
+    ).length;
+    const localStorageTagsRemaining = lsTagsAfter.filter((r) =>
+      isTargetTagEntry(r, targetUuidSet)
+    ).length;
+    const localStorageRostersRemaining = lsRostersAfter.reduce(
+      (sum, r) => sum + r.items.filter((p) => isTargetPlayerEntry(p, targetUuidSet)).length,
+      0
+    );
+
+    let localStorageAuxReferencesRemaining = 0;
+    for (const k of lsKeysAfter) {
+      if (!isManagedAuxiliaryLocalKey(k)) continue;
+      const raw = lsAdapter.getItem(k);
+      if (!raw) continue;
+      try {
+        localStorageAuxReferencesRemaining += cleanSurgicalAuxiliaryValue(
+          k,
+          JSON.parse(raw),
+          targetUuidSet
+        ).removedCount;
+      } catch {}
+    }
+
+    const lsScoutingDeletedAfter = safeParseJsonArray(
+      lsAdapter.getItem('scouting_deleted_players')
+    ).map((v) => String(v || '').trim());
+    const scoutingDeletedAfterAll = Array.from(
+      new Set([...lsScoutingDeletedAfter, ...fsScoutingAfter.deletedScoutingPlayers])
+    );
+
+    let nameTombstonesRemaining = scoutingDeletedAfterAll.filter((v) =>
+      isCeliaNameTombstoneString(v)
+    ).length;
+    const teamDeletedAfterMap = new Map<string, DeletedPlayerTombstone[]>();
+    for (const k of lsKeysAfter) {
+      if (!k.startsWith('team_deleted_players_')) continue;
+      const t = k.slice('team_deleted_players_'.length).trim();
+      const norm = normalizeTeamCompareKey(t);
+      const list = normalizeDeletedPlayerTombstones(safeParseJsonArray(lsAdapter.getItem(k)));
+      for (const dp of list) {
+        if (isCeliaNameTombstoneString(dp.fullName)) nameTombstonesRemaining++;
+      }
+      if (norm) teamDeletedAfterMap.set(norm, list);
+    }
+    for (const r of fsRostersAfter) {
+      for (const dp of r.deletedPlayers) {
+        if (isCeliaNameTombstoneString(dp.fullName)) nameTombstonesRemaining++;
+      }
+    }
+
+    const activeScoutingDelLower = new Set(
+      fsScoutingAfter.deletedScoutingPlayers.map((v) => v.toLowerCase())
+    );
+    const localScoutingDelLower = new Set(lsScoutingDeletedAfter.map((v) => v.toLowerCase()));
+    const allUuidTombstonesActiveInScouting = purgedUuids.every(
+      (u) => activeScoutingDelLower.has(u.toLowerCase()) && localScoutingDelLower.has(u.toLowerCase())
+    );
+
+    const officialConverted = JUGADORAS_ADJUNTAS.map((j) => ({
+      id: j.id,
+      nombre: j.nombre,
+      apellidos: j.apellidos,
+      posicion: j.posicion,
+      dorsal: j.dorsal,
+      lateralidad: j.lateralidad || 'Derecho',
+      anio_nacimiento: j.anio_nacimiento,
+      fecha_nacimiento: j.fecha_nacimiento,
+      foto_url: cleanPhotoUrl(j.foto_url),
+      estado: 'Fichado',
+      potencial: j.potencial,
+      equipo_actual: j.equipo_actual || 'CLUB',
+      equipo_asignado: 'SENIOR FEMENINO',
+    }));
+
+    const postDirectory = reconcilePlayersDirectoryList({
+      supabasePlayers: [],
+      localScoutingPlayers: idbAfter,
+      teamRostersByTeam: lsRostersAfter.map((r) => ({ team: r.team, roster: r.items })),
+      scoutingDeletedList: scoutingDeletedAfterAll,
+      teamDeletedByTeam: teamDeletedAfterMap,
+      officialSeniorPlayers: officialConverted as any[],
+      seniorFemeninoMeta: getTeamRosterCloudMeta(CELIA_EXPECTED_TEAM),
+      seniorFemeninoRoster:
+        lsRostersAfter.find((r) => normalizeTeamCompareKey(r.team) === 'SENIOR FEMENINO')?.items || [],
+    });
+
+    const scoutingVisibleCountAfter = postDirectory.filter((p) =>
+      isTargetPlayerEntry(p, targetUuidSet)
+    ).length;
+    const plantillaRemainingCountAfter = fsRostersRemaining + localStorageRostersRemaining;
+
+    const passed =
+      fsScoutingRemaining === 0 &&
+      fsAttributesRemaining === 0 &&
+      fsRostersRemaining === 0 &&
+      fsAuxReferencesRemaining === 0 &&
+      indexedDbRemaining === 0 &&
+      localStoragePlayersRemaining === 0 &&
+      localStorageAttributesRemaining === 0 &&
+      localStorageTagsRemaining === 0 &&
+      localStorageRostersRemaining === 0 &&
+      localStorageAuxReferencesRemaining === 0 &&
+      nameTombstonesRemaining === 0 &&
+      allUuidTombstonesActiveInScouting &&
+      scoutingVisibleCountAfter === 0 &&
+      plantillaRemainingCountAfter === 0;
+
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new Event('player-updated'));
+      if (typeof CustomEvent !== 'undefined') {
+        window.dispatchEvent(new CustomEvent(SCOUTING_PLAYERS_UPDATED_EVENT));
+      }
+    }
+
+    return {
+      ok: passed,
+      executedAt: new Date(purgeTs).toISOString(),
+      actorEmail: String(params.actor?.email || ''),
+      purgedUuids,
+      extraDiscoveredUuids,
+      deletedRecordsByStore: {
+        firestoreScouting: fsScoutingRemoved,
+        firestoreAttributes: fsAttrsRemoved,
+        firestoreRosters: fsRostersResult,
+        indexedDB: idbRemoved,
+        localStoragePlayers: lsPlayersRemoved,
+        localStorageAttributes: lsAttrsRemoved,
+        localStorageTags: lsTagsRemoved,
+        localStorageRosters: lsRostersResult,
+      },
+      auxiliaryCleaned: {
+        localStorageKeys: auxLsCleaned,
+        firestoreDocs: auxFsCleaned,
+        totalReferencesRemoved:
+          auxLsCleaned.reduce((s, a) => s + a.referencesRemoved, 0) +
+          auxFsCleaned.reduce((s, a) => s + a.referencesRemoved, 0),
+      },
+      tombstonesUpdated: {
+        scoutingNameTombstonesRemoved,
+        scoutingUuidTombstonesTotal: nextScoutingDeletedIds.length,
+        teamTombstonesCleanedTeams: Array.from(teamTombstonesCleanedTeams),
+        firestoreScoutingWrote: fsScoutingWriteRes.wrote,
+        firestoreChunkCount: fsScoutingWriteRes.chunkCount,
+      },
+      supabase: supabaseResult,
+      postVerification: {
+        passed,
+        firestoreScoutingRemaining: fsScoutingRemaining,
+        firestoreAttributesRemaining: fsAttributesRemaining,
+        firestoreRostersRemaining: fsRostersRemaining,
+        firestoreAuxReferencesRemaining: fsAuxReferencesRemaining,
+        indexedDbRemaining,
+        localStoragePlayersRemaining,
+        localStorageAttributesRemaining,
+        localStorageTagsRemaining,
+        localStorageRostersRemaining,
+        localStorageAuxReferencesRemaining,
+        nameTombstonesRemaining,
+        allUuidTombstonesActiveInScouting,
+        scoutingVisibleCountAfter,
+        plantillaRemainingCountAfter,
+      },
     };
   } finally {
     setControlledRecoveryLock(false);

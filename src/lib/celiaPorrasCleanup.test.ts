@@ -32,12 +32,15 @@ Object.defineProperty(globalThis, 'localStorage', {
 });
 
 import {
+  CELIA_ALL_KNOWN_UUIDS,
   CELIA_DELETE_UUIDS,
   CELIA_KEEP_UUID,
   CELIA_ORPHAN_ATTR_UUID,
+  executeCeliaPorrasFullPurge,
   runCeliaPorrasCleanupDryRun,
 } from './celiaPorrasCleanup';
 import { setControlledRecoveryDriverForTests } from './controlledPlayerRecovery';
+import { DeletedPlayerTombstone, mergeScoutingPlayerRecords, mergeTeamRosterRecords } from './rosterSync';
 
 const ADMIN_ACTOR = {
   email: 'angel.saguar@telefonica.net',
@@ -280,4 +283,395 @@ test('DRY-RUN rejects non-ADMIN actors strictly', async () => {
       }),
     /Acceso denegado/
   );
+});
+
+test('FULL PURGE rejects non-ADMIN actors and unconfirmed execution with 0 writes', async () => {
+  let writeCalls = 0;
+  setControlledRecoveryDriverForTests({
+    getAuthUser: () => ({
+      uid: 'admin-uid-1',
+      email: 'angel.saguar@telefonica.net',
+      emailVerified: true,
+    }),
+    writeFirestoreScoutingMaster: async () => {
+      writeCalls++;
+      return { wrote: true, chunkCount: 1 };
+    },
+    writeIndexedDbPlayers: async () => {
+      writeCalls++;
+    },
+  });
+
+  await assert.rejects(
+    () =>
+      executeCeliaPorrasFullPurge({
+        actor: SCOUT_ACTOR,
+        confirmed: true,
+      }),
+    /Acceso denegado/
+  );
+
+  await assert.rejects(
+    () =>
+      executeCeliaPorrasFullPurge({
+        actor: ADMIN_ACTOR,
+        confirmed: false,
+      }),
+    /Confirmación explícita requerida/
+  );
+
+  assert.equal(writeCalls, 0);
+});
+
+test('FULL PURGE deletes all 4 known + extra Celia UUIDs across Firestore/IDB/localStorage, strips name tombstones cleanly, preserves sessions & unrelated players, prevents sync resurrection, and reports Supabase RLS honestly', async () => {
+  const extraCeliaUuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const otherPlayerUuid = '99999999-1111-4222-8333-444444444444';
+  const realBundle = loadRealRecoveryBundle();
+  const celiaKeep = realBundle.players_to_restore.find((p: any) => p.id === CELIA_KEEP_UUID);
+  const celiaDel1 = realBundle.players_to_restore.find((p: any) => p.id === CELIA_DELETE_UUIDS[0]);
+  const celiaDel2 = realBundle.players_to_restore.find((p: any) => p.id === CELIA_DELETE_UUIDS[1]);
+  const otherPlayer = {
+    id: otherPlayerUuid,
+    nombre: 'LUCIA',
+    apellidos: 'MARTINEZ',
+    estado: 'Fichado',
+    equipo_asignado: 'SENIOR FEMENINO',
+    anio_nacimiento: 2005,
+  };
+  const extraCelia = {
+    id: extraCeliaUuid,
+    nombre: 'Celia',
+    apellidos: 'Porras',
+    estado: 'En seguimiento',
+    equipo_asignado: 'JUVENIL FEMENINO',
+    anio_nacimiento: 2009,
+  };
+
+  // Mutable in-memory Firestore & IDB backing state
+  let fsScoutingItems = [celiaKeep, celiaDel1, celiaDel2, otherPlayer];
+  let fsScoutingDeleted = ['celia porras', 'unrelated-deleted-id'];
+  let fsAttrs = [
+    ...celiaKeep.attributes,
+    { id: `attr_${otherPlayerUuid}_Control`, player_id: otherPlayerUuid, atributo: 'Control', valor: 4 },
+  ];
+  let fsRosters: Array<{
+    baseId: string;
+    team: string;
+    items: any[];
+    deletedPlayers: DeletedPlayerTombstone[];
+    authoritative: boolean;
+    chunkCount: number;
+  }> = [
+    {
+      baseId: 'roster_SENIOR FEMENINO',
+      team: 'SENIOR FEMENINO',
+      items: [{ ...celiaKeep }, { ...otherPlayer }],
+      deletedPlayers: [
+        { id: CELIA_DELETE_UUIDS[0], fullName: 'celia porras', deletedAtMs: 1700000000000 },
+        { id: 'other-deleted-team-id', fullName: 'ana lopez', deletedAtMs: 1700000000000 },
+      ],
+      authoritative: true,
+      chunkCount: 1,
+    },
+  ];
+  let fsAuxDocs: Array<{
+    docId: string;
+    module: 'gestion-equipo' | 'needs';
+    category: 'team_sessions' | 'team_gameplans' | 'team_matches' | 'club_needs';
+    team: string;
+    items: any[];
+  }> = [
+    {
+      docId: 'sessions_SENIOR FEMENINO',
+      module: 'gestion-equipo',
+      category: 'team_sessions',
+      team: 'SENIOR FEMENINO',
+      items: [
+        {
+          id: 'session-1',
+          fecha: '2026-12-20',
+          records: [
+            { playerId: CELIA_KEEP_UUID, status: 'A' },
+            { playerId: otherPlayerUuid, status: 'A' },
+          ],
+        },
+      ],
+    },
+    {
+      docId: 'gameplans_SENIOR FEMENINO',
+      module: 'gestion-equipo',
+      category: 'team_gameplans',
+      team: 'SENIOR FEMENINO',
+      items: [
+        {
+          id: 'plan-1',
+          rival: 'Rival Test',
+          convocatoria: [CELIA_DELETE_UUIDS[1], otherPlayerUuid],
+          alineacion_propuesta: { GK: otherPlayerUuid, MC: CELIA_KEEP_UUID },
+        },
+      ],
+    },
+  ];
+  let idbItems = [celiaKeep, celiaDel1, extraCelia, otherPlayer];
+
+  // Seed localStorage
+  memoryLocalStore.set('ud_lapoveda_table_players', JSON.stringify([celiaKeep, celiaDel2, otherPlayer]));
+  memoryLocalStore.set(
+    'ud_lapoveda_table_player_attributes',
+    JSON.stringify([
+      ...celiaKeep.attributes,
+      { id: `attr_${otherPlayerUuid}_Pase`, player_id: otherPlayerUuid, atributo: 'Pase', valor: 5 },
+    ])
+  );
+  memoryLocalStore.set(
+    'ud_lapoveda_table_player_tags',
+    JSON.stringify([
+      { player_id: CELIA_KEEP_UUID, tag_id: 'tag-1' },
+      { player_id: otherPlayerUuid, tag_id: 'tag-2' },
+    ])
+  );
+  memoryLocalStore.set('team_roster_SENIOR FEMENINO', JSON.stringify([celiaKeep, otherPlayer]));
+  memoryLocalStore.set('team_roster_JUVENIL FEMENINO', JSON.stringify([extraCelia]));
+  memoryLocalStore.set('scouting_deleted_players', JSON.stringify(['celia porras', 'unrelated-deleted-id']));
+  memoryLocalStore.set(
+    'team_deleted_players_SENIOR FEMENINO',
+    JSON.stringify([
+      { id: '', fullName: 'celia porras', deletedAtMs: 1700000000000 },
+      { id: 'unrelated-team-del', fullName: 'otra borrada', deletedAtMs: 1700000000000 },
+    ])
+  );
+  memoryLocalStore.set(
+    'team_evaluations_SENIOR FEMENINO',
+    JSON.stringify({
+      [CELIA_DELETE_UUIDS[0]]: { nota: 6 },
+      [otherPlayerUuid]: { nota: 8 },
+    })
+  );
+  memoryLocalStore.set(
+    'ud_poveda_physical_test_history',
+    JSON.stringify([
+      { id: `${CELIA_KEEP_UUID}_t1`, player_id: CELIA_KEEP_UUID, test: 'Yo-Yo' },
+      { id: `${otherPlayerUuid}_t1`, player_id: otherPlayerUuid, test: 'Yo-Yo' },
+    ])
+  );
+  memoryLocalStore.set(
+    'ud_poveda_anthropometric_history',
+    JSON.stringify([
+      { id: 'a1', player_id: CELIA_DELETE_UUIDS[1], weight: 58 },
+      { id: 'a2', player_id: otherPlayerUuid, weight: 61 },
+    ])
+  );
+  memoryLocalStore.set(
+    'team_sessions_SENIOR FEMENINO',
+    JSON.stringify([
+      {
+        id: 'session-1',
+        fecha: '2026-12-20',
+        records: [
+          { playerId: CELIA_KEEP_UUID, status: 'A' },
+          { playerId: otherPlayerUuid, status: 'A' },
+        ],
+      },
+    ])
+  );
+
+  setControlledRecoveryDriverForTests({
+    getAuthUser: () => ({
+      uid: 'admin-uid-1',
+      email: 'angel.saguar@telefonica.net',
+      emailVerified: true,
+    }),
+    readFirestoreScoutingSnapshot: async () => ({
+      items: fsScoutingItems,
+      deletedScoutingPlayers: fsScoutingDeleted,
+      chunkCount: 2,
+      docExists: true,
+    }),
+    readFirestoreAttributesSnapshot: async () => fsAttrs,
+    readFirestoreTeamRostersDetailed: async () => fsRosters,
+    readFirestoreAuxiliaryGestionDocs: async () => fsAuxDocs,
+    readIndexedDbPlayers: async () => idbItems,
+    readSupabasePlayersAudit: async () => ({
+      rows: [],
+      complete: false,
+      exactCount: null,
+      reason: 'Supabase RLS: permission denied for table users.',
+    }),
+    writeFirestoreScoutingMaster: async ({ items, deletedScoutingPlayers }) => {
+      fsScoutingItems = items;
+      fsScoutingDeleted = deletedScoutingPlayers;
+      return { wrote: true, chunkCount: 1 };
+    },
+    writeFirestoreAttributesMaster: async (items) => {
+      fsAttrs = items;
+      return true;
+    },
+    writeFirestoreTeamRoster: async ({ team, items, deletedPlayers }) => {
+      fsRosters = fsRosters.map((r) =>
+        r.team === team
+          ? { ...r, items, deletedPlayers: deletedPlayers || [] }
+          : r
+      );
+      return { wrote: true, chunkCount: 1 };
+    },
+    writeFirestoreAuxiliaryGestionDoc: async ({ docId, items }) => {
+      fsAuxDocs = fsAuxDocs.map((d) => (d.docId === docId ? { ...d, items } : d));
+      return true;
+    },
+    writeIndexedDbPlayers: async (players) => {
+      idbItems = players;
+    },
+    readLocalTombstones: () => ({
+      scoutingDeletedIds: JSON.parse(memoryLocalStore.get('scouting_deleted_players') || '[]'),
+      teamDeletedByTeam: new Map([
+        [
+          'SENIOR FEMENINO',
+          JSON.parse(memoryLocalStore.get('team_deleted_players_SENIOR FEMENINO') || '[]'),
+        ],
+      ]),
+    }),
+  });
+
+  const result = await executeCeliaPorrasFullPurge({
+    actor: ADMIN_ACTOR,
+    confirmed: true,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.postVerification.passed, true);
+  assert.deepEqual(result.extraDiscoveredUuids, [extraCeliaUuid]);
+  for (const u of [...CELIA_ALL_KNOWN_UUIDS, extraCeliaUuid]) {
+    assert.ok(result.purgedUuids.includes(u), `purgedUuids debe incluir ${u}`);
+  }
+
+  // Unrelated player & attributes preserved untouched
+  assert.deepEqual(fsScoutingItems.map((p: any) => p.id), [otherPlayerUuid]);
+  assert.equal(fsAttrs.length, 1);
+  assert.equal(fsAttrs[0].player_id, otherPlayerUuid);
+  assert.deepEqual(idbItems.map((p: any) => p.id), [otherPlayerUuid]);
+  assert.deepEqual(
+    JSON.parse(memoryLocalStore.get('ud_lapoveda_table_players') || '[]').map((p: any) => p.id),
+    [otherPlayerUuid]
+  );
+  assert.equal(JSON.parse(memoryLocalStore.get('ud_lapoveda_table_player_tags') || '[]').length, 1);
+
+  // Full session & gameplan objects preserved, ONLY Celia references removed
+  const lsSessions = JSON.parse(memoryLocalStore.get('team_sessions_SENIOR FEMENINO') || '[]');
+  assert.equal(lsSessions.length, 1);
+  assert.deepEqual(lsSessions[0].records, [{ playerId: otherPlayerUuid, status: 'A' }]);
+
+  assert.equal(fsAuxDocs[0].items.length, 1);
+  assert.deepEqual(fsAuxDocs[0].items[0].records, [{ playerId: otherPlayerUuid, status: 'A' }]);
+  assert.equal(fsAuxDocs[1].items.length, 1);
+  assert.deepEqual(fsAuxDocs[1].items[0].convocatoria, [otherPlayerUuid]);
+  assert.deepEqual(fsAuxDocs[1].items[0].alineacion_propuesta, { GK: otherPlayerUuid });
+
+  // Tombstones: name tombstone removed, unrelated preserved, UUID tombstones active
+  assert.ok(!fsScoutingDeleted.includes('celia porras'));
+  assert.ok(fsScoutingDeleted.includes('unrelated-deleted-id'));
+  assert.ok(fsScoutingDeleted.includes(CELIA_KEEP_UUID));
+  assert.ok(fsScoutingDeleted.includes(extraCeliaUuid));
+
+  const teamDelAfter = JSON.parse(
+    memoryLocalStore.get('team_deleted_players_SENIOR FEMENINO') || '[]'
+  );
+  assert.ok(!teamDelAfter.some((d: any) => String(d.fullName || '').includes('celia porras')));
+  assert.ok(teamDelAfter.some((d: any) => d.id === 'unrelated-team-del'));
+  assert.ok(teamDelAfter.some((d: any) => d.id === CELIA_KEEP_UUID && d.fullName === ''));
+
+  // Simulate stale device pull: NONE of Celia's records reappear, unrelated homonym "otra" or otherPlayer survives
+  const staleResyncScouting = mergeScoutingPlayerRecords({
+    cloudItems: fsScoutingItems,
+    localItems: [celiaKeep, celiaDel1, extraCelia, otherPlayer],
+    deletedIds: fsScoutingDeleted,
+    cloudSyncedAtMs: Date.now(),
+  });
+  assert.deepEqual(staleResyncScouting.map((p: any) => p.id), [otherPlayerUuid]);
+
+  const staleResyncRoster = mergeTeamRosterRecords({
+    cloudItems: fsRosters[0].items,
+    localItems: [{ ...celiaKeep, _updatedAtMs: 1700000000000 }, otherPlayer],
+    deletedPlayers: fsRosters[0].deletedPlayers,
+    teamName: 'SENIOR FEMENINO',
+    cloudSyncedAtMs: Date.now(),
+    isCloudAuthoritative: true,
+  });
+  assert.deepEqual(staleResyncRoster.map((p: any) => p.id), [otherPlayerUuid]);
+
+  // Supabase RLS blocked status reported cleanly without failing purge
+  assert.equal(result.supabase.status, 'blocked_by_rls');
+  assert.deepEqual(result.supabase.pendingTables, [
+    'public.players',
+    'public.player_attributes',
+    'public.player_tags',
+  ]);
+  assert.equal(result.postVerification.scoutingVisibleCountAfter, 0);
+  assert.equal(result.postVerification.plantillaRemainingCountAfter, 0);
+  assert.equal(result.postVerification.nameTombstonesRemaining, 0);
+});
+
+test('FULL PURGE deletes from Supabase when admin RLS read/write is verified', async () => {
+  const deletedFromSb: { tags: string[]; attrs: string[]; players: string[] } = {
+    tags: [],
+    attrs: [],
+    players: [],
+  };
+  let fsScoutingItems: any[] = [];
+  let fsScoutingDeleted: string[] = [];
+
+  setControlledRecoveryDriverForTests({
+    getAuthUser: () => ({
+      uid: 'admin-uid-1',
+      email: 'angel.saguar@telefonica.net',
+      emailVerified: true,
+    }),
+    readFirestoreScoutingSnapshot: async () => ({
+      items: fsScoutingItems,
+      deletedScoutingPlayers: fsScoutingDeleted,
+      chunkCount: 1,
+      docExists: true,
+    }),
+    readFirestoreAttributesSnapshot: async () => [],
+    readFirestoreTeamRostersDetailed: async () => [],
+    readFirestoreAuxiliaryGestionDocs: async () => [],
+    readIndexedDbPlayers: async () => [],
+    readSupabasePlayersAudit: async () => ({
+      rows: [{ id: CELIA_KEEP_UUID, nombre: 'CELIA', apellidos: 'PORRAS' }],
+      complete: true,
+      exactCount: 1,
+      reason: null,
+    }),
+    writeFirestoreScoutingMaster: async ({ items, deletedScoutingPlayers }) => {
+      fsScoutingItems = items;
+      fsScoutingDeleted = deletedScoutingPlayers;
+      return { wrote: true, chunkCount: 1 };
+    },
+    writeIndexedDbPlayers: async () => {},
+    readLocalTombstones: () => ({ scoutingDeletedIds: [], teamDeletedByTeam: new Map() }),
+    deleteSupabasePlayerTagsByPlayerIds: async (ids) => {
+      deletedFromSb.tags = ids;
+      return { deletedCount: 2, errors: [] };
+    },
+    deleteSupabaseAttributesByPlayerIds: async (ids) => {
+      deletedFromSb.attrs = ids;
+      return { deletedCount: 41, errors: [] };
+    },
+    deleteSupabasePlayersByIds: async (ids) => {
+      deletedFromSb.players = ids;
+      return { deletedCount: 3, errors: [] };
+    },
+  });
+
+  const result = await executeCeliaPorrasFullPurge({
+    actor: ADMIN_ACTOR,
+    confirmed: true,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.supabase.status, 'deleted');
+  assert.equal(result.supabase.playersDeleted, 3);
+  assert.equal(result.supabase.attributesDeleted, 41);
+  assert.equal(result.supabase.playerTagsDeleted, 2);
+  assert.deepEqual(deletedFromSb.players, [...CELIA_ALL_KNOWN_UUIDS]);
+  assert.deepEqual(result.supabase.pendingTables, []);
 });

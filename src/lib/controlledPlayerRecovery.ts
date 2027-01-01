@@ -13,6 +13,8 @@ import {
   isStrictAdminEmail,
   setControlledRecoveryLock,
   upsertClubSyncDoc,
+  writeControlledCleanupClubSyncCategoryDocByAdmin,
+  writeControlledCleanupTeamRosterByAdmin,
   writeControlledRecoveryScoutingMasterByAdmin,
 } from './clubAccessAndSync';
 import {
@@ -228,6 +230,25 @@ export interface ControlledRecoveryDriver {
   }>;
   readFirestoreTeamRosterTombstones?: () => Promise<Map<string, DeletedPlayerTombstone[]>>;
   readFirestoreTeamRostersItems?: () => Promise<Map<string, any[]>>;
+  readFirestoreTeamRostersDetailed?: () => Promise<
+    Array<{
+      baseId: string;
+      team: string;
+      items: any[];
+      deletedPlayers: DeletedPlayerTombstone[];
+      authoritative: boolean;
+      chunkCount: number;
+    }>
+  >;
+  readFirestoreAuxiliaryGestionDocs?: () => Promise<
+    Array<{
+      docId: string;
+      module: 'gestion-equipo' | 'needs';
+      category: 'team_sessions' | 'team_gameplans' | 'team_matches' | 'club_needs';
+      team: string;
+      items: any[];
+    }>
+  >;
   readFirestoreAttributesSnapshot: () => Promise<any[]>;
   readSupabasePlayers: () => Promise<any[]>;
   readSupabasePlayersAudit?: () => Promise<SupabasePlayersReadAudit>;
@@ -242,6 +263,20 @@ export interface ControlledRecoveryDriver {
     deletedScoutingPlayers: string[];
     previousChunkCount: number;
   }) => Promise<{ wrote: boolean; chunkCount: number }>;
+  writeFirestoreTeamRoster?: (params: {
+    team: string;
+    items: any[];
+    deletedPlayers?: DeletedPlayerTombstone[];
+    authoritative?: boolean;
+    previousChunkCount?: number;
+  }) => Promise<{ wrote: boolean; chunkCount: number }>;
+  writeFirestoreAuxiliaryGestionDoc?: (params: {
+    docId: string;
+    module: 'gestion-equipo' | 'needs';
+    category: 'team_sessions' | 'team_gameplans' | 'team_matches' | 'club_needs';
+    team: string;
+    items: any[];
+  }) => Promise<boolean>;
   writeFirestoreAttributesMaster: (items: any[]) => Promise<boolean>;
   upsertSupabasePlayersIgnoreDuplicates: (
     rows: Record<string, any>[]
@@ -249,6 +284,13 @@ export interface ControlledRecoveryDriver {
   upsertSupabaseAttributesIgnoreDuplicates: (
     rows: Array<{ player_id: string; atributo: string; valor: number }>
   ) => Promise<{ inserted: number; errors: string[] }>;
+  deleteSupabasePlayersByIds?: (ids: string[]) => Promise<{ deletedCount: number; errors: string[] }>;
+  deleteSupabaseAttributesByPlayerIds?: (
+    playerIds: string[]
+  ) => Promise<{ deletedCount: number; errors: string[] }>;
+  deleteSupabasePlayerTagsByPlayerIds?: (
+    playerIds: string[]
+  ) => Promise<{ deletedCount: number; errors: string[] }>;
   readLocalTombstones: () => {
     scoutingDeletedIds: string[];
     teamDeletedByTeam: Map<string, DeletedPlayerTombstone[]>;
@@ -555,6 +597,77 @@ const defaultControlledRecoveryDriver: ControlledRecoveryDriver = {
       return new Map<string, any[]>();
     }
   },
+  readFirestoreTeamRostersDetailed: async () => {
+    try {
+      const q = query(collection(db, 'club_sync'), where('category', 'in', ['team_roster', 'team_roster_chunk']));
+      const snap = await getDocs(q);
+      const docs = snap.docs.map((d) => ({ id: d.id, data: d.data() as Record<string, any> }));
+      const masters = docs.filter((d) => d.data?.category === 'team_roster');
+      const result: Array<{
+        baseId: string;
+        team: string;
+        items: any[];
+        deletedPlayers: DeletedPlayerTombstone[];
+        authoritative: boolean;
+        chunkCount: number;
+      }> = [];
+      for (const m of masters) {
+        const payload = m.data?.payload || {};
+        const rawTeam = String(m.data?.team || m.id.replace(/^roster_/, '')).trim();
+        const baseId = m.id;
+        const syncBatchId = String(payload.syncBatchId || '');
+        const chunkCount = Math.max(1, Number(payload.chunkCount || 1));
+        const baseItems = Array.isArray(payload.items) ? [...payload.items] : [];
+        if (chunkCount > 1 && syncBatchId) {
+          const parts = docs
+            .filter(
+              (c) =>
+                c.data?.category === 'team_roster_chunk' &&
+                String(c.data?.payload?.parentDocId || '') === baseId &&
+                String(c.data?.payload?.syncBatchId || '') === syncBatchId
+            )
+            .sort((a, b) => Number(a.data?.payload?.chunkIndex || 0) - Number(b.data?.payload?.chunkIndex || 0));
+          for (const part of parts) {
+            if (Array.isArray(part.data?.payload?.items)) {
+              baseItems.push(...part.data.payload.items);
+            }
+          }
+        }
+        result.push({
+          baseId,
+          team: rawTeam,
+          items: baseItems,
+          deletedPlayers: normalizeDeletedPlayerTombstones(payload.deletedPlayers),
+          authoritative: Boolean(payload.authoritative),
+          chunkCount,
+        });
+      }
+      return result;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.LIST, 'club_sync/roster_*');
+    }
+  },
+  readFirestoreAuxiliaryGestionDocs: async () => {
+    try {
+      const q = query(
+        collection(db, 'club_sync'),
+        where('category', 'in', ['team_sessions', 'team_gameplans', 'team_matches', 'club_needs'])
+      );
+      const snap = await getDocs(q);
+      return snap.docs.map((d) => {
+        const data = d.data() as Record<string, any>;
+        return {
+          docId: d.id,
+          module: (data.module === 'needs' ? 'needs' : 'gestion-equipo') as 'gestion-equipo' | 'needs',
+          category: data.category as 'team_sessions' | 'team_gameplans' | 'team_matches' | 'club_needs',
+          team: String(data.team || 'ALL'),
+          items: Array.isArray(data.payload?.items) ? data.payload.items : [],
+        };
+      });
+    } catch {
+      return [];
+    }
+  },
   readFirestoreAttributesSnapshot: async () => {
     try {
       const q = query(
@@ -645,6 +758,24 @@ const defaultControlledRecoveryDriver: ControlledRecoveryDriver = {
       previousCloudChunkCount: previousChunkCount,
     });
   },
+  writeFirestoreTeamRoster: async ({ team, items, deletedPlayers, authoritative, previousChunkCount }) => {
+    return await writeControlledCleanupTeamRosterByAdmin({
+      team,
+      items,
+      deletedPlayers,
+      authoritative,
+      previousCloudChunkCount: previousChunkCount,
+    });
+  },
+  writeFirestoreAuxiliaryGestionDoc: async ({ docId, module, category, team, items }) => {
+    return await writeControlledCleanupClubSyncCategoryDocByAdmin({
+      docId,
+      module,
+      category,
+      team,
+      items,
+    });
+  },
   writeFirestoreAttributesMaster: async (items) => {
     return await upsertClubSyncDoc({
       id: 'scouting_attributes_master',
@@ -690,6 +821,42 @@ const defaultControlledRecoveryDriver: ControlledRecoveryDriver = {
     }
     return { inserted, errors };
   },
+  deleteSupabasePlayersByIds: async (ids) => {
+    if (!Array.isArray(ids) || ids.length === 0) return { deletedCount: 0, errors: [] };
+    const { data, error } = await supabase
+      .from('players')
+      .delete()
+      .in('id', ids)
+      .select('id');
+    if (error) {
+      return { deletedCount: 0, errors: [`public.players: ${error.message}`] };
+    }
+    return { deletedCount: Array.isArray(data) ? data.length : 0, errors: [] };
+  },
+  deleteSupabaseAttributesByPlayerIds: async (playerIds) => {
+    if (!Array.isArray(playerIds) || playerIds.length === 0) return { deletedCount: 0, errors: [] };
+    const { data, error } = await supabase
+      .from('player_attributes')
+      .delete()
+      .in('player_id', playerIds)
+      .select('player_id');
+    if (error) {
+      return { deletedCount: 0, errors: [`public.player_attributes: ${error.message}`] };
+    }
+    return { deletedCount: Array.isArray(data) ? data.length : 0, errors: [] };
+  },
+  deleteSupabasePlayerTagsByPlayerIds: async (playerIds) => {
+    if (!Array.isArray(playerIds) || playerIds.length === 0) return { deletedCount: 0, errors: [] };
+    const { data, error } = await supabase
+      .from('player_tags')
+      .delete()
+      .in('player_id', playerIds)
+      .select('player_id');
+    if (error) {
+      return { deletedCount: 0, errors: [`public.player_tags: ${error.message}`] };
+    }
+    return { deletedCount: Array.isArray(data) ? data.length : 0, errors: [] };
+  },
   readLocalTombstones: () => ({
     scoutingDeletedIds: getScoutingDeletedList(),
     teamDeletedByTeam: getAllTeamDeletedTombstonesFromStorage(),
@@ -712,6 +879,10 @@ export function getActiveControlledRecoveryDriverForReadOnlyAudit(): Pick<
   | 'readLocalTeamRosters'
   | 'readLocalTombstones'
 > {
+  return activeRecoveryDriver;
+}
+
+export function getActiveControlledRecoveryDriverForExecution(): ControlledRecoveryDriver {
   return activeRecoveryDriver;
 }
 

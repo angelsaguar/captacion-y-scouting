@@ -81,8 +81,9 @@ import {
   runControlledRecoveryDryRun,
 } from '@/lib/controlledPlayerRecovery';
 import {
-  CeliaPorrasCleanupDryRunReport,
-  runCeliaPorrasCleanupDryRun,
+  CELIA_ALL_KNOWN_UUIDS,
+  CeliaPorrasFullPurgeResult,
+  executeCeliaPorrasFullPurge,
 } from '@/lib/celiaPorrasCleanup';
 
 export default function Admin() {
@@ -140,10 +141,11 @@ export default function Admin() {
   const [recoveryExecutionResult, setRecoveryExecutionResult] =
     useState<ControlledRecoveryExecutionResult | null>(null);
 
-  // CELIA PORRAS Controlled Cleanup Simulation (DRY-RUN only, zero writes)
-  const [runningCeliaCleanupDryRun, setRunningCeliaCleanupDryRun] = useState(false);
-  const [celiaCleanupReport, setCeliaCleanupReport] =
-    useState<CeliaPorrasCleanupDryRunReport | null>(null);
+  // CELIA PORRAS Definitive Full Purge (Solo ADMIN principal, ejecución explícita bajo botón)
+  const [celiaFullPurgeConfirmed, setCeliaFullPurgeConfirmed] = useState(false);
+  const [executingCeliaFullPurge, setExecutingCeliaFullPurge] = useState(false);
+  const [celiaFullPurgeResult, setCeliaFullPurgeResult] =
+    useState<CeliaPorrasFullPurgeResult | null>(null);
 
   const projectVerification = verifyFirebaseProjectConfig();
 
@@ -884,63 +886,49 @@ export default function Admin() {
     }
   };
 
-  const handleRunCeliaPorrasCleanupDryRun = async () => {
+  const handleExecuteCeliaPorrasFullPurge = async () => {
     if (!isStrictPrimaryAdminActor) {
       toast.error('Acceso denegado: herramienta exclusiva del Administrador Principal.');
       return;
     }
-    setRunningCeliaCleanupDryRun(true);
+    if (!celiaFullPurgeConfirmed) {
+      toast.error('Marca primero la casilla de confirmación para ejecutar la eliminación definitiva.');
+      return;
+    }
+
+    setExecutingCeliaFullPurge(true);
     const toastId = toast.loading(
-      'Simulando limpieza controlada de CELIA PORRAS (DRY-RUN solo lectura)...'
+      'Ejecutando eliminación definitiva de CELIA PORRAS en Firestore, IndexedDB, localStorage y Supabase...'
     );
     try {
-      let batchJsonForCrossCheck = recoveryRawJson;
-      if (!batchJsonForCrossCheck) {
-        try {
-          const resp = await fetch('/assets/aistudio/RECUPERACION_SEGURA_71_JUGADORES_2fe26b20.json');
-          if (resp.ok) {
-            batchJsonForCrossCheck = await resp.text();
-          }
-        } catch {
-          // Optional cross-check
-        }
-      }
-      const report = await runCeliaPorrasCleanupDryRun({
+      const result = await executeCeliaPorrasFullPurge({
         actor: currentUser,
-        recoveryBatchRawJson: batchJsonForCrossCheck,
+        confirmed: true,
       });
-      setCeliaCleanupReport(report);
-      toast.success(
-        'Simulación DRY-RUN de CELIA PORRAS completada (0 escrituras realizadas).',
-        { id: toastId }
-      );
+      setCeliaFullPurgeResult(result);
+      setCeliaFullPurgeConfirmed(false);
+      await loadLocalCounts();
+
+      if (result.postVerification.passed && result.supabase.status === 'deleted') {
+        toast.success('Eliminación definitiva de CELIA PORRAS completada y verificada en todos los almacenes.', {
+          id: toastId,
+        });
+      } else if (result.postVerification.passed) {
+        toast.success(
+          'Eliminación completada en Firestore, IndexedDB y localStorage. Revisa el estado RLS de Supabase en el resumen.',
+          { id: toastId }
+        );
+      } else {
+        toast.warning('Ejecución finalizada con elementos pendientes en verificación posterior.', {
+          id: toastId,
+        });
+      }
     } catch (err: any) {
-      toast.error(err?.message || 'Error ejecutando la simulación DRY-RUN de CELIA PORRAS.', {
+      toast.error(err?.message || 'Error ejecutando la eliminación definitiva de CELIA PORRAS.', {
         id: toastId,
       });
     } finally {
-      setRunningCeliaCleanupDryRun(false);
-    }
-  };
-
-  const handleDownloadCeliaCleanupDryRunJson = () => {
-    if (!isStrictPrimaryAdminActor || !celiaCleanupReport) return;
-    try {
-      const serialized = JSON.stringify(celiaCleanupReport, null, 2);
-      const blob = new Blob([serialized], { type: 'application/json;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      const filename = `simulacion-limpieza-celia-porras-${stamp}.json`;
-      const anchor = document.createElement('a');
-      anchor.href = url;
-      anchor.download = filename;
-      document.body.appendChild(anchor);
-      anchor.click();
-      document.body.removeChild(anchor);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast.success(`Simulación exportada (${filename}).`);
-    } catch (err: any) {
-      toast.error(err?.message || 'No se pudo exportar la simulación JSON.');
+      setExecutingCeliaFullPurge(false);
     }
   };
 
@@ -2441,150 +2429,163 @@ export default function Admin() {
               </div>
             )}
 
-            {/* CELIA PORRAS CONTROLLED CLEANUP SIMULATION (DRY-RUN ONLY, ZERO WRITES) */}
-            <div className="pt-4 border-t border-slate-800 space-y-3" id="celia-porras-cleanup-dryrun-panel">
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
-                    <span>Simulación Controlada: Limpieza Duplicados CELIA PORRAS</span>
-                    <Badge className="bg-cyan-500/15 text-cyan-300 border-cyan-500/30 text-[10px]">
-                      SOLO LECTURA · SIN EJECUCIÓN
-                    </Badge>
+            {/* CELIA PORRAS DEFINITIVE FULL PURGE (STRICT PRIMARY ADMIN ONLY, EXPLICIT CLICK) */}
+            <div className="pt-4 border-t border-slate-800 space-y-3" id="celia-porras-full-purge-panel">
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-bold text-white flex flex-wrap items-center gap-2">
+                      <span>Eliminación Definitiva de CELIA PORRAS</span>
+                      <Badge className="bg-rose-500/15 text-rose-300 border-rose-500/30 text-[10px]">
+                        SOLO ADMIN PRINCIPAL · ACCIÓN MANUAL
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Purga completa de todas las fichas, atributos, etiquetas, fotografías, tombstones por nombre y referencias auxiliares de CELIA PORRAS en Firestore, IndexedDB, localStorage y Supabase (si RLS lo permite), manteniendo intactas las sesiones completas y al resto de jugadoras. Nunca se ejecuta automáticamente.
+                    </p>
+                    <div className="mt-2 flex flex-wrap gap-1.5 text-[10px] font-mono text-slate-300">
+                      {CELIA_ALL_KNOWN_UUIDS.map((uuid) => (
+                        <span
+                          key={uuid}
+                          className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800"
+                        >
+                          {uuid}
+                        </span>
+                      ))}
+                    </div>
                   </div>
-                  <p className="text-xs text-slate-400 mt-0.5">
-                    Simula la conservación exclusiva de <code className="text-slate-200">df82f533</code> (Interesa · SENIOR FEMENINO), la eliminación por UUID de <code className="text-slate-200">23f36cbb</code> y <code className="text-slate-200">d5806fd3</code>, los 41 atributos en 0 de <code className="text-slate-200">ee1bca78</code> y la protección frente a tombstones por nombre.
-                  </p>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3 rounded-xl bg-rose-950/20 border border-rose-500/30">
+                  <label className="flex items-start gap-2 text-xs text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={celiaFullPurgeConfirmed}
+                      onChange={(e) => setCeliaFullPurgeConfirmed(e.target.checked)}
+                      disabled={executingCeliaFullPurge}
+                      id="celia-full-purge-confirm-checkbox"
+                      className="mt-0.5"
+                    />
+                    <span>
+                      Confirmo la eliminación definitiva de todos los registros de CELIA PORRAS y la sustitución de tombstones por nombre por tombstones estrictos de UUID.
+                    </span>
+                  </label>
+
                   <Button
                     type="button"
-                    onClick={handleRunCeliaPorrasCleanupDryRun}
-                    disabled={runningCeliaCleanupDryRun}
-                    className="bg-cyan-700 hover:bg-cyan-600 text-white font-bold h-9 text-xs"
-                    id="celia-cleanup-dryrun-btn"
+                    onClick={handleExecuteCeliaPorrasFullPurge}
+                    disabled={!celiaFullPurgeConfirmed || executingCeliaFullPurge}
+                    className="bg-rose-600 hover:bg-rose-500 text-white font-bold h-10 shrink-0 text-xs"
+                    id="celia-full-purge-execute-btn"
                   >
-                    {runningCeliaCleanupDryRun ? (
+                    {executingCeliaFullPurge ? (
                       <>
-                        <RefreshCw className="w-3.5 h-3.5 mr-1.5 animate-spin" />
-                        Simulando (0 escrituras)...
+                        <RefreshCw className="w-4 h-4 mr-2 animate-spin" />
+                        Eliminando Registros...
                       </>
                     ) : (
                       <>
-                        <FileCheck2 className="w-3.5 h-3.5 mr-1.5" />
-                        Simular Limpieza CELIA PORRAS (DRY-RUN)
+                        <Trash2 className="w-4 h-4 mr-2" />
+                        Eliminar Definitivamente a CELIA PORRAS
                       </>
                     )}
                   </Button>
-
-                  {celiaCleanupReport && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={handleDownloadCeliaCleanupDryRunJson}
-                      className="border-cyan-500/40 bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 font-semibold h-9 text-xs"
-                      id="celia-cleanup-export-btn"
-                    >
-                      <Download className="w-3.5 h-3.5 mr-1.5" />
-                      Exportar Simulación (.json)
-                    </Button>
-                  )}
                 </div>
               </div>
 
-              {celiaCleanupReport && (
-                <div className="space-y-3 p-4 rounded-xl border border-cyan-500/30 bg-slate-950/80 text-xs">
+              {celiaFullPurgeResult && (
+                <div
+                  className="space-y-3 p-4 rounded-xl border border-slate-700 bg-slate-950/90 text-xs"
+                  id="celia-full-purge-result"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
                     <span className="font-bold text-white flex items-center gap-2">
-                      <CheckCircle className="w-4 h-4 text-cyan-400" />
-                      Simulación CELIA PORRAS completada ({celiaCleanupReport.writesExecuted} escrituras realizadas)
+                      {celiaFullPurgeResult.postVerification.passed ? (
+                        <CheckCircle className="w-4 h-4 text-emerald-400" />
+                      ) : (
+                        <AlertTriangle className="w-4 h-4 text-amber-400" />
+                      )}
+                      Resultado de Eliminación Definitiva ({celiaFullPurgeResult.purgedUuids.length} UUID purgados)
                     </span>
                     <Badge
                       className={
-                        celiaCleanupReport.tombstonesPlan.keptPlayerBlockedAfterPlannedTombstones
-                          ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 text-[10px]'
-                          : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px]'
+                        celiaFullPurgeResult.postVerification.passed
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 text-[10px]'
+                          : 'bg-amber-500/20 text-amber-300 border-amber-500/40 text-[10px]'
                       }
                     >
-                      {celiaCleanupReport.tombstonesPlan.keptPlayerBlockedAfterPlannedTombstones
-                        ? 'ALERTA: df82f533 bloqueada'
-                        : 'df82f533 protegida (0 bloqueos tras plan)'}
+                      {celiaFullPurgeResult.postVerification.passed
+                        ? 'VERIFICACIÓN POSTERIOR OK (0 RESIDUOS)'
+                        : 'REVISAR ELEMENTOS PENDIENTES'}
                     </Badge>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div className="p-2.5 rounded-lg bg-emerald-950/20 border border-emerald-500/30 space-y-1">
-                      <div className="font-bold text-emerald-300">CONSERVAR (UUID)</div>
-                      <div className="font-mono text-[10px] text-white break-all">
-                        {celiaCleanupReport.recordToKeep.uuid}
-                      </div>
-                      <div className="text-slate-300">
-                        Estado: <strong>{celiaCleanupReport.recordToKeep.currentFields?.estado || '-'}</strong> · Equipo:{' '}
-                        <strong>{celiaCleanupReport.recordToKeep.currentFields?.equipo_asignado || '-'}</strong>
-                      </div>
-                      <div className="text-slate-400">
-                        Foto: {celiaCleanupReport.recordToKeep.photoPreservation.hasPhoto ? `Sí (${celiaCleanupReport.recordToKeep.photoPreservation.photoBytes} B)` : 'No'} · Almacenes: {celiaCleanupReport.recordToKeep.foundInStores.length}
-                      </div>
-                    </div>
-
-                    <div className="p-2.5 rounded-lg bg-rose-950/20 border border-rose-500/30 space-y-1">
-                      <div className="font-bold text-rose-300">ELIMINAR (SOLO POR UUID)</div>
-                      {celiaCleanupReport.recordsToDelete.map((d) => (
-                        <div key={d.uuid} className="font-mono text-[10px] text-slate-200">
-                          • {d.uuid} ({d.foundInStores.length} fuente(s))
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="p-2.5 rounded-lg bg-cyan-950/20 border border-cyan-500/30 space-y-1">
-                      <div className="font-bold text-cyan-300">ATRIBUTOS ({celiaCleanupReport.attributesAnalysis.orphanUuid.slice(0, 8)}…)</div>
-                      <div className="text-slate-200">
-                        Recomendación: <strong>{celiaCleanupReport.attributesAnalysis.recommendation}</strong>
-                      </div>
-                      <div className="text-slate-400">
-                        En 0: {celiaCleanupReport.attributesAnalysis.totalsForEe1bca78.totalZeroAcrossSources} · &gt;0:{' '}
-                        {celiaCleanupReport.attributesAnalysis.totalsForEe1bca78.totalNonZeroAcrossSources}
-                      </div>
-                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
-                      <div className="font-bold text-slate-200">Simulación Scouting &amp; Plantilla</div>
+                      <div className="font-bold text-slate-200">Registros y Referencias Eliminadas</div>
                       <div className="text-slate-300">
-                        • Scouting tras limpieza: <strong>{celiaCleanupReport.postCleanupSimulation.scoutingDirectory.celiaCountAfterSimulation}</strong> ficha (UUID{' '}
-                        <span className="font-mono text-[10px]">{celiaCleanupReport.postCleanupSimulation.scoutingDirectory.visibleUuidAfter || 'N/A'}</span>)
+                        • Firestore: <strong>{celiaFullPurgeResult.deletedRecordsByStore.firestoreScouting}</strong> scouting ·{' '}
+                        <strong>{celiaFullPurgeResult.deletedRecordsByStore.firestoreAttributes}</strong> atributos ·{' '}
+                        <strong>
+                          {celiaFullPurgeResult.deletedRecordsByStore.firestoreRosters.reduce(
+                            (s, r) => s + r.removedCount,
+                            0
+                          )}
+                        </strong> en plantillas
                       </div>
                       <div className="text-slate-300">
-                        • Duplicados en Plantilla SENIOR FEMENINO:{' '}
-                        <strong>{celiaCleanupReport.postCleanupSimulation.plantillaSeniorFemenino.duplicateInPlantillaAfter ? 'SÍ (revisar)' : '0 (correcto)'}</strong>
+                        • IndexedDB / localStorage: <strong>{celiaFullPurgeResult.deletedRecordsByStore.indexedDB}</strong> IDB ·{' '}
+                        <strong>{celiaFullPurgeResult.deletedRecordsByStore.localStoragePlayers}</strong> jugadores ·{' '}
+                        <strong>{celiaFullPurgeResult.deletedRecordsByStore.localStorageAttributes}</strong> atributos ·{' '}
+                        <strong>{celiaFullPurgeResult.deletedRecordsByStore.localStorageTags}</strong> tags ·{' '}
+                        <strong>
+                          {celiaFullPurgeResult.deletedRecordsByStore.localStorageRosters.reduce(
+                            (s, r) => s + r.removedCount,
+                            0
+                          )}
+                        </strong> plantillas
+                      </div>
+                      <div className="text-slate-300">
+                        • Referencias auxiliares limpiadas (sesiones/evaluaciones/físico/planes/partidos):{' '}
+                        <strong>{celiaFullPurgeResult.auxiliaryCleaned.totalReferencesRemoved}</strong>
                       </div>
                     </div>
 
                     <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1">
-                      <div className="font-bold text-slate-200">Tombstones y Permisos</div>
+                      <div className="font-bold text-slate-200">Tombstones, Verificación y Supabase</div>
                       <div className="text-slate-300">
-                        • Bloqueada antes: <strong>{celiaCleanupReport.tombstonesPlan.keptPlayerBlockedBeforeCleanup ? 'SÍ' : 'No'}</strong> · Tras plan:{' '}
-                        <strong className="text-emerald-300">{celiaCleanupReport.tombstonesPlan.keptPlayerBlockedAfterPlannedTombstones ? 'SÍ' : 'No (Protegida)'}</strong>
+                        • Tombstones por nombre retirados: <strong>{celiaFullPurgeResult.tombstonesUpdated.scoutingNameTombstonesRemoved}</strong> · Tombstones por UUID activos:{' '}
+                        <strong>{celiaFullPurgeResult.postVerification.allUuidTombstonesActiveInScouting ? 'Sí' : 'No'}</strong>
                       </div>
                       <div className="text-slate-300">
-                        • Operaciones bloqueadas por permisos/RLS:{' '}
-                        <strong className={celiaCleanupReport.permissionsAudit.blockedOperationsByPermissions.length > 0 ? 'text-rose-300' : 'text-emerald-300'}>
-                          {celiaCleanupReport.permissionsAudit.blockedOperationsByPermissions.length}
-                        </strong>
+                        • Visibilidad final: Scouting <strong>{celiaFullPurgeResult.postVerification.scoutingVisibleCountAfter}</strong> · Plantillas{' '}
+                        <strong>{celiaFullPurgeResult.postVerification.plantillaRemainingCountAfter}</strong> · Restantes nombre tombstone{' '}
+                        <strong>{celiaFullPurgeResult.postVerification.nameTombstonesRemaining}</strong>
+                      </div>
+                      <div
+                        className={
+                          celiaFullPurgeResult.supabase.status === 'deleted'
+                            ? 'text-emerald-300'
+                            : 'text-amber-300'
+                        }
+                      >
+                        • Supabase:{' '}
+                        {celiaFullPurgeResult.supabase.status === 'deleted' ? (
+                          <strong>
+                            Eliminado ({celiaFullPurgeResult.supabase.playersDeleted} players,{' '}
+                            {celiaFullPurgeResult.supabase.attributesDeleted} atributos,{' '}
+                            {celiaFullPurgeResult.supabase.playerTagsDeleted} tags)
+                          </strong>
+                        ) : (
+                          <span>
+                            <strong>PENDIENTE ({celiaFullPurgeResult.supabase.status})</strong>:{' '}
+                            {celiaFullPurgeResult.supabase.pendingTables.join(', ')} —{' '}
+                            {celiaFullPurgeResult.supabase.reason}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
-
-                  {celiaCleanupReport.risksAndInconsistencies.length > 0 && (
-                    <div className="p-2.5 rounded-lg bg-amber-950/30 border border-amber-500/30 text-amber-200 space-y-1">
-                      <div className="font-bold">Riesgos / Inconsistencias detectadas en la simulación:</div>
-                      {celiaCleanupReport.risksAndInconsistencies.map((risk, i) => (
-                        <div key={i}>• {risk}</div>
-                      ))}
-                    </div>
-                  )}
                 </div>
               )}
             </div>

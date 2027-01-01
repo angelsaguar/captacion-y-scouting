@@ -2346,6 +2346,29 @@ export async function writeControlledCleanupTeamRosterByAdmin(params: {
   };
 }
 
+export async function writeControlledCleanupClubSyncCategoryDocByAdmin(params: {
+  docId: string;
+  module: 'gestion-equipo' | 'needs';
+  category: 'team_sessions' | 'team_gameplans' | 'team_matches' | 'club_needs';
+  team: string;
+  items: any[];
+}): Promise<boolean> {
+  const currentUser = activeClubSyncDriver.getCurrentUser();
+  if (!currentUser || !currentUser.emailVerified || !isStrictAdminEmail(currentUser.email)) {
+    throw new Error(
+      'Permiso denegado: solo el administrador principal verificado puede limpiar documentos auxiliares en Firestore.'
+    );
+  }
+
+  return await upsertClubSyncDoc({
+    id: params.docId,
+    module: params.module,
+    category: params.category,
+    team: params.team,
+    items: Array.isArray(params.items) ? params.items : [],
+  });
+}
+
 async function runSyncAllClubDataInternal(
   options?: ClubSyncOptions
 ): Promise<{ pushed: number; pulled: number; pullFailed?: boolean }> {
