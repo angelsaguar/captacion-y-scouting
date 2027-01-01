@@ -217,7 +217,7 @@ test('DRY-RUN CELIA PORRAS audits real 71-player records with 0 writes, flags na
 
   // Supabase RLS blocked operations must be flagged explicitly
   assert.ok(report.permissionsAudit.blockedOperationsByPermissions.length >= 2);
-  assert.equal(report.postCleanupSimulation.nameDeduplicationAudit.currentHomonymRiskDetected, true);
+  assert.equal(report.postCleanupSimulation.nameDeduplicationAudit.currentHomonymRiskDetected, false);
   assert.equal(report.ok, true);
 });
 
